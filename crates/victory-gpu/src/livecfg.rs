@@ -26,9 +26,10 @@ pub(crate) enum Key {
     BuryLag = 7,
     AmbientAirPct = 8,
     AmbientReflectPct = 9,
+    HdrCap = 10,
 }
 
-const COUNT: usize = 10;
+const COUNT: usize = 11;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
 static LAST_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
@@ -105,6 +106,7 @@ fn parse_key(name: &str) -> Option<(Key, bool)> {
         "ambient_pct" => Some((Key::AmbientPct, false)),
         "ambient_air_pct" => Some((Key::AmbientAirPct, false)),
         "ambient_reflect_pct" => Some((Key::AmbientReflectPct, false)),
+        "hdr_cap" | "VICTORY_HDR_SCRUB_MAX" => Some((Key::HdrCap, false)),
         "bury_lag" | "VICTORY_BURY_LAG" => Some((Key::BuryLag, false)),
         _ => None,
     }

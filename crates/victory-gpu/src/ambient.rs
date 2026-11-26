@@ -54,6 +54,21 @@ pub(crate) enum Role {
     /// Writes the title's reflections for the last time in a frame
     /// ([`REFLECTIONS`]).
     Reflections,
+    /// HDR scene-color / temporal-resolve / TAA2 / bloom / luminance compute
+    /// outputs whose 2D float UAVs are scrubbed of NaN/Inf and clamped to
+    /// prevent whiteout blowups (`VICTORY_HDR_SCRUB`, live `hdr_cap`).
+    ScrubHdr,
+}
+
+/// Element layout of a 2D float UAV scrubbed by [`scrub_2d`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ScrubKind {
+    /// `DXGI_FORMAT_R11G11B10_FLOAT` (26).
+    Float3,
+    /// `DXGI_FORMAT_R16G16B16A16_FLOAT` (10) or `DXGI_FORMAT_R32G32B32A32_FLOAT` (2).
+    Float4,
+    /// `DXGI_FORMAT_R32_FLOAT` (41) or `DXGI_FORMAT_R16_FLOAT` (54).
+    Float1,
 }
 
 /// The program's part in this, by its name in the container.
@@ -67,6 +82,14 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if has(b"CS_UpdateHistory") {
         Some(Role::Reflections)
+    } else if has(b"CS_ApplyCombinedDeferred")
+        || has(b"CS_SceneColorTemporalResolve")
+        || has(b"CS_TAA2_Resolve")
+        || has(b"CS_BloomDownsampleKaris")
+        || has(b"CS_ComputeLuminanceBilateralGrid")
+        || has(b"CS_TransmissionVolumetrics")
+    {
+        Some(Role::ScrubHdr)
     } else {
         None
     }
@@ -130,6 +153,33 @@ fn set() -> Set {
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
+}
+
+/// Whether the HDR/TAA/Bloom UAV NaN/Inf scrubber is active
+/// (`VICTORY_HDR_SCRUB=0` disables; live `hdr_cap = 0` disables; default on).
+pub(crate) fn scrub_on() -> bool {
+    if let Some(cap) = crate::livecfg::get_u64(crate::livecfg::Key::HdrCap) {
+        return cap > 0;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_SCRUB").is_none_or(|v| v != "0"))
+}
+
+/// Maximum HDR channel value kept by [`scrub_2d`] (`VICTORY_HDR_SCRUB_MAX` or
+/// live `hdr_cap`; default `16.0` preserves lamps/speculars while stopping
+/// runaway exposure/bloom whiteouts).
+fn hdr_cap() -> f32 {
+    if let Some(cap) = crate::livecfg::get_u64(crate::livecfg::Key::HdrCap) {
+        return cap as f32;
+    }
+    static CAP: OnceLock<f32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_HDR_SCRUB_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(16.0)
+    })
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -478,6 +528,53 @@ void raise(uint3 at : SV_DispatchThreadID) {
     light[p] = pack(max(was, found));
 }
 #endif
+#ifdef SCRUB_F3
+RWTexture2D<float3> hdr3 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scrub_f3(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    hdr3.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 c = hdr3[at.xy];
+    if (any(isnan(c)) || any(isinf(c))) { hdr3[at.xy] = 0; return; }
+    c = max(c, 0.0);
+    float top = max(c.r, max(c.g, c.b));
+    if (most > 0.0 && top > most) c *= most / top;
+    hdr3[at.xy] = c;
+}
+#endif
+
+#ifdef SCRUB_F4
+RWTexture2D<float4> hdr4 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scrub_f4(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    hdr4.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float4 c = hdr4[at.xy];
+    float3 rgb = (any(isnan(c.rgb)) || any(isinf(c.rgb))) ? 0.0 : max(c.rgb, 0.0);
+    float a = (isnan(c.a) || isinf(c.a)) ? 0.0 : c.a;
+    float top = max(rgb.r, max(rgb.g, rgb.b));
+    if (most > 0.0 && top > most) rgb *= most / top;
+    hdr4[at.xy] = float4(rgb, a);
+}
+#endif
+
+#ifdef SCRUB_F1
+RWTexture2D<float> hdr1 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scrub_f1(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    hdr1.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float v = hdr1[at.xy];
+    if (isnan(v) || isinf(v) || v < 0.0) { hdr1[at.xy] = 0.0; return; }
+    if (most > 0.0 && v > most) hdr1[at.xy] = most;
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -494,6 +591,9 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     hold: ID3D12PipelineState,
+    scrub_f3: ID3D12PipelineState,
+    scrub_f4: ID3D12PipelineState,
+    scrub_f1: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -526,6 +626,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let hold = pipeline("HOLD", s!("hold"))?;
+    let scrub_f3 = pipeline("SCRUB_F3", s!("scrub_f3"))?;
+    let scrub_f4 = pipeline("SCRUB_F4", s!("scrub_f4"))?;
+    let scrub_f1 = pipeline("SCRUB_F1", s!("scrub_f1"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -536,6 +639,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         hold,
+        scrub_f3,
+        scrub_f4,
+        scrub_f1,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -655,7 +761,50 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            Role::ScrubHdr => return false,
         }
+    }
+    true
+}
+
+/// Scrubs NaN/Inf/negative values and clamps extreme HDR blowups on a 2D float
+/// UAV just written by a deferred/TAA/bloom/luminance compute pass.
+pub(crate) fn scrub_2d(
+    list: &HostList,
+    kind: ScrubKind,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+) -> bool {
+    if !scrub_on() || size[0] == 0 || size[1] == 0 {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    let mut words = [0u32; 15];
+    words[6] = size[0];
+    words[7] = size[1];
+    words[9] = hdr_cap().to_bits();
+    let pso = match kind {
+        ScrubKind::Float3 => &pass.scrub_f3,
+        ScrubKind::Float4 => &pass.scrub_f4,
+        ScrubKind::Float1 => &pass.scrub_f1,
+    };
+    let l = &list.list;
+    // SAFETY: an open list with the view heap bound and `image` already in
+    // UNORDERED_ACCESS state from the compute pass that just ran.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(2, image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetPipelineState(pso);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(l);
     }
     true
 }
@@ -690,6 +839,9 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"..CS_UpdateHistory_3c1d.."), Some(Role::Reflections));
+        assert_eq!(role(b"..CS_ApplyCombinedDeferred_1e5750b4.."), Some(Role::ScrubHdr));
+        assert_eq!(role(b"..CS_TAA2_Resolve_12345678.."), Some(Role::ScrubHdr));
+        assert_eq!(role(b"..CS_BloomDownsampleKaris_d9c717d8.."), Some(Role::ScrubHdr));
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

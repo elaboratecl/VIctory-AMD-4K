@@ -4224,18 +4224,33 @@ fn read_backs(list: &HostList) {
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
+                // The walls / exposure trace: what the title is handed (one row of at
+                // most 24 values: its 5x1 and 1x1 float exposure metering targets).
+                static EXP_TRACE: OnceLock<bool> = OnceLock::new();
+                let exp_trace = *EXP_TRACE.get_or_init(|| {
+                    std::env::var_os("VICTORY_EXPOSURE_TRACE").is_some_and(|v| v == "1")
+                });
+                if (walls_trace() || exp_trace) && *rows == 1 && *row <= 96 {
                     let mut values = [0f32; 24];
                     std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
+                    let slice = &values[..*row / 4];
+                    let frame = crate::frame::current();
+                    let bad = slice.iter().any(|v| !v.is_finite() || *v > 100.0);
+                    static LAST_EXP_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if walls_trace()
+                        || bad
+                        || frame.saturating_sub(LAST_EXP_LOG.load(std::sync::atomic::Ordering::Relaxed)) >= 60
+                    {
+                        LAST_EXP_LOG.store(frame, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(
+                            frame,
+                            to = format_args!("{:#x}", *at),
+                            bytes = *row,
+                            bad,
+                            values = ?slice,
+                            "exposure/walls read-back landed in title memory"
+                        );
+                    }
                 }
                 buffer.Unmap(0, None);
             }

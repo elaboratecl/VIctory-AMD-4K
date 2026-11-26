@@ -3063,7 +3063,11 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && (if role == crate::ambient::Role::ScrubHdr {
+                crate::ambient::scrub_on()
+            } else {
+                crate::ambient::on()
+            })
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -3074,7 +3078,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, ScrubKind, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3082,6 +3086,70 @@ impl State {
         else {
             return false;
         };
+        if role == Role::ScrubHdr {
+            let mut scrubbed = false;
+            let mut seen_entries: Vec<(u8, u32)> = Vec::new();
+            for u in &t.used {
+                if u.kind != ResourceType::Uav || u.root != RootType::Table {
+                    continue;
+                }
+                let key = (u.slot, u.table_offset_dwords);
+                if seen_entries.contains(&key) {
+                    continue;
+                }
+                seen_entries.push(key);
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(View::Unordered(r, ..)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                else {
+                    continue;
+                };
+                let Some(host) = crate::resource::host_resource(r as This) else {
+                    continue;
+                };
+                // SAFETY: a live resource.
+                let desc = unsafe { host.GetDesc() };
+                if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    || desc.DepthOrArraySize != 1
+                    || desc.SampleDesc.Count != 1
+                {
+                    continue;
+                }
+                let kind = match desc.Format.0 {
+                    26 => ScrubKind::Float3,
+                    10 | 2 => ScrubKind::Float4,
+                    41 | 54 => ScrubKind::Float1,
+                    _ => continue,
+                };
+                let start = match self.ambient_tables.iter().find(|m| m.0 == u.slot) {
+                    Some(m) => m.1,
+                    None => self.user_value(true, u.slot, RootType::Table, 0),
+                };
+                let gpu = heap.gpu_handle((start + u.table_offset_dwords * 4) / 32);
+                if crate::ambient::scrub_2d(list, kind, gpu, [desc.Width as u32, desc.Height]) {
+                    scrubbed = true;
+                    static LOGGED: std::sync::Mutex<Vec<(String, u32, u32, i32)>> = std::sync::Mutex::new(Vec::new());
+                    if let Ok(mut logged) = LOGGED.lock()
+                        && logged.len() < 24
+                    {
+                        let tag = (p.name.clone(), desc.Width as u32, desc.Height, desc.Format.0);
+                        if !logged.contains(&tag) {
+                            logged.push(tag);
+                            tracing::info!(
+                                pipeline = %p.name,
+                                slot = u.slot,
+                                offset = u.table_offset_dwords,
+                                size = ?[desc.Width as u32, desc.Height],
+                                format = desc.Format.0,
+                                "HDR/TAA/Bloom UAV scrubbed (VICTORY_HDR_SCRUB)"
+                            );
+                        }
+                    }
+                }
+            }
+            return scrubbed;
+        }
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -3108,6 +3176,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Reflections => REFLECTIONS,
+            Role::ScrubHdr => unreachable!(),
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
@@ -3125,7 +3194,7 @@ impl State {
                 }
                 Some(depth)
             }
-            Role::Radiance | Role::Air | Role::Reflections => None,
+            Role::Radiance | Role::Air | Role::Reflections | Role::ScrubHdr => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve | Role::Reflections) { 42 } else { 26 };
@@ -4426,9 +4495,14 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
-            // The title dispatches `CS_UpdateHistory` (last reflection write) indirectly.
-            if let Some(role @ crate::ambient::Role::Reflections) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
+            // The title dispatches `CS_UpdateHistory` and some HDR/bloom passes indirectly.
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && matches!(role, crate::ambient::Role::Reflections | crate::ambient::Role::ScrubHdr)
+                && (if role == crate::ambient::Role::ScrubHdr {
+                    crate::ambient::scrub_on()
+                } else {
+                    crate::ambient::on()
+                })
                 && self.ambient(list, p, role)
             {
                 self.host_pipeline = 0;
