@@ -16,6 +16,27 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+/// Whether the host device supports D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`).
+fn enhanced_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its exact size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    })
+}
 
 /// Whether barriers are held now (`VICTORY_JOIN_BARRIERS=1`, or its phase
 /// of `VICTORY_AB`).
@@ -42,13 +63,56 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+    }
+
+    /// Emits a scoped D3D12 Enhanced Global Barrier via `ID3D12GraphicsCommandList7::Barrier`,
+    /// flushing any held legacy barriers first to preserve exact ordering.
+    /// Returns `false` if Enhanced Barriers are unavailable on this device/list.
+    ///
+    /// # Safety
+    /// An open DIRECT command list and valid D3D12 Enhanced Barrier sync/access masks.
+    pub(crate) unsafe fn global_barrier(
+        &self,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+    ) -> bool {
+        if !enhanced_supported() {
+            return false;
+        }
+        let Some(list7) = self.list7.as_ref() else {
+            return false;
+        };
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        let barrier = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sync_before as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(sync_after as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(access_before as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(access_after as i32),
+        }];
+        // SAFETY: open DIRECT list, `barrier` lives through the call.
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: barrier.as_ptr(),
+                },
+            }]);
+        }
+        true
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.

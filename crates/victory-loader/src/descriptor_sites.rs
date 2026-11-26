@@ -38,9 +38,19 @@ pub struct Site {
     pub bytes: &'static [u8],
 }
 
-/// The six record stores of the table fillers (game_scarlett_master.exe
-/// 1.0.2.1, image offsets).
-pub const SITES: [Site; 6] = [
+/// The 19-byte 4-slot unrolled `[rbx+0x60/0x40/0x20/0x00]` descriptor copy
+/// inside `+0x4d9efd0` (`title+0x4d9f25f`).
+const QUAD_RBX_STORE: &[u8] = &[
+    0xc5, 0xfc, 0x11, 0x5b, 0x60, // vmovups [rbx+0x60], ymm3
+    0xc5, 0xfc, 0x11, 0x53, 0x40, // vmovups [rbx+0x40], ymm2
+    0xc5, 0xfc, 0x11, 0x4b, 0x20, // vmovups [rbx+0x20], ymm1
+    0xc5, 0xfc, 0x11, 0x03,       // vmovups [rbx], ymm0
+];
+
+/// The descriptor record stores of the table fillers (game_scarlett_master.exe
+/// 1.0.2.1, image offsets): six single-record loops plus the 4-record unrolled
+/// copy at `+0x4d9f25f`.
+pub const SITES: [Site; 7] = [
     // +0x4d9efd0, loop 1: [rcx+rsi]
     Site { window: 0x4d9f04f, store: 10, len: 5, bytes: &[0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6, 0x47, 0x0b, 0x39, 0xc5] },
     // loop 2: [rcx+rsi]
@@ -53,6 +63,24 @@ pub const SITES: [Site; 6] = [
     Site { window: 0x4eeca08, store: 10, len: 6, bytes: &[0x81, 0xe7, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x06, 0xc4, 0xa1, 0x7c, 0x11, 0x04, 0x07, 0x0f, 0xb6, 0x72, 0x0d, 0x39, 0xf0] },
     // loop 3: [r10+r8]
     Site { window: 0x4eeca82, store: 11, len: 6, bytes: &[0x41, 0x81, 0xe2, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x02, 0x0f, 0xb6, 0x42, 0x0f, 0x41, 0x39, 0xc6] },
+    // +0x4d9efd0, unrolled 4-slot copy into [rbx+0x00..0x80]
+    Site {
+        window: 0x4d9f251,
+        store: 14,
+        len: 19,
+        bytes: &[
+            0xc4, 0xc1, 0x7c, 0x10, 0x54, 0x24, 0x40, // vmovups ymm2, [r12+0x40]
+            0xc4, 0xc1, 0x7c, 0x10, 0x5c, 0x24, 0x60, // vmovups ymm3, [r12+0x60]
+            0xc5, 0xfc, 0x11, 0x5b, 0x60,             // vmovups [rbx+0x60], ymm3
+            0xc5, 0xfc, 0x11, 0x53, 0x40,             // vmovups [rbx+0x40], ymm2
+            0xc5, 0xfc, 0x11, 0x4b, 0x20,             // vmovups [rbx+0x20], ymm1
+            0xc5, 0xfc, 0x11, 0x03,                   // vmovups [rbx], ymm0
+            0x4c, 0x89, 0xf9,                         // mov rcx, r15
+            0x48, 0x89, 0xf2,                         // mov rdx, rsi
+            0x49, 0x89, 0xd8,                         // mov r8, rbx
+            0x45, 0x31, 0xc9,                         // xor r9d, r9d
+        ],
+    },
 ];
 
 /// `lea rax, [base+index]` for a `vmovups [base+index], ymm0` (VEX, ModRM
@@ -84,6 +112,39 @@ fn lea_of(store: &[u8]) -> Option<[u8; 4]> {
 /// The code at `to` for the store `store` at `at`: the store, the marks, back
 /// to `at + store.len()`.
 fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
+    if store == QUAD_RBX_STORE {
+        let mut out = store.to_vec();
+        out.extend([0x9c, 0x50, 0x52, 0x51]); // pushfq ; push rax ; push rdx ; push rcx
+        out.extend([0x48, 0x89, 0xd8]); // mov rax, rbx
+        out.extend([0x48, 0xba]); // mov rdx, marks
+        out.extend((marks as u64).to_le_bytes());
+        out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
+        out.extend([0x48, 0x8d, 0x48, 0x7f]); // lea rcx, [rax+0x7f]
+        out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
+        let jae1 = out.len();
+        out.extend([0x73, 0x00]); // jae skip
+        out.extend([0x48, 0x3b, 0x4a, 0x08]); // cmp rcx, [rdx+8]
+        let jae2 = out.len();
+        out.extend([0x73, 0x00]); // jae skip
+        out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: first slot
+        out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]: slots
+        out.extend([0xc7, 0x04, 0x01, 0x01, 0x01, 0x01, 0x01]); // mov dword [rcx+rax], 0x01010101
+        out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]: chunks
+        out.push(0x50); // push rax
+        out.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: first chunk
+        out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+        out.push(0x58); // pop rax
+        out.extend([0x48, 0x83, 0xc0, 0x03]); // add rax, 3: last slot
+        out.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: last chunk
+        out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+        let skip = out.len();
+        out[jae1 + 1] = (skip - (jae1 + 2)) as u8;
+        out[jae2 + 1] = (skip - (jae2 + 2)) as u8;
+        out.extend([0x59, 0x5a, 0x58, 0x9d]); // pop rcx ; pop rdx ; pop rax ; popfq
+        let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
+        out.extend(back);
+        return Some(out);
+    }
     let lea = lea_of(store)?;
     let mut out = store.to_vec();
     out.push(0x50); // push rax
@@ -189,21 +250,23 @@ mod tests {
 
     #[test]
     fn the_sites_lea_their_stores_address() {
-        let leas: Vec<[u8; 4]> = SITES.iter().map(|s| lea_of(&s.bytes[s.store..s.store + s.len]).unwrap()).collect();
+        let single = &SITES[..6];
+        let leas: Vec<[u8; 4]> = single.iter().map(|s| lea_of(&s.bytes[s.store..s.store + s.len]).unwrap()).collect();
         assert_eq!(leas[0], [0x48, 0x8d, 0x04, 0x31]); // lea rax, [rcx+rsi]
         assert_eq!(leas[1], [0x48, 0x8d, 0x04, 0x31]);
         assert_eq!(leas[2], [0x49, 0x8d, 0x04, 0x31]); // [r9+rsi]
         assert_eq!(leas[3], [0x4b, 0x8d, 0x04, 0x01]); // [r9+r8]
         assert_eq!(leas[4], [0x4a, 0x8d, 0x04, 0x07]); // [rdi+r8]
         assert_eq!(leas[5], [0x4b, 0x8d, 0x04, 0x02]); // [r10+r8]
-        // Each window: the store follows the record's load and is followed
-        // by a movzx and the cmp that sets the flags.
-        for s in &SITES {
+        // Each single-slot window: the store follows the record's load and is
+        // followed by a movzx and the cmp that sets the flags.
+        for s in single {
             let after = &s.bytes[s.store + s.len..];
             let movzx = if after[0] == 0x0f { 0 } else { 1 };
             assert_eq!(&after[movzx..movzx + 2], &[0x0f, 0xb6]);
             assert_eq!(after[after.len() - 2], 0x39, "cmp");
         }
+        assert_eq!(&SITES[6].bytes[SITES[6].store..SITES[6].store + SITES[6].len], QUAD_RBX_STORE);
         // A store with a displacement, of the stack, of another kind: not taken.
         assert!(lea_of(&[0xc5, 0xfc, 0x11, 0x44, 0x31, 0x08]).is_none());
         assert!(lea_of(&[0xc5, 0xfc, 0x11, 0x04, 0x24]).is_none());
@@ -219,8 +282,8 @@ mod tests {
         chunks: *mut u8,
     }
 
-    /// Each site's window in code of a test's, twice, one copy hooked, both
-    /// run: the record is stored as before, the registers the window leaves
+    /// Each single-slot site's window in code of a test's, twice, one copy hooked,
+    /// both run: the record is stored as before, the registers the window leaves
     /// are the same, and the slot and its chunk are marked when the table is
     /// in the heap, not otherwise.
     #[test]
@@ -228,7 +291,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         // mov to, from (64 bits)
         let mov = |to: u8, from: u8| [0x48 | (from >> 3) << 2 | (to >> 3), 0x89, 0xc0 | (from & 7) << 3 | (to & 7)];
-        for site in &SITES {
+        for site in &SITES[..6] {
             let store = &site.bytes[site.store..site.store + site.len];
             let lea = lea_of(store).unwrap();
             let base = lea[3] & 7 | (lea[0] & 1) << 3;
@@ -313,6 +376,66 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(place.add(0x100), bytes.len()), &bytes[..]);
             let outside = [Site { window: 0xfff0, ..SITES[0] }];
             assert!(matches!(apply(place as usize, 0x10000, 0, &outside)[..], [Hooked::Failed(_)]));
+        }
+    }
+
+    #[test]
+    fn quad_site_stores_and_marks_all_four_slots_across_chunk_boundary() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        let site = &SITES[6];
+        // fn(dst: rcx, src: rdx) -> rax (returns rbx so we verify preservation)
+        let mut code: Vec<u8> = vec![
+            0x53, 0x41, 0x54,             // push rbx ; push r12
+            0x48, 0x89, 0xcb,             // mov rbx, rcx
+            0x49, 0x89, 0xd4,             // mov r12, rdx
+            0xc4, 0xc1, 0x7c, 0x10, 0x04, 0x24,       // vmovups ymm0, [r12]
+            0xc4, 0xc1, 0x7c, 0x10, 0x4c, 0x24, 0x20, // vmovups ymm1, [r12+0x20]
+        ];
+        let at = code.len();
+        code.extend(site.bytes);
+        code.extend([
+            0x48, 0x89, 0xd8,             // mov rax, rbx
+            0x41, 0x5c, 0x5b,             // pop r12 ; pop rbx
+            0xc5, 0xf8, 0x77, 0xc3,       // vzeroupper ; ret
+        ]);
+        type F = unsafe extern "system" fn(*mut u8, *const u8) -> u64;
+        // SAFETY: fresh RWX test buffers.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            let hooked_addr = place + 0x1100 - at;
+            std::ptr::copy_nonoverlapping(code.as_ptr(), hooked_addr as *mut u8, code.len());
+            let heap = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            let (mut slots, mut chunks) = (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
+            let marks = Box::new(Marks {
+                start: heap as u64 + 0x2000,
+                len: 0x8000,
+                slots: slots.as_mut_ptr(),
+                chunks: chunks.as_mut_ptr(),
+            });
+            let mine = [Site { window: 0x1100, ..*site }];
+            assert_eq!(apply(place, 0x10000, &raw const *marks as usize, &mine), [Hooked::Done]);
+            let hooked: F = std::mem::transmute(hooked_addr);
+            let src: [u8; 128] = std::array::from_fn(|k| (k as u8).wrapping_mul(3) ^ 0xa5);
+            // Cross the 128-slot chunk boundary: slots 126, 127, 128, 129.
+            let dst = heap.add(0x2000 + 126 * 32);
+            let ret = hooked(dst, src.as_ptr());
+            assert_eq!(ret, dst as u64);
+            assert_eq!(std::slice::from_raw_parts(dst, 128), &src);
+            for s in 126..130 {
+                assert_eq!(slots[s], 1, "slot {s} not marked");
+            }
+            assert_eq!(slots.iter().filter(|&&b| b != 0).count(), 4);
+            assert_eq!(chunks[0], 1);
+            assert_eq!(chunks[1], 1);
+            // Outside the heap: stored, nothing marked.
+            slots.fill(0);
+            chunks.fill(0);
+            let below = heap.add(0x1000);
+            hooked(below, src.as_ptr());
+            assert_eq!(std::slice::from_raw_parts(below, 128), &src);
+            assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
+            drop(marks);
         }
     }
 }

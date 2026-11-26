@@ -261,6 +261,15 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // Hide the host cursor inside the client area while mouse-camera capture is active.
+    if message == wm::WM_SETCURSOR
+        && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
+        && super::gameinput::mouse_camera_captured()
+    {
+        // SAFETY: passing null hides the cursor for the current client region.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

@@ -547,8 +547,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // Evaluate `D3D12_BARRIER_GROUP` pointers right now while the title's
+    // stack/memory array is live, and carry the 1-bit `uav_needed` verdict in
+    // bit 32 so `VICTORY_SMART_BARRIERS=1` works under `VICTORY_THIN=1` too.
+    let uav_needed = if count > 0 {
+        super::barrier_groups_need_uav(count, groups)
+    } else {
+        false
+    };
+    front(this).put(BARRIER_GROUPS, &[u64::from(count) | (u64::from(uav_needed) << 32)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -719,7 +727,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let raw = w.first().copied().unwrap_or(0);
+                super::barrier_groups_checked(list, raw as u32, (raw >> 32) != 0);
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

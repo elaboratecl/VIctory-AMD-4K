@@ -1,7 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! too. A focused window also has a mouse. A poll thread records changes
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
@@ -12,10 +12,17 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+static MOUSE_CAMERA_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether cursor-locked mouse-to-right-stick camera mode is currently active.
+pub(crate) fn mouse_camera_captured() -> bool {
+    MOUSE_CAMERA_CAPTURED.load(Ordering::Relaxed)
+}
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -30,6 +37,7 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
+const MOUSE_KIND: u32 = 0x20;
 const GAMEPAD_KIND: u32 = 0x4_0000;
 /// Device status of a connected device: connected, input enabled.
 const STATUS_CONNECTED: u32 = 0x3;
@@ -51,11 +59,12 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
-/// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
+/// Devices: host pad slots, the keyboard's stand-in pad, keyboard and mouse.
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+const MOUSE: usize = PADS + 2;
+const DEVICES: usize = MOUSE + 1;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
@@ -105,14 +114,76 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// GameInput v0 reports cumulative relative motion. Scroll axes stay at zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    buttons: u32,
+    position_x: i64,
+    position_y: i64,
+    wheel_x: i64,
+    wheel_y: i64,
+}
+const _: () = assert!(size_of::<MouseState>() == 40);
+
+/// The next cursor reference and the motion since the previous focused sample.
+#[cfg(any(windows, test))]
+fn mouse_delta(
+    previous: Option<(i32, i32)>,
+    position: Option<(i32, i32)>,
+    size: (i32, i32),
+) -> (Option<(i32, i32)>, (i64, i64)) {
+    let current = position
+        .filter(|_| size.0 > 0 && size.1 > 0)
+        .map(|(x, y)| (x.clamp(0, size.0 - 1), y.clamp(0, size.1 - 1)));
+    let delta = match (previous, current) {
+        (Some((x, y)), Some((nx, ny))) => {
+            (i64::from(nx) - i64::from(x), i64::from(ny) - i64::from(y))
+        }
+        _ => (0, 0),
+    };
+    (current, delta)
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    fn mouse(&mut self) -> Option<MouseState> {
+        None
+    }
+    /// Host mouse mapped to right stick + triggers when mouse-look capture is on.
+    fn mouse_pad(&mut self) -> PadState {
+        PadState::default()
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+}
+
+/// Maps relative mouse motion (`dx`, `dy` pixels in one 8 ms poll) into
+/// gamepad right-stick deflection with smoothing and GTA 6 deadzone lift.
+#[cfg(any(windows, test))]
+fn mouse_camera_stick(prev: (f32, f32), dx: i32, dy: i32, sens: f32) -> ((f32, f32), (f32, f32)) {
+    let raw_x = (dx as f32 * 0.065 * sens).clamp(-1.0, 1.0);
+    let raw_y = (-dy as f32 * 0.065 * sens).clamp(-1.0, 1.0);
+    let mut sx = prev.0 * 0.45 + raw_x * 0.55;
+    let mut sy = prev.1 * 0.45 + raw_y * 0.55;
+    if sx.abs() < 0.01 {
+        sx = 0.0;
+    }
+    if sy.abs() < 0.01 {
+        sy = 0.0;
+    }
+    let lift = |v: f32| {
+        if v == 0.0 {
+            0.0
+        } else {
+            v.signum() * (0.14 + 0.86 * v.abs()).min(1.0)
+        }
+    };
+    ((sx, sy), (lift(sx), lift(sy)))
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -210,10 +281,10 @@ struct DeviceInfo {
 const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
 
 fn kind(index: usize) -> u32 {
-    if index == KEYBOARD {
-        KEYBOARD_KIND
-    } else {
-        GAMEPAD_KIND
+    match index {
+        KEYBOARD => KEYBOARD_KIND,
+        MOUSE => MOUSE_KIND,
+        _ => GAMEPAD_KIND,
     }
 }
 
@@ -249,6 +320,7 @@ impl Device {
 enum Value {
     Pad(PadState),
     Keys(Vec<KeyState>),
+    Mouse(MouseState),
 }
 
 #[repr(C)]
@@ -266,6 +338,7 @@ impl Reading {
         match self.value {
             Value::Pad(_) => GAMEPAD_KIND,
             Value::Keys(_) => KEYBOARD_KIND,
+            Value::Mouse(_) => MOUSE_KIND,
         }
     }
 }
@@ -430,12 +503,14 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse, mouse_pad) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse(), source.mouse_pad())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, mouse_pad);
         self.deliver(events);
     }
 
@@ -481,11 +556,15 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<MouseState>,
+        mouse_pad: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        let stand_in = merged(fallback(&keys), mouse_pad);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +573,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -530,7 +609,10 @@ impl State {
             }));
         }
         if was != slot.connected {
-            tracing::info!(device = index, connected = !was, "input device");
+            tracing::info!(device = index, kind = kind(index), connected = !was, "input device");
+            if index == MOUSE && !slot.connected {
+                slot.history.clear();
+            }
             let (current, previous) = if was {
                 (0, STATUS_CONNECTED)
             } else {
@@ -881,7 +963,10 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
     }
     // SAFETY: checked non-null; the title passes a device id.
     let id = unsafe { &*id };
-    match hub(this).devices.iter().find(|d| d.info.id == *id) {
+    let hub = hub(this);
+    match hub.devices.iter().find(|d| {
+        d.info.id == *id && (d.index != MOUSE || hub.state().slots[MOUSE].connected)
+    }) {
         Some(device) => {
             // SAFETY: checked non-null.
             unsafe { out.write((device as *const Device).cast()) };
@@ -1044,7 +1129,7 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
 extern "system" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
+        _ => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
@@ -1063,6 +1148,16 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
+            unsafe { out.write(*state) };
+            true
+        }
+        _ => false,
+    }
+}
+extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    match &reading(this).value {
+        Value::Mouse(state) if !out.is_null() => {
+            // SAFETY: the caller supplies room for the v0 state.
             unsafe { out.write(*state) };
             true
         }
@@ -1091,7 +1186,7 @@ static READING: Table<25> = Table([
     nothing as *const (),           // 0x68
     key_count as *const (),         // 0x70
     key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
+    mouse_state as *const (),       // 0x80 mouse
     nothing as *const (),           // 0x88 touch
     nothing as *const (),           // 0x90
     nothing as *const (),           // 0x98 motion
@@ -1114,14 +1209,17 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// Host input: XInput pads, the keyboard while our process has focus.
+/// Host input: XInput pads, and keyboard and mouse while our process has focus.
 #[cfg(windows)]
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F8, VK_LBUTTON, VK_MBUTTON,
+        VK_RBUTTON,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1132,7 +1230,7 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
     };
 
     use super::*;
@@ -1177,6 +1275,11 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        previous_cursor: Option<(i32, i32)>,
+        mouse: MouseState,
+        camera_captured: bool,
+        toggle_held: bool,
+        camera_stick: (f32, f32),
     }
 
     impl Source for Host {
@@ -1197,7 +1300,6 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
@@ -1209,11 +1311,8 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
-            if focused() {
+            if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1235,6 +1334,136 @@ mod host {
                 .collect()
         }
 
+        fn mouse(&mut self) -> Option<MouseState> {
+            static ENABLED: LazyLock<bool> =
+                LazyLock::new(|| std::env::var_os("VICTORY_GAMEPAD_MOUSE").is_none_or(|v| v != "0"));
+            if !*ENABLED {
+                return None;
+            }
+            let (mut point, mut rect) = (POINT::default(), RECT::default());
+            let position = focused_window().and_then(|window| {
+                // SAFETY: all outputs are local and all coordinates use the same window.
+                let sampled = unsafe {
+                    GetCursorPos(&mut point) != 0
+                        && ScreenToClient(window, &mut point) != 0
+                        && GetClientRect(window, &mut rect) != 0
+                        && GetForegroundWindow() == window
+                };
+                sampled.then_some((point.x, point.y))
+            });
+            let (cursor, (dx, dy)) =
+                mouse_delta(self.previous_cursor, position, (rect.right, rect.bottom));
+            self.previous_cursor = cursor;
+            if cursor.is_none() {
+                self.mouse = MouseState::default();
+                return None;
+            }
+            self.mouse.position_x += dx;
+            self.mouse.position_y += dy;
+            self.mouse.buttons = 0;
+            for (bit, vk) in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().enumerate() {
+                // SAFETY: virtual-key state query.
+                if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                    self.mouse.buttons |= 1 << bit;
+                }
+            }
+            Some(self.mouse)
+        }
+
+        fn mouse_pad(&mut self) -> PadState {
+            static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+                std::env::var_os("VICTORY_MOUSE_CAMERA").is_none_or(|v| v != "0")
+            });
+            static SENS: LazyLock<f32> = LazyLock::new(|| {
+                std::env::var("VICTORY_MOUSE_SENS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0)
+            });
+            if !*ENABLED {
+                return PadState::default();
+            }
+            let Some(window) = focused_window() else {
+                if self.camera_captured {
+                    self.camera_captured = false;
+                    MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
+                    tracing::info!("mouse camera capture released (window lost focus)");
+                }
+                self.toggle_held = false;
+                self.camera_stick = (0.0, 0.0);
+                return PadState::default();
+            };
+            // F8 or middle mouse button toggles cursor-locked mouse camera.
+            // SAFETY: plain key-state queries.
+            let toggle_down = unsafe {
+                GetAsyncKeyState(i32::from(VK_F8)) < 0
+                    || GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0
+            };
+            if toggle_down && !self.toggle_held {
+                self.camera_captured = !self.camera_captured;
+                MOUSE_CAMERA_CAPTURED.store(self.camera_captured, Ordering::Relaxed);
+                self.camera_stick = (0.0, 0.0);
+                tracing::info!(
+                    captured = self.camera_captured,
+                    "mouse camera to right stick toggled (F8 / Middle Click)"
+                );
+                if self.camera_captured {
+                    let mut rect = RECT::default();
+                    // SAFETY: local output struct for the focused window.
+                    if unsafe { GetClientRect(window, &mut rect) } != 0 {
+                        let mut center = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+                        // SAFETY: valid client point for `window`.
+                        if unsafe { ClientToScreen(window, &mut center) } != 0 {
+                            unsafe { SetCursorPos(center.x, center.y) };
+                        }
+                    }
+                    self.toggle_held = true;
+                    return PadState::default();
+                }
+            }
+            self.toggle_held = toggle_down;
+            if !self.camera_captured {
+                self.camera_stick = (0.0, 0.0);
+                return PadState::default();
+            }
+            let (mut point, mut rect) = (POINT::default(), RECT::default());
+            // SAFETY: local structs + focused window.
+            let ok = unsafe {
+                GetForegroundWindow() == window
+                    && GetClientRect(window, &mut rect) != 0
+                    && GetCursorPos(&mut point) != 0
+            };
+            if !ok || rect.right <= 0 || rect.bottom <= 0 {
+                self.camera_stick = (0.0, 0.0);
+                return PadState::default();
+            }
+            let mut center = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+            // SAFETY: valid client point for `window`.
+            if unsafe { ClientToScreen(window, &mut center) } == 0 {
+                return PadState::default();
+            }
+            let dx = point.x - center.x;
+            let dy = point.y - center.y;
+            if dx != 0 || dy != 0 {
+                // SAFETY: re-center cursor inside the focused game window.
+                unsafe { SetCursorPos(center.x, center.y) };
+            }
+            let (next_state, (right_x, right_y)) =
+                mouse_camera_stick(self.camera_stick, dx, dy, *SENS);
+            self.camera_stick = next_state;
+            // SAFETY: plain key-state queries.
+            let lmb = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
+            let rmb = unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON)) } < 0;
+            PadState {
+                left_trigger: if rmb { 1.0 } else { 0.0 },
+                right_trigger: if lmb { 1.0 } else { 0.0 },
+                right_x,
+                right_y,
+                ..Default::default()
+            }
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1245,12 +1474,9 @@ mod host {
         }
     }
 
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
+    /// `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
+    /// time), with or without focus.
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1288,12 +1514,13 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    fn focused_window() -> Option<HWND> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let window = GetForegroundWindow();
+            GetWindowThreadProcessId(window, &mut process);
+            (process == GetCurrentProcessId()).then_some(window)
         }
     }
 
@@ -1334,6 +1561,7 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<MouseState>,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1345,6 +1573,9 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn mouse(&mut self) -> Option<MouseState> {
+            self.0.lock().unwrap().mouse
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
@@ -1481,6 +1712,52 @@ mod tests {
     }
 
     #[test]
+    fn mouse_motion_clamps_to_client_and_resets_on_focus_loss() {
+        let mut previous = None;
+        for (point, delta) in [
+            (Some((50, 40)), (0, 0)),
+            (Some((30, 10)), (-20, -30)),
+            (Some((200, -5)), (69, -10)),
+            (Some((201, -8)), (0, 0)),
+            (None, (0, 0)),
+            (Some((7, 9)), (0, 0)),
+        ] {
+            let (cursor, motion) = mouse_delta(previous, point, (100, 80));
+            assert_eq!(motion, delta);
+            previous = cursor;
+        }
+    }
+
+    #[test]
+    fn mouse_readings_and_callbacks_in_both_pad_modes() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            let log = Log::default();
+            register(hub, MOUSE_KIND, 2, &log);
+            let sample = MouseState {
+                buttons: 5,
+                position_x: -3,
+                ..Default::default()
+            };
+            host.lock().unwrap().mouse = Some(sample);
+            hub.poll();
+            let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
+            let get =
+                slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(r, 0x80);
+            let mut got = MouseState::default();
+            assert!(get(r, &mut got));
+            assert_eq!(got, sample);
+            release(r);
+
+            host.lock().unwrap().mouse = None;
+            hub.poll();
+            assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+            assert!(hub.state().slots[MOUSE].history.is_empty());
+            assert_eq!(*log.lock().unwrap(), [(MOUSE, 3, 0), (MOUSE, 0, 3)]);
+        }
+    }
+
+    #[test]
     fn pads_connect_report_and_disconnect() {
         let (hub, host) = fake();
         let log = Log::default();
@@ -1585,7 +1862,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
         let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
             Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
+            _ => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();
@@ -1710,5 +1987,20 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn mouse_camera_stick_lifts_deadzone_and_decays_to_zero() {
+        let (st, (rx, ry)) = mouse_camera_stick((0.0, 0.0), 10, -5, 1.0);
+        assert!(rx > 0.14 && rx <= 1.0);
+        assert!(ry > 0.14 && ry <= 1.0);
+        let mut cur = st;
+        let mut out = (rx, ry);
+        for _ in 0..12 {
+            let (n, o) = mouse_camera_stick(cur, 0, 0, 1.0);
+            cur = n;
+            out = o;
+        }
+        assert_eq!(out, (0.0, 0.0));
     }
 }

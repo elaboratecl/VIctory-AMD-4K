@@ -76,3 +76,10 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Local runtime logs, launcher overrides, and shader captures
+/victory.local.cmd
+/HANDOFF.md
+victory_live*.log
+victory_gpu_profile.log
+top_shaders*/

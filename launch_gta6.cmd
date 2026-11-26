@@ -1,0 +1,162 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+
+REM === Round 41: Native 4K, Ports 1+2+5+6+7, FAST_MATH=30, AliasDedup, -ActivateRays,                     ===
+REM === + CPU Submit Overhaul + AVX2 take_page/merge + 16GB RAM caps + Readback Pool + Async Texback + Mouse ===
+REM === + Unlocked FPS (VICTORY_FRAME_INTERVAL_MS=0: uncapped in menu & game; set 33.333 or remove for 30)   ===
+
+set "VICTORY_FRAME_INTERVAL_MS=0"
+set "VICTORY_ASK_NORESET=1"
+set "VICTORY_GUARD_HOT=500"
+set "VICTORY_PORT_CONSTANTS=1"
+set "VICTORY_PORT_CBV=1"
+set "VICTORY_PORT_GUARD=1"
+set "VICTORY_PORT_JOURNAL=1"
+set "VICTORY_PORT_HIGH=1"
+set "VICTORY_PORT_HIGH_MB=512"
+set "VICTORY_PORT_PRIVATE=0"
+set "VICTORY_PORT_PRIVATE_MB=512"
+set "VICTORY_PORT_PRIVATE_MAX_MB=16"
+set "VICTORY_PORT_DESCRIPTORS=1"
+set "VICTORY_LOG_TOP_COPIES=1"
+set "VICTORY_SYNC_FINE=0"
+set "VICTORY_HEAP_SYNC_EARLY=4"
+set "VICTORY_THIN=0"
+set "VICTORY_ASYNC_SUBMIT=1"
+set "VICTORY_WIDE_THREADS=4"
+set "VICTORY_WIDE_SPIN=0"
+set "VICTORY_LAND_THREADS=3"
+set "VICTORY_LAND_SKIP=1"
+set "VICTORY_GUARD_REST=3000"
+set "VICTORY_REFRESH_FRONT=1"
+set "VICTORY_HEAP_WORKER=1"
+set "VICTORY_RESIDENCY=1"
+set "VICTORY_PLANES=1"
+set "VICTORY_FAST_MATH=30"
+set "VICTORY_FAST_LEGACY=1"
+set "VICTORY_FAST_RCP=1"
+set "VICTORY_SHADER_KEY=source"
+set "VICTORY_SHADER_OPT=63"
+set "VICTORY_ALIAS_DEDUP=1"
+set "VICTORY_COALESCE_BARRIERS=1"
+set "VICTORY_SMART_BARRIERS=1"
+set "VICTORY_ENHANCED_BARRIERS=1"
+set "VICTORY_JOIN_BARRIERS=1"
+set "VICTORY_DEFER_RESIDENT=1"
+set "VICTORY_LANE_CORE=1"
+set "VICTORY_JOIN_PARTS=8"
+set "VICTORY_CARD_STEPS=2"
+set "VICTORY_PLACED_ORDER=0"
+set "VICTORY_CARD_AWAKE=1"
+set "VICTORY_INDIRECT_BATCH=2"
+set "VICTORY_INDIRECT_WINDOW=1"
+set "VICTORY_INDIRECT_REST=0"
+set "VICTORY_UNDER_WIDE=1"
+set "VICTORY_LAND_ECHO=1"
+set "VICTORY_RELAY=2"
+set "VICTORY_RELAY_COPY=1"
+set "VICTORY_LATE_WAIT_LISTS=96"
+set "VICTORY_SETTLE_ROOM=1"
+set "VICTORY_TABLE_STAGES=1"
+set "VICTORY_WIDE_BACK=1"
+set "VICTORY_LAND=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_MAP_THREADS=1"
+set "VICTORY_TITLE_PRIORITIES=0"
+set "VICTORY_D3D12_DRED=faults"
+
+REM Only truly RT-only dead passes skipped (GPU is ~46% busy anyway, CPU-bound):
+REM - CS_RaytracingResolve: dead without BVH, fixes solid white indoor rooms (trustno1 77e13a9)
+REM - CS_RTDistantShadow: 34 traced-shadow shaders dead without BVH (trustno1 77e13a9)
+REM NOTE: NEVER skip CS_GatherRaymarchedLocalLightsClassified (kills all indoor ceiling/room lamps!)
+REM       or CS_IrradianceCache_ (kills indoor GI bounce) or CS_GenerateShadowMasks_HairOnly (blocky hair).
+set "VICTORY_SKIP_COMPUTE_NAMES=CS_RaytracingResolve,CS_RTDistantShadow"
+
+REM Sky-following ambient with anti-whiteout ceiling + 3D fog NaN/Inf scrub + indoor reflection cap
+set "VICTORY_AMBIENT=0.6"
+set "VICTORY_AMBIENT_AIR=0.8"
+set "VICTORY_AMBIENT_REFLECT=0.5"
+set "VICTORY_AMBIENT_SETTLE=200,2.5,2.0"
+REM Keep PORT_CONSTANTS_ORDER=0 by default: clamping 2,164+ indirect calls individually added +15-20 ms/frame on CPU submit.
+set "VICTORY_PORT_CONSTANTS_ORDER=0"
+set "VICTORY_TEXTURE_BACK=1"
+set "VICTORY_READBACK_POOL=1"
+set "VICTORY_READBACK_POOL_MB=128"
+set "VICTORY_TEXBACK_ASYNC=1"
+set "VICTORY_GAMEPAD_MOUSE=1"
+set "VICTORY_MOUSE_CAMERA=1"
+set "VICTORY_MOUSE_SENS=1.0"
+
+REM 16GB RAM + 16GB VRAM RX 6800 budgets:
+REM Keep VRAM-side mirrors/BAR/textures in 16GB LOCAL VRAM (NOT capped low, because low caps spill
+REM into host.shared_buffer in 16GB system RAM and trigger Windows working-set pagefile trims!).
+REM TEXTURE_ROOM_PERCENT=95 + CARD_ROOM_FOR_TARGETS_MB=1024 + TEXTURE_AWAY_MS=500 prevents permanent
+REM "!room" VRAM deadlock at 12.5/14.5 GB (86.5%) while letting unmapped loading-screen slots reclaim.
+set "VICTORY_WINDOW_BUDGET_MB=512"
+set "VICTORY_WINDOW_KB=512"
+set "VICTORY_WINDOW_TAILS=1"
+set "VICTORY_KEEP_FREED=0"
+set "VICTORY_MEMORY_CARD_MB=3072"
+set "VICTORY_CARD_BUFFERS_MIN_KB=256"
+set "VICTORY_CARD_BUFFERS_MB=1536"
+set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
+set "VICTORY_TEXTURE_ROOM_PERCENT=95"
+set "VICTORY_TEXTURE_AWAY_MS=500"
+set "VICTORY_CARD_HASH_LEN=1"
+set "VICTORY_WINDOWS_BAR_MB=2048"
+
+set "VICTORY_TEXTURE_POOL=0"
+set "VICTORY_STAGING_POOL=1"
+set "VICTORY_STAGING_POOL_MB=64"
+set "VICTORY_UPLOAD_AHEAD=0"
+set "VICTORY_SHOW_AFTER=1"
+set "VICTORY_LEVELS_ON_DEMAND=1"
+set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_TEXTURE_STAGE_MB=192"
+set "VICTORY_TEXTURE_STAGE_MS=250"
+set "VICTORY_TEXTURE_LOOK_MS=500"
+set "VICTORY_TEXTURE_CATCHUP=1"
+set "VICTORY_PAGE_WRITES=1"
+set "VICTORY_PIPELINE_WAIT_MS=200"
+set "VICTORY_PIPELINE_WORKERS=2"
+set "VICTORY_BURY_LAG=8"
+
+set "VICTORY_LIVE_CONFIG=%~dp0victory_live.cfg"
+set "VICTORY_LOG_FILE=%~dp0victory_live.log"
+
+set "VICTORY_EXE=%~dp0target\release\victory.exe"
+if not exist "%VICTORY_EXE%" set "VICTORY_EXE=%~dp0target\diag\victory.exe"
+if exist "%~dp0victory.local.cmd" call "%~dp0victory.local.cmd"
+if not "%~1"=="" set "GAME_EXE=%~1"
+if "%GAME_EXE%"=="" if not "%VICTORY_GAME_EXE%"=="" set "GAME_EXE=%VICTORY_GAME_EXE%"
+
+if not exist "%VICTORY_EXE%" (
+    echo [ERROR] Binary not found: "%VICTORY_EXE%"
+    pause
+    exit /b 1
+)
+
+if "%GAME_EXE%"=="" (
+    echo [ERROR] Set GAME_EXE in victory.local.cmd, set VICTORY_GAME_EXE, or pass path as argument:
+    echo         launch_gta6.cmd "D:\Path\To\Your\game_scarlett_master.exe"
+    pause
+    exit /b 1
+)
+
+if not exist "%GAME_EXE%" (
+    echo [ERROR] Game executable not found: "%GAME_EXE%"
+    pause
+    exit /b 1
+)
+
+echo Launching GTA 6 ^(Round 44, Series X Native 4K, Release, Uncapped FPS, 16GB RAM tuned, Ports 1+2+5+6+7^)...
+echo Live log: "%VICTORY_LOG_FILE%"
+"%VICTORY_EXE%" run "%GAME_EXE%" --execute --console series-x > "%VICTORY_LOG_FILE%" 2>&1
+set "EC=%ERRORLEVEL%"
+if not "%EC%"=="0" (
+    echo [ERROR] victory.exe exited with code %EC%.
+    pause
+)
+exit /b %EC%

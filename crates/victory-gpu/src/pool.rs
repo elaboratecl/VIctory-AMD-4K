@@ -27,14 +27,16 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
-const BLOCK: u64 = 64 << 20;
+/// Tuned to 16 MiB (4x smaller than 64 MiB) for 16 GB VRAM / 16 GB RAM:
+/// cuts internal fragmentation while keeping ~300x fewer MakeResident/mapped waits
+/// than VICTORY_TEXTURE_POOL=0.
+const BLOCK: u64 = 16 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
-/// The same of blocks of staging buffers, which are the PC's memory: run
-/// crash-1 held 5.2 GB of them.
-const STAGING_KEPT: usize = 8;
+/// The same while the card has room ([`room`]): 64 MiB max empty spares (16 GB VRAM friendly).
+const SPARE_KEPT: usize = 4;
+/// The same of blocks of staging buffers, which are the PC's memory (32 MiB max for 16 GB RAM).
+const STAGING_KEPT: usize = 2;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 

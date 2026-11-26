@@ -123,7 +123,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -262,6 +262,44 @@ pub mod rdna {
     pub const ALL: u32 = 15;
 }
 
+/// LLVM 3.7 / DXIL `FastMathFlags` emitted on float binary ops (`Add`, `Sub`,
+/// `Mul`, `SDiv`=`FDiv`, `URem`=`FRem`), excluding exact `legacy_mul` ops.
+/// `VICTORY_FAST_MATH` (decimal or `0x` hex, masked to `0x1f`):
+/// - `0` (default when unset): strict IEEE-754 (no flags).
+/// - `0x01`: `UnsafeAlgebra` (`fast` — FMA contraction, reassociation, folding).
+/// - `0x02`: `NoNaNs` (`nnan`).
+/// - `0x04`: `NoInfs` (`ninf`).
+/// - `0x08`: `NoSignedZeros` (`nsz`).
+/// - `0x10`: `AllowReciprocal` (`arcp` — lowers `1.0 / x` to single `v_rcp_f32`).
+/// Recommended: `0x19` (`25` = `fast | nsz | arcp`) or `0x1f` (`31` = all).
+/// Part of the translation: the shader cache keys on it.
+pub fn fast_math() -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let value = std::env::var("VICTORY_FAST_MATH").ok();
+        parse_set(value.as_deref(), 0, 0x1f) as u8
+    })
+}
+
+/// Whether `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` and
+/// `v_mad_f32` / `v_mac_f32` lower directly to plain `FMul` / `FMad` (`v_fma_f32`)
+/// without the 5-instruction `FAbs+FAbs+FMin+fcmp+select` D3D9 `0*inf=0` guard
+/// (`VICTORY_FAST_LEGACY=1`; off by default for strict bit-exact tests).
+/// Part of the translation: the shader cache keys on it.
+pub fn fast_legacy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_LEGACY").is_some_and(|v| v != "0"))
+}
+
+/// Whether `v_rcp_f32` / `v_rcp_iflag_f32` emits LLVM `AllowReciprocal` (`0x10`)
+/// on `fdiv 1.0, x` so AMD RDNA2 lowers it back to a single hardware `v_rcp_f32`
+/// instead of a 12-instruction IEEE-754 division (`VICTORY_FAST_RCP=1`; off by default).
+/// Part of the translation: the shader cache keys on it.
+pub fn fast_rcp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_RCP").is_some_and(|v| v != "0"))
+}
+
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
@@ -300,6 +338,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(fast_math());
+    out.push(u8::from(fast_legacy()));
+    out.push(u8::from(fast_rcp()));
     out
 }
 

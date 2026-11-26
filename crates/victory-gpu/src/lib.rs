@@ -38,6 +38,8 @@ pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod heap_worker;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
@@ -46,10 +48,16 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
 pub mod port_descriptors;
+#[cfg(windows)]
+mod port_journal;
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(windows)]
+mod livecfg;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -122,7 +130,8 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading,
+    title_memory_reading_now_range, title_memory_reading_range, title_memory_remapped,
+    title_memory_remapping, title_memory_remapping_range, title_memory_splitting,
+    title_memory_unmapping, title_memory_written, writing as kernel_will_write,
 };

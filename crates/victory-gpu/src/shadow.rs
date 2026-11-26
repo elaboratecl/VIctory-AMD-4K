@@ -91,6 +91,10 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Profiler counters when `VICTORY_LOG_TOP_COPIES=1`: bytes refreshed up and
+    /// bytes landed back since the last top-copies log.
+    prof_up: AtomicU64,
+    prof_back: AtomicU64,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -334,6 +338,45 @@ pub(crate) fn card_stats() -> [u64; 10] {
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    static LOG_TOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOG_TOP.get_or_init(|| std::env::var_os("VICTORY_LOG_TOP_COPIES").is_some_and(|v| v == "1")) {
+        static TICK: AtomicU64 = AtomicU64::new(0);
+        if TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(3) {
+            let mut entries: Vec<(u64, u64, u64, u64, bool, bool)> = CARDED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(|s| {
+                    let up = s.prof_up.swap(0, Ordering::Relaxed);
+                    let back = s.prof_back.swap(0, Ordering::Relaxed);
+                    if up + back == 0 {
+                        return None;
+                    }
+                    let one_stretch = crate::inplace::stretch(s.start as usize, s.len as usize).is_some();
+                    Some((up + back, s.start, s.len, up, one_stretch, s.window))
+                })
+                .collect();
+            entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let top: Vec<String> = entries
+                .into_iter()
+                .take(10)
+                .map(|(tot, start, len, up, st, win)| {
+                    format!(
+                        "{start:#x}({:.1}MB,up={:.1}MB,back={:.1}MB,stretch={},win={})",
+                        len as f64 / 1048576.0,
+                        up as f64 / 1048576.0,
+                        (tot - up) as f64 / 1048576.0,
+                        u8::from(st),
+                        u8::from(win)
+                    )
+                })
+                .collect();
+            if !top.is_empty() {
+                tracing::info!("top card shadow copies (VICTORY_LOG_TOP_COPIES): {}", top.join(" | "));
+            }
+        }
+    }
     out
 }
 
@@ -492,6 +535,9 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
 fn window_mapped_most() -> u64 {
+    if let Some(mb) = crate::livecfg::get_u64(crate::livecfg::Key::WindowsBarMb) {
+        return mb << 20;
+    }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
@@ -510,7 +556,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * 90
     {
         return None;
     }
@@ -1490,9 +1536,19 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`; defaults
+/// to 3/4 of logical CPUs clamped to 4..=10).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        asked
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(4, |n| (n.get() * 3 / 4).clamp(4, 10))
+            })
+            .clamp(1, 32)
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1504,7 +1560,9 @@ fn workers() -> &'static Workers {
         there: std::sync::atomic::AtomicUsize::new(0),
     });
     STARTED.call_once(|| {
-        for i in 0..wide_threads() {
+        let n = wide_threads();
+        tracing::info!(threads = n, "wide worker pool started (VICTORY_WIDE_THREADS)");
+        for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
@@ -1531,10 +1589,39 @@ fn workers() -> &'static Workers {
     workers
 }
 
+struct WideDone {
+    left: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    wake: std::sync::Condvar,
+}
+
+thread_local! {
+    /// True while this thread is executing a job inside [`wide`] / [`wide_each`],
+    /// preventing recursive [`wide_each`] calls (such as `Shadow::take_all` from
+    /// `Batch::flush_all`) from flooding the shared worker queue and starving
+    /// waiting parents.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct InWideGuard(bool);
+
+impl InWideGuard {
+    fn enter() -> Self {
+        let prev = IN_WIDE.replace(true);
+        Self(prev)
+    }
+}
+
+impl Drop for InWideGuard {
+    fn drop(&mut self) {
+        IN_WIDE.set(self.0);
+    }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || IN_WIDE.get() {
         for job in jobs {
             job();
         }
@@ -1542,18 +1629,24 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new(WideDone {
+        left: std::sync::atomic::AtomicUsize::new(jobs.len()),
+        lock: Mutex::new(()),
+        wake: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
+            let done = done.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                {
+                    let _in_wide = InWideGuard::enter();
+                    job();
+                }
+                if done.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _guard = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    done.wake.notify_all();
                 }
             }));
         }
@@ -1569,10 +1662,12 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| done.left.load(Ordering::Acquire) == 0);
+    if done.left.load(Ordering::Acquire) > 0 {
+        let mut guard = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while done.left.load(Ordering::Acquire) > 0 {
+            guard = done.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -1586,6 +1681,12 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n < 2 || IN_WIDE.get() {
+        for i in 0..n {
+            work(i);
+        }
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -3011,6 +3112,9 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    if let Some(live_ms) = crate::livecfg::get_u64(crate::livecfg::Key::WindowIdleMs) {
+        idle_ms = live_ms;
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3196,6 +3300,8 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+        prof_up: AtomicU64::new(0),
+        prof_back: AtomicU64::new(0),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -4159,6 +4265,7 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        drop(copied);
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
         if crate::watch::light() {
@@ -4176,10 +4283,11 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
-        let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        const LONG: usize = 256 << 10;
+        const PART: usize = 128 << 10;
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
+        self.prof_up.fetch_add(bytes as u64, Ordering::Relaxed);
+        if bytes < LONG || !crate::watch::light() || IN_WIDE.get() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -4208,6 +4316,7 @@ impl Shadow {
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
     fn note_landing(&self, from: usize, to: usize) {
+        self.prof_back.fetch_add(to.saturating_sub(from) as u64, Ordering::Relaxed);
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
         let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
@@ -4251,35 +4360,77 @@ impl Shadow {
                 at = next;
             }
         }
+        let mut echo_same = 0u64;
+        let mut echo_diff = 0u64;
+        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let safe = crate::safecopy::on();
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to);
                     continue;
                 }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                    let n = next - at;
+                    // Fast path: whole 4 KiB page -> single-pass AVX2 compare+copy directly
+                    // from title memory into `self.data` (zero temp buffer, zero `rep movsb`,
+                    // zero writes on the ~50 MB/frame of unchanged landing echoes).
+                    if safe && n == KERNEL_PAGE {
+                        // SAFETY: inside the mapping of the copy's CPU side, exclusively held
+                        // for this refresh; `take_page` faults safely on unmapped title pages.
+                        let held_ptr = unsafe { self.data.add(at - start) };
+                        if let Some(changed) = unsafe { crate::safecopy::take_page(at as *const u8, held_ptr, n) } {
+                            if changed {
+                                echo_diff += n as u64;
+                                let (lo, hi) = (at - start, next - start);
+                                match dirty_runs.last_mut() {
+                                    Some(last) if last.1 == lo => last.1 = hi,
+                                    _ => dirty_runs.push((lo, hi)),
+                                }
+                            } else {
+                                echo_same += n as u64;
+                            }
+                            at = next;
+                            continue;
+                        }
+                    }
+                    // Fallback for partial edge pages or unmapped title pages (reads as zeros).
+                    title.resize(n, 0);
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    let title_slice = &title[..n];
+                    // SAFETY: inside the mapping of the copy's CPU side, as above.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                    if title_slice == held {
+                        echo_same += n as u64;
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        echo_diff += n as u64;
+                        held.copy_from_slice(title_slice);
+                        let (lo, hi) = (at - start, next - start);
+                        match dirty_runs.last_mut() {
+                            Some(last) if last.1 == lo => last.1 = hi,
+                            _ => dirty_runs.push((lo, hi)),
+                        }
                     }
                     at = next;
                 }
             }
         });
+        if echo_same != 0 {
+            ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+        }
+        if echo_diff != 0 {
+            ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
+        }
+        if !dirty_runs.is_empty() {
+            if keeps() {
+                for &(lo, hi) in &dirty_runs {
+                    self.changed(lo, hi);
+                }
+            }
+            self.card_changed_runs(dirty_runs.into_iter());
+        }
         to - from
     }
 
@@ -4312,11 +4463,19 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
-                }
+                let runs = if whole {
+                    held.copy_from_slice(title);
+                    self.changed(at - start, at - start + n);
+                    vec![(0, n)]
+                } else {
+                    // Single-pass AVX2 compare+copy (`word_runs_put`) instead of
+                    // scalar `dword_runs` + separate `copy_from_slice` loop.
+                    let runs = word_runs_put(at, title, held);
+                    for &(a, len) in &runs {
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    runs
+                };
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);

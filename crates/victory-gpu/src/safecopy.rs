@@ -99,6 +99,8 @@ std::arch::global_asm!(
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
     "je 5f",
+    "test eax, eax",
+    "jz 8f",
     "victory_safe_merge_at:",
     "vmovdqu ymm2, ymmword ptr [rcx]",
     "vpblendvb ymm3, ymm0, ymm2, ymm1",
@@ -113,7 +115,12 @@ std::arch::global_asm!(
     "jmp 7f",
     "3:",
     "vmovdqu ymmword ptr [rcx], ymm3",
+    "jmp 7f",
+    "8:",
+    "vmovdqu ymmword ptr [rcx], ymm0",
     "victory_safe_merge_after:",
+    "add r11, 8",
+    "jmp 4f",
     "7:",
     "popcnt eax, eax",
     "add r11, rax",
@@ -171,6 +178,44 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_take_page",
+    ".globl victory_safe_take_page_at",
+    ".globl victory_safe_take_page_after",
+    ".globl victory_safe_take_page_failed",
+    // rcx title memory, rdx held copy, r8 count of 64-byte blocks (e.g. 64 for 4 KiB).
+    // Single-pass AVX2 compare+copy: reads title once, writes held only on differing 64B lines.
+    // Returns eax: 0 = fault reading title, 1 = mapped & identical, 2 = mapped & changed.
+    "victory_safe_take_page:",
+    "mov r10d, 1",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_take_page_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "victory_safe_take_page_after:",
+    "vpcmpeqb ymm2, ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm3, ymm1, ymmword ptr [rdx + 32]",
+    "vpand ymm4, ymm2, ymm3",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 4f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "mov r10d, 2",
+    "4:",
+    "add rcx, 64",
+    "add rdx, 64",
+    "dec r8",
+    "jnz 2b",
+    "3:",
+    "vzeroupper",
+    "mov eax, r10d",
+    "ret",
+    "victory_safe_take_page_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -190,6 +235,27 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_take_page(title: *const u8, held: *mut u8, blocks64: usize) -> u32;
+    fn victory_safe_take_page_at();
+    fn victory_safe_take_page_after();
+    fn victory_safe_take_page_failed();
+}
+
+/// Single-pass AVX2 compare+copy of `len` bytes (must be a multiple of 64,
+/// inside one 4 KiB page so any fault happens on the first load before mutating
+/// `held`). Returns `None` on fault, `Some(false)` if identical, `Some(true)`
+/// if any byte differed (in which case `held` is already updated in place).
+///
+/// # Safety
+/// `held` holds `len` bytes exclusively; `title` is title memory; [`on`] is active.
+pub(crate) unsafe fn take_page(title: *const u8, held: *mut u8, len: usize) -> Option<bool> {
+    debug_assert!(len.is_multiple_of(64));
+    // SAFETY: a fault reading `title` exits via `victory_safe_take_page_failed`.
+    match unsafe { victory_safe_take_page(title, held, len / 64) } {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    }
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -417,7 +483,11 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_take_page_at as *const () as usize, victory_safe_take_page_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_take_page_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -898,5 +968,33 @@ mod tests {
         let merged = unsafe { merge(at as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false) };
         assert!(!merged.there);
         assert!(guarded(at), "the merge's fault cleared the guard flag");
+    }
+
+    /// Single-pass `take_page`: identical returns `Some(false)`, changed updates
+    /// `held` in place and returns `Some(true)`, unmapped/guard returns `None`
+    /// without mutating `held` or dropping the guard flag.
+    #[test]
+    fn take_page_compares_copies_and_faults_safely() {
+        assert!(on());
+        let pages = Pages::new(2 << 12);
+        pages.fill();
+        // SAFETY: inside our 2-page allocation.
+        let mut held = unsafe { std::slice::from_raw_parts(pages.0, 4096) }.to_vec();
+        assert_eq!(unsafe { take_page(pages.0, held.as_mut_ptr(), 4096) }, Some(false));
+        held[0] ^= 0x11;
+        held[4095] ^= 0x22;
+        assert_eq!(unsafe { take_page(pages.0, held.as_mut_ptr(), 4096) }, Some(true));
+        assert_eq!(held, unsafe { std::slice::from_raw_parts(pages.0, 4096) });
+        assert_eq!(unsafe { take_page(pages.0, held.as_mut_ptr(), 4096) }, Some(false));
+        let before = held.clone();
+        // SAFETY: decommit second page, then test fault-safety.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        assert_eq!(unsafe { take_page(pages.0.add(4096), held.as_mut_ptr(), 4096) }, None);
+        assert_eq!(held, before);
+        let guarded_pages = guard_second_page();
+        let at = guarded_pages.0.addr() + 4096;
+        assert_eq!(unsafe { take_page(at as *const u8, held.as_mut_ptr(), 4096) }, None);
+        assert!(guarded(at), "take_page fault cleared the guard flag");
+        assert_eq!(held, before);
     }
 }

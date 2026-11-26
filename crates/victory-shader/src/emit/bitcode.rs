@@ -226,6 +226,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Instructions whose float ops must stay strict IEEE-754 even under `VICTORY_FAST_MATH`.
+    precise: std::collections::HashSet<u32>,
+    /// Float division instructions marked `AllowReciprocal` (`0x10`) for hardware `v_rcp_f32`.
+    arcp: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -419,6 +423,22 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    pub fn bin_exact(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
+        let ty = self.type_of(a);
+        let v = self.push(block, ty, Op::Bin(op, a, b));
+        if let V::Inst(i) = v {
+            self.precise.insert(i);
+        }
+        v
+    }
+    pub fn bin_arcp(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
+        let ty = self.type_of(a);
+        let v = self.push(block, ty, Op::Bin(op, a, b));
+        if let V::Inst(i) = v {
+            self.arcp.insert(i);
+        }
+        v
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -839,7 +859,22 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double);
+                        let mut fmf = if is_float && !self.precise.contains(&i) {
+                            super::fast_math()
+                        } else {
+                            0
+                        };
+                        if is_float && self.arcp.contains(&i) {
+                            fmf |= 0x10;
+                        }
+                        if fmf != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(fmf)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
