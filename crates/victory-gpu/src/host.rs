@@ -7957,6 +7957,8 @@ impl HostList {
 
     /// Detiles the textures the list uploads now, ahead of its submission
     /// ([`crate::texture::Staging::refresh_ahead`]); how many were left.
+    /// Parallelized across the wide worker pool when several textures are
+    /// batched so world-load detiling scales across CPU cores.
     pub(crate) fn refresh_textures_ahead(&self) -> u64 {
         let textures: Vec<_> = self
             .deferred()
@@ -7967,7 +7969,17 @@ impl HostList {
                 _ => None,
             })
             .collect();
-        textures.iter().filter(|staging| !staging.refresh_ahead()).count() as u64
+        if textures.len() < 4 || !wide_textures() {
+            return textures.iter().filter(|staging| !staging.refresh_ahead()).count() as u64;
+        }
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let left_for = left.clone();
+        crate::shadow::wide_each(textures.len(), move |i| {
+            if !textures[i].refresh_ahead() {
+                left_for.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        left.load(Ordering::Relaxed)
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -9827,6 +9839,9 @@ impl Meter {
                     u8::from(crate::descriptor::host::show_new_later()),
                     crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
                 );
+                if let Some(line) = crate::texstore::line() {
+                    tracing::info!("{line}");
+                }
                 if crate::resource::held_only() {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                     let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
