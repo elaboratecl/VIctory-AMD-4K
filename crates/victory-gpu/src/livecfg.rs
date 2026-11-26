@@ -29,9 +29,10 @@ pub(crate) enum Key {
     HdrCap = 10,
     ExposureForce = 11,
     ExposureTrace = 12,
+    ExposureMaxEv = 13,
 }
 
-const COUNT: usize = 13;
+const COUNT: usize = 14;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
 static LAST_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
@@ -110,6 +111,7 @@ fn parse_key(name: &str) -> Option<(Key, bool)> {
         "ambient_reflect_pct" => Some((Key::AmbientReflectPct, false)),
         "hdr_cap" | "VICTORY_HDR_SCRUB_MAX" => Some((Key::HdrCap, false)),
         "exposure_ev_x10" | "exposure_force" | "VICTORY_EXPOSURE_EV_X10" => Some((Key::ExposureForce, false)),
+        "exposure_max_ev_x10" | "VICTORY_EXPOSURE_MAX_EV_X10" => Some((Key::ExposureMaxEv, false)),
         "exposure_trace" | "VICTORY_EXPOSURE_TRACE" => Some((Key::ExposureTrace, true)),
         "bury_lag" | "VICTORY_BURY_LAG" => Some((Key::BuryLag, false)),
         _ => None,

@@ -4009,7 +4009,10 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             let pipe = crate::pipeline::host_pipeline(self.pipeline as This);
-            self.after_exposure(list, pipe);
+            if self.after_exposure(list, pipe) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
             self.drew(pipe);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4120,7 +4123,10 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             let pipe = crate::pipeline::host_pipeline(self.pipeline as This);
-            self.after_exposure(list, pipe);
+            if self.after_exposure(list, pipe) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
             self.drew(pipe);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4131,21 +4137,33 @@ impl State {
         }
     }
 
-    /// Inspects and optionally overrides `PS_CalculateExposure`'s 1x1 RGBA32F
-    /// render target (`[multiplier = 2^EV, EV, EV, 1.0]`, per Belobug #139)
-    /// live via `exposure_ev_x10` in `victory_live.cfg` (e.g. 55 = -5.5 EV
-    /// indoors, 75 = -7.5 EV bright room, 98 = -9.8 EV noon; 0 = off).
-    fn after_exposure(&self, list: &HostList, p: Option<&HostPipeline>) {
+    /// Inspects and automatically clamps (or optionally overrides)
+    /// `PS_CalculateExposure`'s 1x1 `RGBA32F` render target
+    /// (`[multiplier = 2^EV, EV, EV, 1.0]`, per Belobug #139):
+    /// - `exposure_ev_x10 > 0`: manual fixed `-EV` override (e.g. `75` = `-7.5 EV`).
+    /// - `exposure_max_ev_x10 > 0` (or `VICTORY_EXPOSURE_MAX_EV_X10`, default `65` = `-6.5 EV`):
+    ///   1-thread GPU ceiling clamp — leaves normal daylight/indoors untouched,
+    ///   only prevents whiteout EV runaway and scrubs NaN/Inf.
+    fn after_exposure(&self, list: &HostList, p: Option<&HostPipeline>) -> bool {
         let Some(p) = p else {
-            return;
+            return false;
         };
         if !p.stages.iter().any(|s| s.shader.is_exposure) {
-            return;
+            return false;
         }
         let Some(host) = crate::host::host() else {
-            return;
+            return false;
         };
         let ev_x10 = crate::livecfg::get_u64(crate::livecfg::Key::ExposureForce).unwrap_or(0);
+        static DEFAULT_MAX_EV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let default_max_ev = *DEFAULT_MAX_EV.get_or_init(|| {
+            std::env::var("VICTORY_EXPOSURE_MAX_EV_X10")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(65)
+        });
+        let max_ev_x10 = crate::livecfg::get_u64(crate::livecfg::Key::ExposureMaxEv).unwrap_or(default_max_ev);
+        let mut changed_compute = false;
         for (idx, &t) in self.targets.iter().enumerate() {
             let Some(tex) = crate::resource::host_resource(t as This) else {
                 continue;
@@ -4170,8 +4188,14 @@ impl State {
                 let rtv = host.rtv(Some(tex), None);
                 // SAFETY: `tex` is bound as RTV on `list` in RENDER_TARGET state.
                 unsafe { list.list.ClearRenderTargetView(rtv, &[mult, ev, ev, 1.0], None) };
+            } else if max_ev_x10 > 0 && desc.Width == 1 && desc.Height == 1 && desc.Format.0 == 2 {
+                let max_ev = -((max_ev_x10 as f32) / 10.0);
+                if crate::ambient::clamp_exposure_1x1(list, tex, max_ev) {
+                    changed_compute = true;
+                }
             }
         }
+        changed_compute
     }
 }
 

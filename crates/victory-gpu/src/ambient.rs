@@ -575,6 +575,23 @@ void scrub_f1(uint3 at : SV_DispatchThreadID) {
     if (most > 0.0 && v > most) hdr1[at.xy] = most;
 }
 #endif
+#ifdef CLAMP_EXP
+// Automatic ceiling clamp on PS_CalculateExposure's 1x1 RGBA32F output
+// (`[multiplier = 2^EV, EV, EV, 1.0]`, Belobug #139). Normal daylight (-9.75 EV)
+// and normal indoors (-6.5..-8 EV) pass through untouched; NaN/Inf or runaway
+// bright EV (e.g. bank robbery whiteout > max_ev) is clamped to `most` (`max_ev`).
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void clamp_exp() {
+    float4 e = cells[0];
+    float ev = e.g;
+    bool bad = isnan(ev) || isinf(ev) || isnan(e.r) || isinf(e.r) || !(e.r > 0.0);
+    float clamped = bad ? constant : clamp(ev, -14.0, most);
+    if (bad || clamped != ev) {
+        cells[0] = float4(exp2(clamped), clamped, clamped, 1.0);
+    }
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -594,8 +611,10 @@ struct Pass {
     scrub_f3: ID3D12PipelineState,
     scrub_f4: ID3D12PipelineState,
     scrub_f1: ID3D12PipelineState,
+    clamp_exp: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    exp_buf: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -629,6 +648,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let scrub_f3 = pipeline("SCRUB_F3", s!("scrub_f3"))?;
     let scrub_f4 = pipeline("SCRUB_F4", s!("scrub_f4"))?;
     let scrub_f1 = pipeline("SCRUB_F1", s!("scrub_f1"))?;
+    let clamp_exp = pipeline("CLAMP_EXP", s!("clamp_exp"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -642,8 +662,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         scrub_f3,
         scrub_f4,
         scrub_f1,
+        clamp_exp,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        exp_buf: made(256)?,
     })
 }
 
@@ -805,6 +827,96 @@ pub(crate) fn scrub_2d(
         l.SetPipelineState(pso);
         l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         uav_barrier(l);
+    }
+    true
+}
+
+/// Automatically clamps `PS_CalculateExposure`'s 1x1 `RGBA32F` render target
+/// (`[2^EV, EV, EV, 1.0]`) so `EV <= max_ev` (e.g. `-6.5 EV`) and `NaN`/`Inf`
+/// are scrubbed, while normal darker/outdoor exposure passes through untouched.
+pub(crate) fn clamp_exposure_1x1(list: &HostList, target: &ID3D12Resource, max_ev: f32) -> bool {
+    let Some(pass) = pass() else {
+        return false;
+    };
+    list.keep(&pass.exp_buf);
+    list.keep(&pass.points);
+    let mut words = [0u32; 15];
+    words[1] = max_ev.to_bits(); // constant: fallback EV if NaN/Inf
+    words[9] = max_ev.to_bits(); // most: upper EV ceiling (e.g. -6.5)
+    let tex_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(target.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let buf_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(pass.exp_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Width: 1,
+                    Height: 1,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            },
+        },
+    };
+    let barrier = |res: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    let l = &list.list;
+    // SAFETY: `target` is a 1x1 RGBA32F RTV currently in RENDER_TARGET state;
+    // `pass.exp_buf` is a 256-byte default-heap UAV buffer in COMMON state.
+    unsafe {
+        let b1 = [
+            barrier(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+        ];
+        l.ResourceBarrier(&b1);
+        l.CopyTextureRegion(&buf_loc, 0, 0, 0, &tex_loc, None);
+        let b2 = [
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ];
+        l.ResourceBarrier(&b2);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRootUnorderedAccessView(3, pass.exp_buf.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetPipelineState(&pass.clamp_exp);
+        l.Dispatch(1, 1, 1);
+        let b3 = [
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            barrier(target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        ];
+        l.ResourceBarrier(&b3);
+        l.CopyTextureRegion(&tex_loc, 0, 0, 0, &buf_loc, None);
+        let b4 = [
+            barrier(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+        ];
+        l.ResourceBarrier(&b4);
+        // Drop cloned COM refs stored in ManuallyDrop locations & barriers.
+        for mut b in b1.into_iter().chain(b2).chain(b3).chain(b4) {
+            let t = &mut *b.Anonymous.Transition;
+            std::mem::ManuallyDrop::drop(&mut t.pResource);
+            std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition);
+        }
+        let mut tex_loc = tex_loc;
+        let mut buf_loc = buf_loc;
+        std::mem::ManuallyDrop::drop(&mut tex_loc.pResource);
+        std::mem::ManuallyDrop::drop(&mut buf_loc.pResource);
     }
     true
 }
