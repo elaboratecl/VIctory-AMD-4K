@@ -1190,6 +1190,9 @@ pub(crate) struct HostTexture {
     /// many levels the copy put in (its views show them).
     pub(crate) prefill: std::sync::Mutex<Option<(u32, std::sync::Arc<Vec<u8>>)>>,
     pub(crate) prefilled: std::sync::atomic::AtomicU32,
+    /// Whether `texture` was placed inside a `crate::pool` heap (only placed
+    /// resources may receive `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`).
+    pub(crate) pooled: bool,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1631,7 +1634,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1663,9 +1666,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+        let (texture, pooled) = match texture {
+            Some(texture) => (Some(texture), false),
+            None => match host_texture(&r.desc.from_level(base), r.host.state, clear) {
+                Some((t, pooled)) => (Some(t), pooled),
+                None => (None, false),
+            },
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1689,6 +1695,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.pooled = pooled;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2389,6 +2396,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
+            pooled: false,
             flags,
         }
     }
@@ -2416,6 +2424,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
+            pooled: false,
             flags,
         }
     }
@@ -2513,19 +2522,19 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     host_texture_as(desc, state, clear, false)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// tiles level by level (`crate::tiles`). Returns `(resource, pooled)`.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2582,7 +2591,8 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -2598,7 +2608,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     // When `VICTORY_SHOW_AFTER=1` or `VICTORY_HEAP_WORKER=1` defers descriptor
@@ -2671,7 +2681,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made

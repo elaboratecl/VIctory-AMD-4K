@@ -838,7 +838,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) {
-            record_upload(list, resource, texture, &staging, &source, 0);
+            record_upload(list, resource, texture, copy.pooled, &staging, &source, 0);
             staging.uploaded.store(true, Relaxed);
             return;
         }
@@ -862,7 +862,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
-    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    record_upload(list, resource, texture, copy.pooled, &staging, &staging.buffer, staging.base);
     // A host copy made whole from the store (`crate::texstore`): its larger
     // levels, once, right after the texture entered COPY_DEST.
     let prefill = copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -992,6 +992,7 @@ fn record_upload(
     list: &HostList,
     resource: This,
     texture: &ID3D12Resource,
+    pooled: bool,
     staging: &Staging,
     source: &ID3D12Resource,
     base: u64,
@@ -1000,7 +1001,9 @@ fn record_upload(
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // Only valid on placed resources (D3D12 rejects aliasing barriers on
+    // committed resources with E_INVALIDARG on CommandList::Close).
+    if pooled && !staging.uploaded.load(Relaxed) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
