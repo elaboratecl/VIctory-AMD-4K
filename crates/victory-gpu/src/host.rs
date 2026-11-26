@@ -4227,15 +4227,16 @@ fn read_backs(list: &HostList) {
                 // The walls / exposure trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float exposure metering targets).
                 static EXP_TRACE: OnceLock<bool> = OnceLock::new();
-                let exp_trace = *EXP_TRACE.get_or_init(|| {
+                let exp_env = *EXP_TRACE.get_or_init(|| {
                     std::env::var_os("VICTORY_EXPOSURE_TRACE").is_some_and(|v| v == "1")
                 });
+                let exp_trace = crate::livecfg::get_bool(crate::livecfg::Key::ExposureTrace).unwrap_or(exp_env);
                 if (walls_trace() || exp_trace) && *rows == 1 && *row <= 96 {
                     let mut values = [0f32; 24];
                     std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
                     let slice = &values[..*row / 4];
                     let frame = crate::frame::current();
-                    let bad = slice.iter().any(|v| !v.is_finite() || *v > 100.0);
+                    let bad = slice.iter().any(|v| !v.is_finite() || *v > 100_000.0);
                     static LAST_EXP_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if walls_trace()
                         || bad

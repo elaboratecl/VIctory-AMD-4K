@@ -4008,7 +4008,9 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            let pipe = crate::pipeline::host_pipeline(self.pipeline as This);
+            self.after_exposure(list, pipe);
+            self.drew(pipe);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4117,13 +4119,58 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            let pipe = crate::pipeline::host_pipeline(self.pipeline as This);
+            self.after_exposure(list, pipe);
+            self.drew(pipe);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// Inspects and optionally overrides `PS_CalculateExposure`'s 1x1 RGBA32F
+    /// render target (`[multiplier = 2^EV, EV, EV, 1.0]`, per Belobug #139)
+    /// live via `exposure_ev_x10` in `victory_live.cfg` (e.g. 55 = -5.5 EV
+    /// indoors, 75 = -7.5 EV bright room, 98 = -9.8 EV noon; 0 = off).
+    fn after_exposure(&self, list: &HostList, p: Option<&HostPipeline>) {
+        let Some(p) = p else {
+            return;
+        };
+        if !p.stages.iter().any(|s| s.shader.is_exposure) {
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let ev_x10 = crate::livecfg::get_u64(crate::livecfg::Key::ExposureForce).unwrap_or(0);
+        for (idx, &t) in self.targets.iter().enumerate() {
+            let Some(tex) = crate::resource::host_resource(t as This) else {
+                continue;
+            };
+            // SAFETY: live D3D12 resource.
+            let desc = unsafe { tex.GetDesc() };
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
+                tracing::info!(
+                    pipeline = %p.name,
+                    rt_index = idx,
+                    target = format_args!("{t:#x}"),
+                    size = ?[desc.Width as u32, desc.Height],
+                    format = desc.Format.0,
+                    flags = desc.Flags.0,
+                    "PS_CalculateExposure render target observed"
+                );
+            }
+            if ev_x10 > 0 && desc.Width <= 4 && desc.Height <= 4 {
+                let ev = -((ev_x10 as f32) / 10.0);
+                let mult = 2.0f32.powf(ev);
+                let rtv = host.rtv(Some(tex), None);
+                // SAFETY: `tex` is bound as RTV on `list` in RENDER_TARGET state.
+                unsafe { list.list.ClearRenderTargetView(rtv, &[mult, ev, ev, 1.0], None) };
+            }
         }
     }
 }

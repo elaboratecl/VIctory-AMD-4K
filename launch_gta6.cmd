@@ -80,9 +80,9 @@ set "VICTORY_AMBIENT=0.6"
 set "VICTORY_AMBIENT_AIR=0.8"
 set "VICTORY_AMBIENT_REFLECT=0.5"
 set "VICTORY_AMBIENT_SETTLE=200,2.5,2.0"
-set "VICTORY_HDR_SCRUB=1"
+set "VICTORY_HDR_SCRUB=0"
 set "VICTORY_HDR_SCRUB_MAX=16"
-set "VICTORY_EXPOSURE_TRACE=0"
+set "VICTORY_EXPOSURE_TRACE=1"
 REM Keep PORT_CONSTANTS_ORDER=0 by default: clamping 2,164+ indirect calls individually added +15-20 ms/frame on CPU submit.
 set "VICTORY_PORT_CONSTANTS_ORDER=0"
 set "VICTORY_TEXTURE_BACK=1"
@@ -131,6 +131,15 @@ set "VICTORY_LIVE_CONFIG=%~dp0victory_live.cfg"
 set "VICTORY_LOG_FILE=%~dp0victory_live.log"
 
 set "VICTORY_EXE=%~dp0target\release\victory.exe"
+if exist "%~dp0target\fast\victory.exe" (
+    if not exist "%VICTORY_EXE%" (
+        set "VICTORY_EXE=%~dp0target\fast\victory.exe"
+    ) else (
+        for /f "delims=" %%F in ('powershell -NoProfile -Command "if ((Get-Item '%~dp0target\fast\victory.exe').LastWriteTime -gt (Get-Item '%~dp0target\release\victory.exe').LastWriteTime) { 'fast' }"') do (
+            if "%%F"=="fast" set "VICTORY_EXE=%~dp0target\fast\victory.exe"
+        )
+    )
+)
 if not exist "%VICTORY_EXE%" set "VICTORY_EXE=%~dp0target\diag\victory.exe"
 if exist "%~dp0victory.local.cmd" call "%~dp0victory.local.cmd"
 if not "%~1"=="" set "GAME_EXE=%~1"

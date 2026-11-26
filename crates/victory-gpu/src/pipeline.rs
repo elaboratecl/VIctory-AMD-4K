@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// Serves rays that do not run (`CS_ScreenProbes_ActivateRays`, belobug 6986a57).
     #[cfg(windows)]
     pub(crate) idle_without_rays: bool,
+    /// `PS_CalculateExposure` pixel shader (exposure metering / adaptation output).
+    #[cfg(windows)]
+    pub(crate) is_exposure: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -215,6 +218,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             if stage == "compute" {
                 log_hot_compute_name(&hash, bytes);
             }
+            #[cfg(windows)]
+            let is_exposure = stage == "pixel"
+                && symbol.as_deref().is_some_and(|s| s.contains("PS_CalculateExposure"));
             Arc::new(Shader {
                 stage,
                 hash,
@@ -225,6 +231,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 idle_without_rays,
+                #[cfg(windows)]
+                is_exposure,
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })

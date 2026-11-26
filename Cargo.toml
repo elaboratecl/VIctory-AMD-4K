@@ -79,3 +79,13 @@ codegen-units = 1
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# Fast iteration build (~15-25s incremental on 6c/12t vs ~2m30s LTO release):
+# opt-level=2, multi-threaded codegen, incremental cache, no LTO, no PDB bloat.
+[profile.fast]
+inherits = "release"
+opt-level = 2
+debug = false
+lto = "off"
+codegen-units = 32
+incremental = true
