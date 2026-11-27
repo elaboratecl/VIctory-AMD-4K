@@ -648,8 +648,18 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Passes after which every buffer slot of the heap was looked at again.
+/// Passes after which every buffer slot of the heap was looked at again
+/// (`VICTORY_HEAP_ROUND`: 16, 32, or 64; default 16).
 const HEAP_ROUND: u64 = 16;
+
+fn heap_round() -> u64 {
+    static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROUND.get_or_init(|| match std::env::var("VICTORY_HEAP_ROUND").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(32) => 32,
+        Some(64) => 64,
+        _ => HEAP_ROUND,
+    })
+}
 
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
@@ -665,9 +675,19 @@ fn heap_spread() -> bool {
 }
 
 /// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+/// ([`State::heap_buffers`]), stored as a compact sparse-set so `ranges()` and
+/// `forget_part()` touch only live buffer slots instead of scanning >1M sparse
+/// descriptor heap slots every frame.
+struct HeapRanges<T> {
+    index: Vec<u32>,
+    entries: Vec<(u32, (T, u64, u64))>,
+}
+
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self { index: Vec::new(), entries: Vec::new() }
+    }
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -690,30 +710,80 @@ pub(crate) struct BufferSweep {
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
     }
 }
 
 impl<T> HeapRanges<T> {
+    fn clear(&mut self) {
+        for &(slot, _) in &self.entries {
+            if let Some(pos) = self.index.get_mut(slot as usize) {
+                *pos = u32::MAX;
+            }
+        }
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn get(&self, slot: u32) -> Option<&(T, u64, u64)> {
+        let pos = *self.index.get(slot as usize)?;
+        (pos != u32::MAX).then(|| &self.entries[pos as usize].1)
+    }
+
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
-            return;
+        let idx = slot as usize;
+        match range {
+            Some(val) => {
+                if idx >= self.index.len() {
+                    self.index.resize(idx + 1, u32::MAX);
+                }
+                let pos = self.index[idx];
+                if pos != u32::MAX {
+                    self.entries[pos as usize].1 = val;
+                } else {
+                    let new_pos = self.entries.len() as u32;
+                    self.entries.push((slot, val));
+                    self.index[idx] = new_pos;
+                }
+            }
+            None => {
+                if idx >= self.index.len() {
+                    return;
+                }
+                let pos = self.index[idx];
+                if pos == u32::MAX {
+                    return;
+                }
+                self.index[idx] = u32::MAX;
+                let pos = pos as usize;
+                self.entries.swap_remove(pos);
+                if let Some(&(moved_slot, _)) = self.entries.get(pos) {
+                    self.index[moved_slot as usize] = pos as u32;
+                }
+            }
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
-        }
-        self.0[slot] = range;
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        let mut i = 0;
+        while i < self.entries.len() {
+            let slot = self.entries[i].0;
+            if slot % parts == part {
+                self.index[slot as usize] = u32::MAX;
+                self.entries.swap_remove(i);
+                if let Some(&(moved_slot, _)) = self.entries.get(i) {
+                    self.index[moved_slot as usize] = i as u32;
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.entries.iter().map(|(_, v)| v)
     }
 }
 
@@ -726,7 +796,7 @@ mod heap_range_tests {
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -737,7 +807,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.get(slot).is_none(), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -745,6 +815,9 @@ mod heap_range_tests {
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+        ranges.clear();
+        assert_eq!(ranges.ranges().count(), 0);
+        assert!(ranges.get(0).is_none());
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -756,7 +829,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -942,15 +1015,20 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let round = heap_round();
+    let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = ((*passes % round) as u32, round as u32);
         ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+        let mut slots = match parts {
+            32 => host.buffer_slots_of::<32>(part),
+            64 => host.buffer_slots_of::<64>(part),
+            _ => host.buffer_slots_of::<16>(part),
+        };
         slots.extend(changed);
         slots
     } else {
