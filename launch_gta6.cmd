@@ -131,14 +131,18 @@ set "VICTORY_TEXTURE_STAGE_MB=96"
 set "VICTORY_TEXTURE_STAGE_MS=200"
 set "VICTORY_TEXTURE_LOOK_MS=500"
 set "VICTORY_TEXTURE_CATCHUP=0"
-REM Persistent level-0 texture store (RAM-capped at 64 MB, disk-capped at 8 GB) for instant repeat-run high-res textures
+REM Persistent level-0 texture store (RAM-capped at 64 MB, disk-capped at 12 GB) for instant repeat-run high-res textures
 set "VICTORY_TEXTURE_STORE=%LOCALAPPDATA%\victory\cache\textures"
 set "VICTORY_TEXTURE_STORE_RAM_MB=64"
-set "VICTORY_TEXTURE_STORE_MAX_MB=8192"
+set "VICTORY_TEXTURE_STORE_MAX_MB=12288"
+REM Offload CPU texture detiling (~17 ms/frame) to RX 6800 compute prelude (fxceless 3461f52f, byte-exact)
+set "VICTORY_GPU_DETILE=1"
 set "VICTORY_PAGE_WRITES=1"
 set "VICTORY_PIPELINE_WAIT_MS=200"
 set "VICTORY_PIPELINE_WORKERS=6"
 set "VICTORY_PIPELINE_LOWEST=0"
+REM Cap slow PSO compiles on first use too so 16GB RAM + 6c/12t stay smooth (avatarmanz PR #56)
+set "VICTORY_PIPELINE_LOW_MEMORY=1"
 set "VICTORY_BURY_LAG=8"
 
 set "VICTORY_LIVE_CONFIG=%~dp0victory_live.cfg"

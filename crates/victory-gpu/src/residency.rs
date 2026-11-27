@@ -143,6 +143,7 @@ pub(crate) fn refresh() {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
             crate::texstore::trim();
+            crate::texture::trim_linear_spares();
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),
