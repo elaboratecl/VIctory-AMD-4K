@@ -135,8 +135,8 @@ REM Persistent level-0 texture store (RAM-capped at 64 MB, disk-capped at 12 GB)
 set "VICTORY_TEXTURE_STORE=%LOCALAPPDATA%\victory\cache\textures"
 set "VICTORY_TEXTURE_STORE_RAM_MB=64"
 set "VICTORY_TEXTURE_STORE_MAX_MB=12288"
-REM Offload CPU texture detiling (~17 ms/frame) to RX 6800 compute prelude (fxceless 3461f52f, byte-exact)
-set "VICTORY_GPU_DETILE=1"
+REM Keep GPU_DETILE=0 on 16GB RAM: per-staging committed UAV buffers spilled GPU shared to 7.48 GB (0x8007000E OOM) in cutscenes and added +20-70ms prelude overhead; CPU detile + 12GB texstore is ~3-4 ms/frame and clean
+set "VICTORY_GPU_DETILE=0"
 set "VICTORY_PAGE_WRITES=1"
 set "VICTORY_PIPELINE_WAIT_MS=200"
 set "VICTORY_PIPELINE_WORKERS=6"

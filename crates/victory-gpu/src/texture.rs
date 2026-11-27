@@ -2208,9 +2208,17 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    // On the card's way (`VICTORY_GPU_DETILE`): detile in prelude compute pass
-    // into a device-local linear buffer if every subresource is supported.
-    let gpu = if crate::gpudetile::on() && crate::gpudetile::detiler().is_some() {
+    let speculative = PICKING.get().is_some() && !BAKING.get();
+    let is_once = once() && !on_demand && PICKING.get().is_some();
+    // On the card's way (`VICTORY_GPU_DETILE=1`, opt-in): skip one-shot bindless
+    // uploads and pressured hosts so device-local UAV buffers cannot spill into
+    // GPU shared RAM under heavy cutscene streaming bursts.
+    let gpu = if crate::gpudetile::on()
+        && !is_once
+        && !crate::residency::pressured()
+        && !crate::residency::upload_refused()
+        && crate::gpudetile::detiler().is_some()
+    {
         let raw = crate::gpudetile::raw_layout(&layout, read as u64);
         let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, first, mips, &raw);
         let linear = jobs.as_ref().and_then(|_| linear_buffer(host, total));
@@ -2239,7 +2247,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         None => {
             // (`VICTORY_RESIDENCY=1`: no buffer of its own for a texture
             // picked by index while commit is short; it stays due.)
-            let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
                 || (speculative && !crate::residency::allow_staging_growth(false))
             {
@@ -2280,7 +2287,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         read,
         serial: copy.serial,
         holds: copy.holds.clone(),
-        once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
+        once: std::sync::atomic::AtomicBool::new(is_once),
         bytes: alloc_bytes,
         shape: desc.shape(),
         memory,
