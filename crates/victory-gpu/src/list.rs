@@ -2418,6 +2418,24 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
     let plan = if !need_uav {
         BarrierPlan::None
     } else if can_enhance && sb != 0 && sa != 0 && ab != 0 && aa != 0 {
+        // Under VICTORY_INDIRECT_BATCH, a compute argument-clamp shader reads
+        // indirect argument buffers as SRV before ExecuteIndirect. Without
+        // COMPUTE_SHADING + SHADER_RESOURCE, the clamp compute shader races
+        // with CS_Tree_BatchCull and flickers dense foliage.
+        let sync_ind = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
+        let acc_ind = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+        if (sa & sync_ind) != 0 || (aa & acc_ind) != 0 {
+            sa |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+            aa |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+        }
+        // Under VICTORY_MESH_LAUNCH=1, vertex shaders run as Amplification/Mesh
+        // shaders reading vertex/index/instance data via SRV in NON_PIXEL_SHADING.
+        let sync_vs = (D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_INDEX_INPUT.0) as u32;
+        let acc_vb = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0) as u32;
+        if (sa & sync_vs) != 0 || (aa & acc_vb) != 0 {
+            sa |= D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+            aa |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+        }
         BarrierPlan::EnhancedGlobal {
             sync_before: sb,
             sync_after: sa,
@@ -2863,9 +2881,28 @@ mod tests {
             panic!("expected EnhancedGlobal, got {plan:?}");
         };
         assert_eq!(sync_before, D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32);
-        assert_eq!(sync_after, (D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0) as u32);
+        assert_eq!(
+            sync_after,
+            (D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0) as u32
+        );
         assert_eq!(access_before, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
         assert_eq!(access_after, (D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0) as u32);
+
+        // Pure UAV -> EXECUTE_INDIRECT (CS_Tree_BatchCull -> indirect foliage draw)
+        // must also widen to COMPUTE_SHADING + SHADER_RESOURCE for argument clamping.
+        let g_ind = [D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &bufs[1] },
+        }];
+        let ind_plan = barrier_groups_plan_with(1, g_ind.as_ptr().cast(), true);
+        let BarrierPlan::EnhancedGlobal { sync_after: ind_sa, access_after: ind_aa, .. } = ind_plan else {
+            panic!("expected EnhancedGlobal for indirect barrier, got {ind_plan:?}");
+        };
+        assert_ne!(ind_sa & (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32), 0);
+        assert_ne!(ind_aa & (D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32), 0);
         let _ = &bufs;
 
         // 2. Execute all real GTA 6 scoped global barriers on a WARP ID3D12GraphicsCommandList7.

@@ -34,9 +34,10 @@ pub(crate) enum Key {
     RelayCopy = 15,
     FetchCheck = 16,
     CardSteps = 17,
+    AmbientFloor = 18,
 }
 
-const COUNT: usize = 18;
+const COUNT: usize = 19;
 const BIAS_ZERO: i64 = 1000;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
@@ -120,6 +121,7 @@ fn parse_key(name: &str) -> Option<(Key, bool)> {
         "ambient_pct" => Some((Key::AmbientPct, false)),
         "ambient_air_pct" => Some((Key::AmbientAirPct, false)),
         "ambient_reflect_pct" => Some((Key::AmbientReflectPct, false)),
+        "ambient_floor_x1000" | "VICTORY_AMBIENT_FLOOR_X1000" => Some((Key::AmbientFloor, false)),
         "hdr_cap" | "VICTORY_HDR_SCRUB_MAX" => Some((Key::HdrCap, false)),
         "exposure_ev_x10" | "exposure_force" | "VICTORY_EXPOSURE_EV_X10" => Some((Key::ExposureForce, false)),
         "exposure_max_ev_x10" | "VICTORY_EXPOSURE_MAX_EV_X10" => Some((Key::ExposureMaxEv, false)),
@@ -244,13 +246,15 @@ mod tests {
              texture_catchup = on\n\
              windows_bar_mb = 2048\n\
              ambient_pct = 80\n\
+             ambient_floor_x1000 = 20\n\
              exposure_bias_x10 = -30\n",
         );
-        assert_eq!(applied.len(), 5);
+        assert_eq!(applied.len(), 6);
         assert_eq!(get_u64(Key::TextureStageMs), Some(25));
         assert_eq!(get_bool(Key::TextureCatchup), Some(true));
         assert_eq!(get_u64(Key::WindowsBarMb), Some(2048));
         assert_eq!(get_u64(Key::AmbientPct), Some(80));
+        assert_eq!(get_u64(Key::AmbientFloor), Some(20));
         assert_eq!(get_exposure_bias_ev(), Some(-3.0));
         assert_eq!(get_u64(Key::BuryLag), None);
 

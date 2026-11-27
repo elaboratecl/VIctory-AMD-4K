@@ -243,6 +243,9 @@ impl Module {
                 }
             }
         }
+        if passes & WIDE != 0 {
+            self.coalesce_raw_loads();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
@@ -500,8 +503,36 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                // Fast-math float constant & identity folding (`VICTORY_FAST_MATH`
+                // with nnan | ninf | nsz, excluding `precise` instructions).
+                if matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    let fmf = super::super::fast_math();
+                    if (fmf & 0x0e) == 0x0e && !self.precise.contains(&i) {
+                        let (fa, fb) = (self.float_k(a), self.float_k(b));
+                        if let (Some(x), Some(y)) = (fa, fb) {
+                            let r = match op {
+                                Bin::Add => Some(x + y),
+                                Bin::Sub => Some(x - y),
+                                Bin::Mul => Some(x * y),
+                                Bin::SDiv if y != 0.0 => Some(x / y),
+                                _ => None,
+                            };
+                            if let Some(r) = r.filter(|v| v.is_finite()) {
+                                return Some(self.f32(r.to_bits()));
+                            }
+                        }
+                        match (op, fa, fb) {
+                            (Bin::Add | Bin::Sub, _, Some(y)) if y == 0.0 => return Some(a),
+                            (Bin::Add, Some(x), _) if x == 0.0 => return Some(b),
+                            (Bin::Mul | Bin::SDiv, _, Some(y)) if y == 1.0 => return Some(a),
+                            (Bin::Mul, Some(x), _) if x == 1.0 => return Some(b),
+                            (Bin::Mul, _, Some(y)) if y == 0.0 => return Some(self.f32(0)),
+                            (Bin::Mul, Some(x), _) if x == 0.0 => return Some(self.f32(0)),
+                            _ => {}
+                        }
+                    }
+                    return None;
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -690,6 +721,29 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                // Eliminate `legacyF32ToF16(legacyF16ToF32(h))` round-trips when
+                // `nnan` fast-math is active and `h` is already masked to 16 bits.
+                if (super::super::fast_math() & 0x02) != 0
+                    && self.funcs[f as usize].name == "dx.op.legacyF32ToF16"
+                    && let Some(&V::Inst(inner)) = args.get(1)
+                    && let Op::Call(f2, ref args2) = self.insts[inner as usize].op
+                    && self.funcs[f2 as usize].name == "dx.op.legacyF16ToF32"
+                    && let Some(&h) = args2.get(1)
+                {
+                    let masked16 = match h {
+                        V::Inst(hi) => matches!(
+                            self.insts[hi as usize].op,
+                            Op::Bin(Bin::And, _, m) if self.int_k(m).is_some_and(|(_, v)| v <= 0xFFFF)
+                        ),
+                        _ => self.int_k(h).is_some_and(|(_, v)| v <= 0xFFFF),
+                    };
+                    if masked16 {
+                        return Some(h);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -740,7 +794,11 @@ impl Module {
                 Key::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
+            Op::Cmp(p, a, b) => {
+                let commutes = matches!(*p, pred::EQ | pred::NE | pred::OEQ | pred::ONE | pred::UEQ | pred::UNE);
+                let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
+                Key::Cmp(*p, a, b)
+            }
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
             Op::Call(f, args) => Key::Call(*f, args.clone()),
@@ -1051,6 +1109,135 @@ impl Module {
         }
         self.drop_unused_functions();
         self.drop_unused_tables();
+    }
+
+    /// Intra-block coalescing of adjacent constant-offset 1-dword
+    /// `dx.op.rawBufferLoad.f32(139, h, off, undef, mask=1, align=4)` calls on
+    /// the same handle `h` (with no intervening writes) into a single 2/3/4-dword
+    /// wide load (`mask = 3 / 7 / 15`). Every merged byte was already read
+    /// unconditionally in the same basic block, and the widened call stays at
+    /// the earliest instruction in the run (strict SSA dominance).
+    fn coalesce_raw_loads(&mut self) {
+        let Some(raw_fn) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.rawBufferLoad.f32")
+            .map(|i| i as u32)
+        else {
+            return;
+        };
+        let effects = self.effects();
+        // Count users of every instruction and verify `rawBufferLoad` results
+        // are ONLY consumed via `Op::Extract(_, 0)`.
+        let mut only_extract0 = vec![true; self.insts.len()];
+        let mut extract0_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (uid, inst) in self.insts.iter().enumerate() {
+            match inst.op {
+                Op::Extract(V::Inst(src), 0) => {
+                    extract0_users.entry(src).or_default().push(uid as u32);
+                }
+                _ => {
+                    for_each_operand(&inst.op, |v| {
+                        if let V::Inst(src) = v {
+                            only_extract0[src as usize] = false;
+                        }
+                    });
+                }
+            }
+        }
+        for blk in &self.blocks {
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                only_extract0[src as usize] = false;
+            }
+        }
+
+        let mut plans: Vec<(u32, u32, u8, Vec<(u32, u32)>)> = Vec::new();
+        for blk in &self.blocks {
+            // Segment between `Effect::Writes` calls/stores inside `blk`.
+            let mut seg: HashMap<V, Vec<(usize, u32, u32)>> = HashMap::new();
+            let flush = |seg: &mut HashMap<V, Vec<(usize, u32, u32)>>,
+                         plans: &mut Vec<(u32, u32, u8, Vec<(u32, u32)>)>| {
+                for loads in seg.values_mut() {
+                    if loads.len() < 2 {
+                        continue;
+                    }
+                    loads.sort_by_key(|&(_, _, off)| off);
+                    // Deduplicate identical offsets (keep earliest).
+                    loads.dedup_by_key(|x| x.2);
+                    let mut idx = 0;
+                    while idx < loads.len() {
+                        let base_off = loads[idx].2;
+                        let mut end = idx + 1;
+                        while end < loads.len()
+                            && end - idx < 4
+                            && loads[end].2 == base_off.saturating_add(4 * (end - idx) as u32)
+                        {
+                            end += 1;
+                        }
+                        let n = end - idx;
+                        if n >= 2 {
+                            let run = &loads[idx..end];
+                            let anchor = run.iter().min_by_key(|&&(pos, _, _)| pos).unwrap().1;
+                            let mask = (1u8 << n) - 1;
+                            let lanes: Vec<(u32, u32)> = run
+                                .iter()
+                                .enumerate()
+                                .map(|(lane, &(_, id, _))| (id, lane as u32))
+                                .collect();
+                            plans.push((anchor, base_off, mask, lanes));
+                        }
+                        idx = end;
+                    }
+                }
+                seg.clear();
+            };
+
+            for (pos, &id) in blk.body.iter().enumerate() {
+                let class = self.class(&effects, id);
+                if class == Effect::Writes {
+                    flush(&mut seg, &mut plans);
+                    continue;
+                }
+                if !only_extract0[id as usize] || !extract0_users.contains_key(&id) {
+                    continue;
+                }
+                let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if f != raw_fn || args.len() != 6 {
+                    continue;
+                }
+                // args: [139, handle, byte_offset, element_offset(undef), mask(1), align(4)]
+                let is_undef_elem = matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef));
+                let is_mask1 = self.int_k(args[4]).is_some_and(|(bits, v)| bits == 8 && v == 1);
+                let is_align4 = self.int_k(args[5]).is_some_and(|(_, v)| v == 4);
+                let Some((32, off_u64)) = self.int_k(args[2]) else {
+                    continue;
+                };
+                let off = off_u64 as u32;
+                if !is_undef_elem || !is_mask1 || !is_align4 || !off.is_multiple_of(4) || off > u32::MAX - 16 {
+                    continue;
+                }
+                seg.entry(args[1]).or_default().push((pos, id, off));
+            }
+            flush(&mut seg, &mut plans);
+        }
+
+        for (anchor, base_off, mask, lanes) in plans {
+            let base_v = self.i32(base_off);
+            let mask_v = self.i8(mask);
+            if let Op::Call(_, ref mut args) = self.insts[anchor as usize].op {
+                args[2] = base_v;
+                args[4] = mask_v;
+            }
+            for (old_id, lane) in lanes {
+                if let Some(users) = extract0_users.get(&old_id) {
+                    for &uid in users {
+                        self.insts[uid as usize].op = Op::Extract(V::Inst(anchor), lane);
+                    }
+                }
+            }
+        }
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.

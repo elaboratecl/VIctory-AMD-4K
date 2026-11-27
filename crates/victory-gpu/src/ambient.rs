@@ -151,6 +151,23 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// Minimum indirect ambient floor for genuinely dark/night outdoor scenes
+/// (`VICTORY_AMBIENT_FLOOR=<float>` or live `ambient_floor_x1000`, e.g. `20` = `0.020`).
+/// Bright daytime and indoor rooms already exceed this floor and remain untouched.
+fn ambient_floor() -> f32 {
+    if let Some(milli) = crate::livecfg::get_u64(crate::livecfg::Key::AmbientFloor) {
+        return (milli as f32) / 1000.0;
+    }
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
@@ -283,7 +300,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -293,7 +310,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float held;
-    float jump; float fresh; float dt;
+    float jump; float fresh; float dt; float floor_min;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -513,6 +530,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float found_luma = dot(found, LUMA);
     if (found_luma > 3.0) found *= 3.0 / found_luma;
+    // Night-only ambient floor: lifts pitch-black unlit regions smoothly with
+    // full depth-crease AO (`open`) and cool moonlight tint, while leaving
+    // daytime scenes and lit interiors (`found >> floor_min`) completely untouched.
+    if (floor_min > 0.0) {
+        found = max(found, float3(0.78, 0.86, 1.0) * floor_min * open);
+    }
     float3 was = unpack(light[p]);
     if (any(isnan(was)) || any(isinf(was))) was = 0.0;
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
@@ -754,7 +777,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -767,6 +790,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    words[15] = ambient_floor().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -774,7 +798,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -824,7 +848,7 @@ pub(crate) fn scrub_2d(
     };
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     words[6] = size[0];
     words[7] = size[1];
     words[9] = hdr_cap().to_bits();
@@ -839,7 +863,7 @@ pub(crate) fn scrub_2d(
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(2, image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -876,7 +900,7 @@ pub(crate) fn clamp_exposure_1x1(
     } else {
         0.0f32
     };
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     words[0] = bias_ev.to_bits(); // level: relative EV bias (scaled by outdoor factor)
     words[1] = indoor_most.to_bits(); // constant: gentle indoor/cutscene EV ceiling (-4.0 EV)
     words[9] = max_ev.to_bits(); // most: outdoor daylight EV ceiling (e.g. -12.0 EV)
@@ -929,7 +953,7 @@ pub(crate) fn clamp_exposure_1x1(
         ];
         l.ResourceBarrier(&b2);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         l.SetComputeRootUnorderedAccessView(3, pass.exp_buf.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.cells.GetGPUVirtualAddress());
         l.SetPipelineState(&pass.clamp_exp);

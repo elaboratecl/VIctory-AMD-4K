@@ -4140,7 +4140,7 @@ mod place;
 pub(crate) mod rec;
 mod send;
 mod upq;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, trim as trim_send_spares, words_under};
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -7863,8 +7863,14 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        // With [`card_steps`] the card may be the one that fills it. The buffer
+        // is private to this unsubmitted command list, so WDDM guarantees
+        // residency before the list executes (`shared_upload_buffer`).
+        let (buffer, data) = if card_steps::stage() > 1 {
+            host.shared_upload_buffer(size)?
+        } else {
+            host.upload_buffer(size)?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -10793,6 +10799,18 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_inner(size, false)
+    }
+
+    /// A temporary write-back L0 UAV buffer only referenced by command lists
+    /// submitted *after* creation (e.g. [`HostList::upload`] under
+    /// `VICTORY_CARD_STEPS=2`). Skips synchronous `MakeResident` + Copy-Queue
+    /// `mapped()` waits when [`defer_resident`] is on.
+    pub(crate) fn shared_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_inner(size, defer_resident())
+    }
+
+    fn shared_buffer_inner(&self, size: u64, defer: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10817,12 +10835,13 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident() };
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    heap_flags,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10830,8 +10849,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if !defer {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };

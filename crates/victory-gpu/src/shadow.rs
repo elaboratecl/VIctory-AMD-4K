@@ -3092,6 +3092,40 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Whether `VICTORY_WINDOW_BUDGET_MB` and aggressive RAM-pressure `idle_ms`
+/// apply only to system-RAM windows (leaving local-VRAM BAR windows `s.mapped`
+/// and zero-copy in-place windows `s.placed` on their own calm lifetime;
+/// `VICTORY_WINDOW_RAM_ONLY=0` restores legacy eviction of all windows).
+fn window_ram_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_RAM_ONLY").is_none_or(|v| v != "0"))
+}
+
+/// Effective `(idle_ms, counts_against_ram_budget)` for one loose window.
+fn window_evict_policy(
+    mapped: bool,
+    placed: bool,
+    ram_idle_ms: u64,
+    vram_tight: bool,
+    live_override: Option<u64>,
+    ram_only: bool,
+) -> (u64, bool) {
+    if !ram_only {
+        return (live_override.unwrap_or(ram_idle_ms), true);
+    }
+    if placed {
+        return (live_override.unwrap_or(30_000), false);
+    }
+    if mapped {
+        // Lives in local VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`), not system RAM:
+        // do not evict every 2s for system-RAM pressure, only shorten when
+        // local VRAM itself is tight.
+        let ms = if vram_tight { 5_000 } else { 30_000 };
+        return (live_override.unwrap_or(ms), false);
+    }
+    (live_override.unwrap_or(ram_idle_ms), true)
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
@@ -3114,9 +3148,12 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
-    if let Some(live_ms) = crate::livecfg::get_u64(crate::livecfg::Key::WindowIdleMs) {
-        idle_ms = live_ms;
-    }
+    let live_override = crate::livecfg::get_u64(crate::livecfg::Key::WindowIdleMs);
+    let ram_only = window_ram_only();
+    let vram_tight = ram_only
+        && host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, used, ..]| used.saturating_mul(100) >= budget.saturating_mul(84));
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3124,36 +3161,65 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let is_idle = |s: &Arc<Shadow>| {
+        let is_idle_for = |s: &Arc<Shadow>, ms: u64| {
             Arc::strong_count(s) == 1
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
                 && crate::host::references(&s.buffer) == 1
         };
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(_, s)| is_idle(s))
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
+        let mut ram_eligible: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
+        let mut non_ram_victims: Vec<(u64, u64)> = Vec::new();
+        for (&key, s) in map.iter() {
+            let (ms, in_ram_budget) = window_evict_policy(
+                s.mapped,
+                s.place.is_some(),
+                idle_ms,
+                vram_tight,
+                live_override,
+                ram_only,
+            );
+            if !is_idle_for(s, ms) {
+                continue;
+            }
+            if in_ram_budget {
+                ram_eligible.push((s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len));
+            } else {
+                non_ram_victims.push(key);
+            }
+        }
+        ram_eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+        let ram_victim_idx = if keep == u64::MAX {
+            (0..ram_eligible.len()).collect()
         } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
+            let entries: Vec<(u64, u64, usize)> = ram_eligible
                 .iter()
                 .map(|&(used, _, id, len)| (used, len, id))
                 .collect();
             window_victims(&entries, keep)
         };
-        if !victims.is_empty() {
+        let mut victim_keys: Vec<(u64, u64)> =
+            Vec::with_capacity(ram_victim_idx.len() + non_ram_victims.len());
+        for i in ram_victim_idx {
+            victim_keys.push(ram_eligible[i].1);
+        }
+        victim_keys.extend(non_ram_victims);
+        if !victim_keys.is_empty() {
             BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
         }
-        victims
+        victim_keys
             .into_iter()
-            .filter_map(|i| {
-                let key = eligible[i].1;
-                map.get(&key).is_some_and(&is_idle).then(|| map.remove(&key)).flatten()
+            .filter_map(|key| {
+                let remove = map.get(&key).is_some_and(|s| {
+                    let (ms, _) = window_evict_policy(
+                        s.mapped,
+                        s.place.is_some(),
+                        idle_ms,
+                        vram_tight,
+                        live_override,
+                        ram_only,
+                    );
+                    is_idle_for(s, ms)
+                });
+                remove.then(|| map.remove(&key)).flatten()
             })
             .collect()
     };
@@ -5914,8 +5980,22 @@ pub(crate) fn exact_line(frames: f64) {
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        tail_of, window_evict_policy, window_of, window_victims,
     };
+
+    #[test]
+    fn window_evict_policy_keeps_vram_bar_and_placed_off_ram_budget() {
+        // Under High system-RAM pressure (2s idle) with calm VRAM:
+        // system-RAM windows obey 2s + RAM budget, while BAR/placed windows
+        // stay on calm 30s timeout and outside the RAM budget.
+        assert_eq!(window_evict_policy(false, false, 2_000, false, None, true), (2_000, true));
+        assert_eq!(window_evict_policy(true, false, 2_000, false, None, true), (30_000, false));
+        assert_eq!(window_evict_policy(false, true, 2_000, false, None, true), (30_000, false));
+        // Tight local VRAM shortens BAR window timeout to 5s.
+        assert_eq!(window_evict_policy(true, false, 2_000, true, None, true), (5_000, false));
+        // Legacy mode (VICTORY_WINDOW_RAM_ONLY=0) treats all windows uniformly.
+        assert_eq!(window_evict_policy(true, false, 2_000, false, None, false), (2_000, true));
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {

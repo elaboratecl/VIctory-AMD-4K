@@ -144,6 +144,7 @@ pub(crate) fn refresh() {
         if pressure {
             crate::texstore::trim();
             crate::texture::trim_linear_spares();
+            crate::host::trim_send_spares();
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),
