@@ -3717,6 +3717,19 @@ fn late_helper() {
     }
 }
 
+/// Whether the submitting thread leaves landed command-list resets to the
+/// helper thread (`VICTORY_LAND_ASIDE=1`; off by default; myokex 3b183550).
+fn land_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LAND_ASIDE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("landed lists are reset by the helper thread (VICTORY_LAND_ASIDE=1)");
+        }
+        on
+    })
+}
+
 /// Starts the threads of [`late`], once: the one that settles flights when
 /// the card has run them and looks at what queues hold, and with [`relay`]
 /// the one that lands flights.
@@ -5878,6 +5891,11 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        if land_aside() {
+            line().poke = true;
+            LINE_MOVED.notify_all();
+            return;
+        }
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
     }
@@ -7629,7 +7647,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !dred_on() && !timing() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -7642,12 +7660,14 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred_on() {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

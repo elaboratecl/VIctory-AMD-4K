@@ -26,10 +26,11 @@ set "VICTORY_SYNC_FINE=0"
 set "VICTORY_HEAP_SYNC_EARLY=4"
 set "VICTORY_THIN=0"
 set "VICTORY_ASYNC_SUBMIT=1"
-set "VICTORY_WIDE_THREADS=4"
+set "VICTORY_WIDE_THREADS=3"
 set "VICTORY_WIDE_SPIN=0"
-set "VICTORY_LAND_THREADS=3"
+set "VICTORY_LAND_THREADS=2"
 set "VICTORY_LAND_SKIP=1"
+set "VICTORY_LAND_ASIDE=0"
 set "VICTORY_GUARD_REST=3000"
 set "VICTORY_REFRESH_FRONT=1"
 set "VICTORY_HEAP_WORKER=1"
@@ -38,6 +39,7 @@ set "VICTORY_PLANES=1"
 set "VICTORY_FAST_MATH=30"
 set "VICTORY_FAST_LEGACY=1"
 set "VICTORY_FAST_RCP=1"
+set "VICTORY_EARLY_DEPTH=1"
 set "VICTORY_SHADER_KEY=source"
 set "VICTORY_SHADER_OPT=63"
 set "VICTORY_ALIAS_DEDUP=1"
@@ -53,7 +55,7 @@ REM CARD_STEPS=2: keep blocked fills on GPU (CARD_STEPS=0 still flickered in liv
 set "VICTORY_CARD_STEPS=2"
 set "VICTORY_PLACED_ORDER=1"
 set "VICTORY_CARD_AWAKE=1"
-set "VICTORY_INDIRECT_BATCH=1"
+set "VICTORY_INDIRECT_BATCH=2"
 set "VICTORY_INDIRECT_WINDOW=0"
 set "VICTORY_INDIRECT_REST=0"
 set "VICTORY_MESH_LAUNCH=1"
@@ -77,9 +79,10 @@ set "VICTORY_DSTORAGE_STAGING_MB=64"
 set "VICTORY_TITLE_PRIORITIES=0"
 set "VICTORY_D3D12_DRED=faults"
 
-REM Dead RT passes only (keep CS_TransmissionVolumetrics_Tiled enabled on AMD RX 6800 Wave64 so near-boat water renders cleanly):
-REM NOTE: NEVER skip CS_GatherRaymarchedLocalLightsClassified (kills all indoor ceiling/room lamps!)
-REM       or CS_IrradianceCache_ (kills indoor GI bounce) or CS_GenerateShadowMasks_HairOnly (blocky hair).
+REM Proven 0-TDR dead-RT skips only (CS_RaytraceVBuffer/TraceRays populate ray-binning buffers read by Gather -> skipping caused 0x887A0007 TDR).
+REM NOTE: NEVER skip CS_MainBlur/CS_GenerateDiffusion* (tiled VRAM garbage overlay),
+REM       CS_GatherRaymarchedLocalLightsClassified (indoor lamps), CS_IrradianceCache_ (indoor GI),
+REM       CS_GenerateShadowMasks_HairOnly (blocky hair), or CS_TransmissionVolumetrics_Tiled (near-boat water).
 set "VICTORY_SKIP_COMPUTE_NAMES=CS_RaytracingResolve,CS_RTDistantShadow"
 
 REM Balanced outdoor/indoor ambient + anti-whiteout EV ceiling + HDR bloom cap (live-tuned in Round 54)
@@ -115,7 +118,7 @@ set "VICTORY_MEMORY_CARD_MB=3072"
 set "VICTORY_CARD_BUFFERS_MIN_KB=256"
 set "VICTORY_CARD_BUFFERS_MB=1536"
 set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
-set "VICTORY_TEXTURE_ROOM_PERCENT=95"
+set "VICTORY_TEXTURE_ROOM_PERCENT=80"
 set "VICTORY_TEXTURE_AWAY_MS=500"
 set "VICTORY_CARD_HASH_LEN=1"
 set "VICTORY_WINDOWS_BAR_MB=2048"
