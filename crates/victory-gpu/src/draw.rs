@@ -4163,6 +4163,14 @@ impl State {
                 .unwrap_or(65)
         });
         let max_ev_x10 = crate::livecfg::get_u64(crate::livecfg::Key::ExposureMaxEv).unwrap_or(default_max_ev);
+        static DEFAULT_BIAS_EV: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let default_bias_ev = *DEFAULT_BIAS_EV.get_or_init(|| {
+            std::env::var("VICTORY_EXPOSURE_BIAS_X10")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .map_or(0.0, |v| (v.clamp(-100, 100) as f32) / 10.0)
+        });
+        let bias_ev = crate::livecfg::get_exposure_bias_ev().unwrap_or(default_bias_ev);
         let mut changed_compute = false;
         for (idx, &t) in self.targets.iter().enumerate() {
             let Some(tex) = crate::resource::host_resource(t as This) else {
@@ -4188,9 +4196,13 @@ impl State {
                 let rtv = host.rtv(Some(tex), None);
                 // SAFETY: `tex` is bound as RTV on `list` in RENDER_TARGET state.
                 unsafe { list.list.ClearRenderTargetView(rtv, &[mult, ev, ev, 1.0], None) };
-            } else if max_ev_x10 > 0 && desc.Width == 1 && desc.Height == 1 && desc.Format.0 == 2 {
-                let max_ev = -((max_ev_x10 as f32) / 10.0);
-                if crate::ambient::clamp_exposure_1x1(list, tex, max_ev) {
+            } else if (max_ev_x10 > 0 || bias_ev != 0.0)
+                && desc.Width == 1
+                && desc.Height == 1
+                && desc.Format.0 == 2
+            {
+                let max_ev = if max_ev_x10 > 0 { -((max_ev_x10 as f32) / 10.0) } else { 0.0 };
+                if crate::ambient::clamp_exposure_1x1(list, tex, max_ev, bias_ev) {
                     changed_compute = true;
                 }
             }

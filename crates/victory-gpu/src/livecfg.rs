@@ -30,9 +30,11 @@ pub(crate) enum Key {
     ExposureForce = 11,
     ExposureTrace = 12,
     ExposureMaxEv = 13,
+    ExposureBias = 14,
 }
 
-const COUNT: usize = 14;
+const COUNT: usize = 15;
+const BIAS_ZERO: i64 = 1000;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
 static LAST_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
@@ -63,6 +65,12 @@ pub(crate) fn get_u64(key: Key) -> Option<u64> {
 #[inline]
 pub(crate) fn get_bool(key: Key) -> Option<bool> {
     get_u64(key).map(|v| v != 0)
+}
+
+/// Relative exposure bias in EV (e.g. `-3.0` from `exposure_bias_x10 = -30`).
+#[inline]
+pub(crate) fn get_exposure_bias_ev() -> Option<f32> {
+    get_u64(Key::ExposureBias).map(|raw| (raw as i64 - BIAS_ZERO) as f32 / 10.0)
 }
 
 #[inline]
@@ -156,6 +164,14 @@ fn apply_text(text: &str) -> Vec<String> {
             }
             continue;
         }
+        if k == "exposure_bias_x10" || k == "VICTORY_EXPOSURE_BIAS_X10" {
+            if let Ok(val) = v.trim().trim_matches('"').parse::<i64>() {
+                let clamped = val.clamp(-100, 100);
+                parsed[Key::ExposureBias as usize] = (clamped + BIAS_ZERO) as u64;
+                summary.push(format!("{k}={clamped}"));
+            }
+            continue;
+        }
         if let Some((key, is_bool)) = parse_key(k)
             && let Some(val) = parse_val(v, is_bool)
         {
@@ -221,18 +237,21 @@ mod tests {
              texture_stage_ms = 25\n\
              texture_catchup = on\n\
              windows_bar_mb = 2048\n\
-             ambient_pct = 80\n",
+             ambient_pct = 80\n\
+             exposure_bias_x10 = -30\n",
         );
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), 5);
         assert_eq!(get_u64(Key::TextureStageMs), Some(25));
         assert_eq!(get_bool(Key::TextureCatchup), Some(true));
         assert_eq!(get_u64(Key::WindowsBarMb), Some(2048));
         assert_eq!(get_u64(Key::AmbientPct), Some(80));
+        assert_eq!(get_exposure_bias_ev(), Some(-3.0));
         assert_eq!(get_u64(Key::BuryLag), None);
 
         apply_text("texture_stage_ms = 12\n");
         assert_eq!(get_u64(Key::TextureStageMs), Some(12));
         assert_eq!(get_u64(Key::WindowsBarMb), None);
+        assert_eq!(get_exposure_bias_ev(), None);
         apply_text("");
     }
 

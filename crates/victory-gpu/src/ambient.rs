@@ -576,19 +576,21 @@ void scrub_f1(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 #ifdef CLAMP_EXP
-// Automatic ceiling clamp on PS_CalculateExposure's 1x1 RGBA32F output
-// (`[multiplier = 2^EV, EV, EV, 1.0]`, Belobug #139). Normal daylight (-9.75 EV)
-// and normal indoors (-6.5..-8 EV) pass through untouched; NaN/Inf or runaway
-// bright EV (e.g. bank robbery whiteout > max_ev) is clamped to `most` (`max_ev`).
+// Automatic ceiling clamp + relative EV bias on PS_CalculateExposure's 1x1 RGBA32F output
+// (`[multiplier = 2^EV, EV, EV, 1.0]`, Belobug #139).
+// `level` carries the relative EV bias (e.g. -3.0); only the linear render multiplier `e.r`
+// receives the bias while `e.g`/`e.b` keep the unbiased adapted EV so temporal adaptation
+// across frames does not compound the offset.
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void clamp_exp() {
     float4 e = cells[0];
     float ev = e.g;
     bool bad = isnan(ev) || isinf(ev) || isnan(e.r) || isinf(e.r) || !(e.r > 0.0);
-    float clamped = bad ? constant : clamp(ev, -14.0, most);
-    if (bad || clamped != ev) {
-        cells[0] = float4(exp2(clamped), clamped, clamped, 1.0);
+    float hist = bad ? constant : clamp(ev, -14.0, most);
+    float render = clamp(hist + level, -14.0, most);
+    if (bad || hist != ev || render != ev) {
+        cells[0] = float4(exp2(render), hist, hist, 1.0);
     }
 }
 #endif
@@ -832,15 +834,22 @@ pub(crate) fn scrub_2d(
 }
 
 /// Automatically clamps `PS_CalculateExposure`'s 1x1 `RGBA32F` render target
-/// (`[2^EV, EV, EV, 1.0]`) so `EV <= max_ev` (e.g. `-6.5 EV`) and `NaN`/`Inf`
-/// are scrubbed, while normal darker/outdoor exposure passes through untouched.
-pub(crate) fn clamp_exposure_1x1(list: &HostList, target: &ID3D12Resource, max_ev: f32) -> bool {
+/// (`[2^EV, EV, EV, 1.0]`) so `EV <= max_ev` (e.g. `-6.5 EV`), scrubs `NaN`/`Inf`,
+/// and applies an optional relative `bias_ev` (e.g. `-3.0`) to the linear render
+/// multiplier `e.r` without biasing the adapted EV history in `e.g`/`e.b`.
+pub(crate) fn clamp_exposure_1x1(
+    list: &HostList,
+    target: &ID3D12Resource,
+    max_ev: f32,
+    bias_ev: f32,
+) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
     list.keep(&pass.exp_buf);
     list.keep(&pass.points);
     let mut words = [0u32; 15];
+    words[0] = bias_ev.to_bits(); // level: relative EV bias applied to e.r
     words[1] = max_ev.to_bits(); // constant: fallback EV if NaN/Inf
     words[9] = max_ev.to_bits(); // most: upper EV ceiling (e.g. -6.5)
     let tex_loc = D3D12_TEXTURE_COPY_LOCATION {
