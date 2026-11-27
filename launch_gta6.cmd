@@ -49,7 +49,9 @@ set "VICTORY_JOIN_PARTS=8"
 set "VICTORY_CARD_STEPS=2"
 set "VICTORY_PLACED_ORDER=1"
 set "VICTORY_CARD_AWAKE=1"
-set "VICTORY_INDIRECT_BATCH=2"
+REM INDIRECT_BATCH=1 + PORT_CONSTANTS_ORDER=1 + PORT_CONSTANTS_ORDER_ALONE=0 orders in-place indirect draws
+REM in shared batches after buffer-writing shaders (fixes foliage/tree pop-out, missing boat meshlets & shadow flicker without per-call overhead)
+set "VICTORY_INDIRECT_BATCH=1"
 set "VICTORY_INDIRECT_WINDOW=1"
 set "VICTORY_INDIRECT_REST=0"
 set "VICTORY_UNDER_WIDE=1"
@@ -70,24 +72,22 @@ set "VICTORY_DSTORAGE_STAGING_MB=64"
 set "VICTORY_TITLE_PRIORITIES=0"
 set "VICTORY_D3D12_DRED=faults"
 
-REM Only truly RT-only dead passes skipped (GPU is ~46% busy anyway, CPU-bound):
-REM - CS_RaytracingResolve: dead without BVH, fixes solid white indoor rooms (trustno1 77e13a9)
-REM - CS_RTDistantShadow: 34 traced-shadow shaders dead without BVH (trustno1 77e13a9)
+REM Dead RT passes + broken tiled water volumetric shaders (dark flickering blocks on boats/water, trustno1 35c15608):
 REM NOTE: NEVER skip CS_GatherRaymarchedLocalLightsClassified (kills all indoor ceiling/room lamps!)
 REM       or CS_IrradianceCache_ (kills indoor GI bounce) or CS_GenerateShadowMasks_HairOnly (blocky hair).
-set "VICTORY_SKIP_COMPUTE_NAMES=CS_RaytracingResolve,CS_RTDistantShadow"
+set "VICTORY_SKIP_COMPUTE_NAMES=CS_RaytracingResolve,CS_RTDistantShadow,CS_TransmissionVolumetrics_Tiled"
 
-REM Sky-following ambient with anti-whiteout ceiling + 3D fog NaN/Inf scrub + indoor reflection cap
-set "VICTORY_AMBIENT=0.6"
-set "VICTORY_AMBIENT_AIR=0.8"
-set "VICTORY_AMBIENT_REFLECT=0.5"
+REM Balanced outdoor/indoor ambient + anti-whiteout EV ceiling + HDR bloom cap (live-tuned in Round 52)
+set "VICTORY_AMBIENT=0.25"
+set "VICTORY_AMBIENT_AIR=0.0"
+set "VICTORY_AMBIENT_REFLECT=0.25"
 set "VICTORY_AMBIENT_SETTLE=200,2.5,2.0"
-set "VICTORY_HDR_SCRUB=0"
-set "VICTORY_HDR_SCRUB_MAX=16"
-set "VICTORY_EXPOSURE_MAX_EV_X10=65"
+set "VICTORY_HDR_SCRUB=1"
+set "VICTORY_HDR_SCRUB_MAX=12"
+set "VICTORY_EXPOSURE_MAX_EV_X10=115"
 set "VICTORY_EXPOSURE_TRACE=0"
-REM Keep PORT_CONSTANTS_ORDER=0 by default: clamping 2,164+ indirect calls individually added +15-20 ms/frame on CPU submit.
-set "VICTORY_PORT_CONSTANTS_ORDER=0"
+set "VICTORY_PORT_CONSTANTS_ORDER=1"
+set "VICTORY_PORT_CONSTANTS_ORDER_ALONE=0"
 set "VICTORY_TEXTURE_BACK=1"
 set "VICTORY_READBACK_POOL=1"
 set "VICTORY_READBACK_POOL_MB=64"
