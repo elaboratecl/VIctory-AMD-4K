@@ -1526,9 +1526,9 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// ZLIB+BCPACK unpacking, and non-contiguous physical-page staging. Avoids
 /// thousands of per-request `VirtualAlloc`/`VirtualFree` TLB shootdowns and
 /// kernel zero-page faults during loading while capping retained RAM per thread.
-const SRC_KEEP: usize = 4 << 20;
-const MID_KEEP: usize = 2 << 20;
-const DST_KEEP: usize = 4 << 20;
+const SRC_KEEP: usize = 1 << 20;
+const MID_KEEP: usize = 1 << 20;
+const DST_KEEP: usize = 1 << 20;
 
 thread_local! {
     static SRC_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };

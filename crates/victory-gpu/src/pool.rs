@@ -52,19 +52,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let vram_high = memory.is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88);
+    let limit = if pressure || vram_high { 0 } else { spares(memory, crate::host::keep_freed()) };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if pressure || crate::residency::critical_commit() {
             0
-        } else if pressure {
-            1
         } else {
-            limit
+            limit.min(STAGING_KEPT)
         };
         pool.reclaim(tick, staging_limit, true);
     }
@@ -286,7 +285,12 @@ impl<B: Clone> Pool<B> {
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+        self.grow_capped(now, usize::MAX, make)
+    }
+
+    /// As [`Pool::grow`], refusing to allocate past `max_blocks` live blocks.
+    fn grow_capped(&mut self, now: u64, max_blocks: usize, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
+        if now < self.retry_growth_at || self.blocks() >= max_blocks {
             return None;
         }
         let block = make();
@@ -389,25 +393,72 @@ impl Drop for StagingPiece {
     }
 }
 
+/// Hard cap on live 16 MiB upload blocks in `pool::STAGING` (system RAM / GPU shared)
+/// so texture-streaming bursts cannot exhaust Windows commit (`E_OUTOFMEMORY`).
+fn staging_max_blocks() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        if let Some(n) = std::env::var("VICTORY_STAGING_POOL_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            return n;
+        }
+        if crate::residency::limited_host_ram() { 4 } else { 16 }
+    })
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     if !on() {
         return None;
     }
+    let max_blocks = staging_max_blocks();
+    if max_blocks == 0 {
+        return None;
+    }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
-        // while commit is short; those a draw samples now still get one.)
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
+    let mut pool = lock(&STAGING);
+    if bytes == 0 || bytes > BLOCK / 2 {
+        return None;
+    }
+    let tick = now();
+    pool.rested(tick);
+    let mut found = None;
+    for (i, block) in pool.blocks.iter_mut().enumerate() {
+        if let Some(block) = block
+            && let Some(start) = block.free.take(bytes, 512)
+        {
+            found = Some((i, start));
+            break;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
+    }
+    let (i, start) = match found {
+        Some(found) => found,
+        None => {
+            let mut make = || {
+                // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
+                // while commit is short; those a draw samples now still get one.)
+                let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+                if speculative && !crate::residency::allow_staging_growth(false) {
+                    return None;
+                }
+                let (buffer, data) = host.upload_buffer(BLOCK)?;
+                crate::host::name(&buffer, || "staging of textures (a block)".into());
+                Some(Upload(buffer, data))
+            };
+            let memory = pool.grow_capped(tick, max_blocks, &mut make)?;
+            let i = pool.add(memory, 0);
+            (i, pool.blocks[i].as_mut()?.free.take(bytes, 512)?)
+        }
+    };
+    let block = pool.blocks[i].as_mut()?;
+    let again = start < block.used_to;
+    block.used_to = block.used_to.max(start + bytes);
+    let (piece, memory) = (Piece { block: i, start, len: bytes }, block.memory.clone());
+    drop(pool);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };

@@ -64,9 +64,9 @@ set "VICTORY_WIDE_BACK=1"
 set "VICTORY_LAND=1"
 set "VICTORY_JOIN_COPIES=1"
 set "VICTORY_CARD_REHASH_RUNS=1"
-REM Parallel virtual page mapping (6 physical cores) & 128 MB DirectStorage staging for fast boot/streaming
-set "VICTORY_MAP_THREADS=6"
-set "VICTORY_DSTORAGE_STAGING_MB=128"
+REM Keep MAP_THREADS=1 to avoid kernel mapping-lock convoy in prison/dorm; 64MB DirectStorage staging (2x default, 16GB RAM safe)
+set "VICTORY_MAP_THREADS=1"
+set "VICTORY_DSTORAGE_STAGING_MB=64"
 set "VICTORY_TITLE_PRIORITIES=0"
 set "VICTORY_D3D12_DRED=faults"
 
@@ -114,9 +114,10 @@ set "VICTORY_TEXTURE_AWAY_MS=500"
 set "VICTORY_CARD_HASH_LEN=1"
 set "VICTORY_WINDOWS_BAR_MB=2048"
 
-REM Pooled 16 MiB placed texture blocks (50-70x faster creation, ~500x fewer MakeResident/mapped waits)
+REM Pooled 16 MiB placed texture blocks in VRAM + hard-capped 64 MiB staging pool in RAM (prevents 16GB E_OUTOFMEMORY)
 set "VICTORY_TEXTURE_POOL=1"
-set "VICTORY_RIPE_BLOCKS=4"
+set "VICTORY_RIPE_BLOCKS=2"
+set "VICTORY_STAGING_POOL_BLOCKS=4"
 set "VICTORY_STAGING_POOL=1"
 set "VICTORY_STAGING_POOL_MB=32"
 set "VICTORY_UPLOAD_AHEAD=0"
@@ -124,13 +125,13 @@ set "VICTORY_SHOW_AFTER=1"
 set "VICTORY_LEVELS_ON_DEMAND=1"
 REM NO_WAIT=0 fixes rainbow/pixelated character skin and surfaces during heavy exterior streaming (trustno1)
 set "VICTORY_TEXTURE_NO_WAIT=0"
-set "VICTORY_TEXTURE_STAGE_MB=192"
-set "VICTORY_TEXTURE_STAGE_MS=250"
+set "VICTORY_TEXTURE_STAGE_MB=96"
+set "VICTORY_TEXTURE_STAGE_MS=200"
 set "VICTORY_TEXTURE_LOOK_MS=500"
-set "VICTORY_TEXTURE_CATCHUP=1"
-REM Persistent level-0 texture store (RAM-capped at 128 MB, disk-capped at 8 GB) for instant repeat-run high-res textures
+set "VICTORY_TEXTURE_CATCHUP=0"
+REM Persistent level-0 texture store (RAM-capped at 64 MB, disk-capped at 8 GB) for instant repeat-run high-res textures
 set "VICTORY_TEXTURE_STORE=%LOCALAPPDATA%\victory\cache\textures"
-set "VICTORY_TEXTURE_STORE_RAM_MB=128"
+set "VICTORY_TEXTURE_STORE_RAM_MB=64"
 set "VICTORY_TEXTURE_STORE_MAX_MB=8192"
 set "VICTORY_PAGE_WRITES=1"
 set "VICTORY_PIPELINE_WAIT_MS=200"
@@ -175,7 +176,7 @@ if not exist "%GAME_EXE%" (
     exit /b 1
 )
 
-echo Launching GTA 6 ^(Round 48, Series X Native 4K, Fast Boot + Pooled/Cached Textures, 16GB RAM tuned^)...
+echo Launching GTA 6 ^(Round 49, Series X Native 4K, Fast Boot + Capped Staging Pool, 16GB RAM Safe^)...
 echo Live log: "%VICTORY_LOG_FILE%"
 "%VICTORY_EXE%" run "%GAME_EXE%" --execute --console series-x > "%VICTORY_LOG_FILE%" 2>&1
 set "EC=%ERRORLEVEL%"
