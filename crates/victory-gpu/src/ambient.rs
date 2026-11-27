@@ -576,11 +576,12 @@ void scrub_f1(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 #ifdef CLAMP_EXP
-// Automatic ceiling clamp + relative EV bias on PS_CalculateExposure's 1x1 RGBA32F output
-// (`[multiplier = 2^EV, EV, EV, 1.0]`, Belobug #139).
-// `level` carries the relative EV bias (e.g. -3.0); only the linear render multiplier `e.r`
-// receives the bias while `e.g`/`e.b` keep the unbiased adapted EV so temporal adaptation
-// across frames does not compound the offset.
+// Automatic ceiling clamp + progressive relative EV bias on PS_CalculateExposure's 1x1
+// RGBA32F output (`[multiplier = 2^EV, EV, EV, 1.0]`, Belobug #139).
+// `level` carries the relative EV bias (e.g. -3.0); negative darkening bias ramps smoothly
+// from 0 on dark/indoor scenes (hist >= -6.5 EV) to full `level` in bright outdoor daylight
+// (hist <= -8.5 EV). Only the linear render multiplier `e.r` receives the bias while
+// `e.g`/`e.b` keep the unbiased adapted EV so temporal adaptation does not compound it.
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void clamp_exp() {
@@ -588,7 +589,9 @@ void clamp_exp() {
     float ev = e.g;
     bool bad = isnan(ev) || isinf(ev) || isnan(e.r) || isinf(e.r) || !(e.r > 0.0);
     float hist = bad ? constant : clamp(ev, -14.0, most);
-    float render = clamp(hist + level, -14.0, most);
+    float t = saturate((-6.5 - hist) * 0.5);
+    float weight = (level < 0.0) ? (t * t * (3.0 - 2.0 * t)) : 1.0;
+    float render = clamp(hist + level * weight, -14.0, most);
     if (bad || hist != ev || render != ev) {
         cells[0] = float4(exp2(render), hist, hist, 1.0);
     }

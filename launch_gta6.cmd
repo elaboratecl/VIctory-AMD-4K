@@ -72,10 +72,10 @@ set "VICTORY_DSTORAGE_STAGING_MB=64"
 set "VICTORY_TITLE_PRIORITIES=0"
 set "VICTORY_D3D12_DRED=faults"
 
-REM Dead RT passes + broken tiled water volumetric shaders (dark flickering blocks on boats/water, trustno1 35c15608):
+REM Dead RT passes only (keep CS_TransmissionVolumetrics_Tiled enabled on AMD RX 6800 Wave64 so near-boat water renders cleanly):
 REM NOTE: NEVER skip CS_GatherRaymarchedLocalLightsClassified (kills all indoor ceiling/room lamps!)
 REM       or CS_IrradianceCache_ (kills indoor GI bounce) or CS_GenerateShadowMasks_HairOnly (blocky hair).
-set "VICTORY_SKIP_COMPUTE_NAMES=CS_RaytracingResolve,CS_RTDistantShadow,CS_TransmissionVolumetrics_Tiled"
+set "VICTORY_SKIP_COMPUTE_NAMES=CS_RaytracingResolve,CS_RTDistantShadow"
 
 REM Balanced outdoor/indoor ambient + anti-whiteout EV ceiling + HDR bloom cap (live-tuned in Round 52)
 set "VICTORY_AMBIENT=0.25"
