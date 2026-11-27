@@ -1127,6 +1127,7 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        validate_config();
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -2759,6 +2760,80 @@ fn relay_exact() -> bool {
     // since the walls of the first room were found drawn in every run with
     // this set and in fewer than half without it).
     *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY").is_none_or(|v| v == "2"))
+}
+
+/// Checks for silently incompatible `VICTORY_*` pipeline switch combinations
+/// using raw environment values (no `host()` / `OnceLock` re-entrancy) and
+/// logs a clear warning for each conflict found.
+fn config_conflicts(get: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    let eq = |k: &str, v: &str| get(k).is_some_and(|s| s.trim() == v);
+    let non_empty_on = |k: &str| get(k).is_some_and(|s| !s.trim().is_empty() && s.trim() != "0");
+
+    let card_steps = get("VICTORY_CARD_STEPS")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let relay_val = get("VICTORY_RELAY").unwrap_or_default();
+    let relay_exact_on = relay_val.trim() == "2";
+    if card_steps > 0 && !relay_exact_on {
+        warnings.push("VICTORY_CARD_STEPS>0 is inactive without VICTORY_RELAY=2 (falls back to synchronous GPU settles)");
+    }
+    if card_steps > 0 && relay_exact_on && eq("VICTORY_PLACED_ORDER", "0") {
+        warnings.push("VICTORY_PLACED_ORDER=0 causes VICTORY_CARD_STEPS to refuse whole submissions behind a placed copy");
+    }
+    if non_empty_on("VICTORY_TEXTURE_STORE") && (eq("VICTORY_LEVELS_ON_DEMAND", "1") || eq("VICTORY_HELD_LEVELS", "0")) {
+        warnings.push("VICTORY_TEXTURE_STORE never serves disk hits while VICTORY_LEVELS_ON_DEMAND=1 or VICTORY_HELD_LEVELS=0 disables held_only()");
+    }
+    if eq("VICTORY_UPLOAD_AHEAD", "1") && eq("VICTORY_TEXTURE_POOL", "0") {
+        warnings.push("VICTORY_UPLOAD_AHEAD=1 requires VICTORY_TEXTURE_POOL=1 (pool::fresh() is always false without the pool)");
+    }
+    if eq("VICTORY_HEAP_WORKER", "1") && eq("VICTORY_LATE_WAIT", "0") {
+        warnings.push("VICTORY_HEAP_WORKER=1 is inactive when VICTORY_LATE_WAIT=0");
+    }
+    warnings
+}
+
+fn validate_config() {
+    for msg in config_conflicts(|k| std::env::var(k).ok()) {
+        tracing::warn!("config conflict: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod config_conflict_tests {
+    use super::config_conflicts;
+
+    #[test]
+    fn detects_silent_pipeline_conflicts() {
+        fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(pk, _)| *pk == k)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        }
+        let bad = config_conflicts(lookup(&[
+            ("VICTORY_CARD_STEPS", "2"),
+            ("VICTORY_RELAY", "1"),
+            ("VICTORY_TEXTURE_STORE", "C:\\cache"),
+            ("VICTORY_LEVELS_ON_DEMAND", "1"),
+            ("VICTORY_UPLOAD_AHEAD", "1"),
+            ("VICTORY_TEXTURE_POOL", "0"),
+        ]));
+        assert_eq!(bad.len(), 3, "expected 3 conflicts, got {bad:?}");
+
+        let clean = config_conflicts(lookup(&[
+            ("VICTORY_CARD_STEPS", "2"),
+            ("VICTORY_RELAY", "2"),
+            ("VICTORY_PLACED_ORDER", "1"),
+            ("VICTORY_TEXTURE_STORE", "C:\\cache"),
+            ("VICTORY_LEVELS_ON_DEMAND", "0"),
+            ("VICTORY_HELD_LEVELS", "1"),
+            ("VICTORY_TEXTURE_POOL", "1"),
+        ]));
+        assert!(clean.is_empty(), "expected 0 conflicts, got {clean:?}");
+    }
 }
 
 /// Whether the pieces the relay fetches from the card's memory come over the

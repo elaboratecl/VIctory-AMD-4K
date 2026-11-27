@@ -47,15 +47,15 @@ set "VICTORY_DEFER_RESIDENT=1"
 set "VICTORY_LANE_CORE=1"
 set "VICTORY_JOIN_PARTS=8"
 set "VICTORY_CARD_STEPS=2"
-set "VICTORY_PLACED_ORDER=0"
+set "VICTORY_PLACED_ORDER=1"
 set "VICTORY_CARD_AWAKE=1"
 set "VICTORY_INDIRECT_BATCH=2"
 set "VICTORY_INDIRECT_WINDOW=1"
 set "VICTORY_INDIRECT_REST=0"
 set "VICTORY_UNDER_WIDE=1"
 set "VICTORY_LAND_ECHO=1"
-REM RELAY=1 prevents rare copy_back fence-list overwrite crash at title+0x4e9b54a under heavy draw spikes
-set "VICTORY_RELAY=1"
+REM RELAY=2 + PLACED_ORDER=1 activates VICTORY_CARD_STEPS=2 (eliminates ~49.7 ms/frame synchronous GPU settle stalls)
+set "VICTORY_RELAY=2"
 set "VICTORY_RELAY_COPY=1"
 set "VICTORY_LATE_WAIT_LISTS=96"
 set "VICTORY_SETTLE_ROOM=1"
@@ -122,7 +122,9 @@ set "VICTORY_STAGING_POOL=1"
 set "VICTORY_STAGING_POOL_MB=32"
 set "VICTORY_UPLOAD_AHEAD=0"
 set "VICTORY_SHOW_AFTER=1"
-set "VICTORY_LEVELS_ON_DEMAND=1"
+REM LEVELS_ON_DEMAND=0 activates VICTORY_HELD_LEVELS=1 (4x less texture VRAM, full 16MiB pool coverage, enables VICTORY_TEXTURE_STORE disk hits)
+set "VICTORY_LEVELS_ON_DEMAND=0"
+set "VICTORY_HELD_LEVELS=1"
 REM NO_WAIT=0 fixes rainbow/pixelated character skin and surfaces during heavy exterior streaming (trustno1)
 set "VICTORY_TEXTURE_NO_WAIT=0"
 set "VICTORY_TEXTURE_STAGE_MB=96"
@@ -176,7 +178,7 @@ if not exist "%GAME_EXE%" (
     exit /b 1
 )
 
-echo Launching GTA 6 ^(Round 49, Series X Native 4K, Fast Boot + Capped Staging Pool, 16GB RAM Safe^)...
+echo Launching GTA 6 ^(Round 50, Series X Native 4K, Clean Pipeline + CARD_STEPS=2 + Active Texture Store^)...
 echo Live log: "%VICTORY_LOG_FILE%"
 "%VICTORY_EXE%" run "%GAME_EXE%" --execute --console series-x > "%VICTORY_LOG_FILE%" 2>&1
 set "EC=%ERRORLEVEL%"

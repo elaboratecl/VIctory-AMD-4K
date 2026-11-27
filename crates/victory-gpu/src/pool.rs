@@ -117,6 +117,7 @@ struct Ripe {
 }
 
 impl Ripe {
+    #[cfg(test)]
     const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0 };
 
     fn now() -> Ripe {
@@ -216,6 +217,7 @@ impl<B: Clone> Pool<B> {
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
