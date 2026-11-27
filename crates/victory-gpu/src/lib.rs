@@ -57,6 +57,8 @@ pub mod port_descriptors;
 mod port_journal;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod launch;
 pub mod list;
 #[cfg(windows)]
 mod livecfg;
