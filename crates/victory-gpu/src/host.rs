@@ -2858,7 +2858,8 @@ mod config_conflict_tests {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"));
+    crate::livecfg::get_bool(crate::livecfg::Key::RelayCopy).unwrap_or(env_on)
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -3784,6 +3785,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
     list: Prelude,
+    /// Drawing-queue list used when `queue` is present and either live
+    /// `relay_copy=0` or a suspect torn piece needs an in-order re-fetch.
+    direct: Option<Prelude>,
     /// With [`relay_copy`]: the card's copy queue, which `list` is for.
     queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
@@ -3846,7 +3850,7 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                if card_steps::stage() > 0 {
+                if relay_exact() {
                     line.landing = card_steps::writers(&items);
                 }
                 break Ok(items);
@@ -5066,6 +5070,7 @@ impl Host {
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
+                direct: None,
                 queue,
                 fence,
                 event,
@@ -5177,7 +5182,8 @@ impl Host {
         }
         // On the copy queue a later flight may be at a piece while it is
         // fetched: the pieces come down whole, to be hashed.
-        let check = (torn::on() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
+        let use_copy_queue = relay_copy() && fetch.as_ref().is_some_and(|f| f.queue.is_some());
+        let check = (torn::on() && use_copy_queue)
             .then(|| torn::Check::new(plans.iter().map(|p| p.0), differs.unwrap_or_default(), &mut pieces));
         if let Some(check) = &check {
             total = check.total;
@@ -5192,7 +5198,7 @@ impl Host {
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
-            let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
+            let after = match use_copy_queue {
                 true => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
@@ -5210,8 +5216,19 @@ impl Host {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
-        let copy_queue = f.queue.clone();
+        let copy_queue = if use_copy_queue { f.queue.clone() } else { None };
+        let (allocator, list) = if copy_queue.is_none() && f.queue.is_some() {
+            if f.direct.is_none() {
+                f.direct = self.make_prelude();
+            }
+            let Some(direct) = f.direct.clone() else {
+                fail(format_args!("no direct list to fetch card copies in order (VICTORY_RELAY=1)"));
+            };
+            direct
+        } else {
+            f.list.clone()
+        };
+        let (fence, event, sent) = (f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
         // been given to the queue. On the copy queue, those landed here.
@@ -5273,20 +5290,156 @@ impl Host {
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
+        // Verify fetched copy-queue pieces BEFORE writing anything to title memory
+        // or Shadow CPU sides. Any piece whose hash differs from the flight's end
+        // hash was caught mid-write (torn) or concurrently modified on the drawing
+        // queue; hold those back and re-fetch ONLY them in-order on `self.queue`
+        // so torn zeros/half-filled lists NEVER poison title memory even for 1 frame.
+        if let Some(check) = &check {
+            if land::on() {
+                let titles: Vec<(usize, usize)> =
+                    pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
+                let jobs = land::jobs(&titles);
+                land::each(jobs.len(), &|j| {
+                    for i in jobs[j].clone() {
+                        // SAFETY: `data` holds the fetched bytes for the duration of this call.
+                        unsafe { check.look(i, data) };
+                    }
+                });
+            } else {
+                for i in 0..pieces.len() {
+                    // SAFETY: as above.
+                    unsafe { check.look(i, data) };
+                }
+            }
+        }
+        let any_suspect = check.as_ref().is_some_and(torn::Check::any_suspect);
         let mut written = 0;
-        if land::on() {
+        let mut suspect_indices: Vec<usize> = Vec::new();
+        if any_suspect {
+            let mut clean: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> =
+                Vec::with_capacity(pieces.len());
+            for (i, p) in pieces.iter().enumerate() {
+                if check.as_ref().is_some_and(|c| c.is_suspect(i)) {
+                    suspect_indices.push(i);
+                } else {
+                    clean.push(p.clone());
+                }
+            }
+            if !clean.is_empty() {
+                if land::on() {
+                    let titles: Vec<(usize, usize)> =
+                        clean.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
+                    let jobs = land::jobs(&titles);
+                    let put = std::sync::atomic::AtomicU64::new(0);
+                    land::each(jobs.len(), &|j| {
+                        let working = std::time::Instant::now();
+                        let mut notes = land::Notes::default();
+                        for run in clean[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                            let addressed: Vec<(usize, usize, usize)> =
+                                run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                            // SAFETY: verified untorn mapping; copy into it has run.
+                            put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                        }
+                        notes.flush();
+                        land::spent(land::stat::CARD_ALL, working);
+                    });
+                    land::count(land::stat::JOBS, jobs.len() as u64);
+                    written += put.into_inner();
+                } else {
+                    let mut title = Vec::new();
+                    for (shadow, lo, hi, at) in &clean {
+                        // SAFETY: as above.
+                        let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+                        let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                        shadow.walls_merged(gpu.len(), merged);
+                        written += merged as u64;
+                    }
+                }
+            }
+            // Re-fetch ONLY the suspect pieces strictly in-order on the drawing queue.
+            if !suspect_indices.is_empty() {
+                let mut refetch: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> =
+                    Vec::with_capacity(suspect_indices.len());
+                let mut offset = 0u64;
+                for &i in &suspect_indices {
+                    let (ref shadow, lo, hi, _) = pieces[i];
+                    refetch.push((shadow.clone(), lo, hi, offset));
+                    offset += (hi - lo) as u64;
+                }
+                let f = fetch.as_mut().expect("relay fetch exists");
+                if f.direct.is_none() {
+                    f.direct = self.make_prelude();
+                }
+                let Some((d_alloc, d_list)) = f.direct.clone() else {
+                    fail(format_args!("no direct list for in-order suspect re-fetch (VICTORY_FETCH_CHECK=1)"));
+                };
+                f.sent += 1;
+                let (d_fence, d_event, d_sent) = (f.fence.clone(), f.event, f.sent);
+                let d_wait = std::time::Instant::now();
+                // SAFETY: clean pieces finished reading `buffer`; live buffers; owned fence/event.
+                let after_direct = unsafe {
+                    (|| -> windows::core::Result<u64> {
+                        d_alloc.Reset()?;
+                        d_list.Reset(&d_alloc, None)?;
+                        for (shadow, lo, hi, at) in &refetch {
+                            d_list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                        }
+                        d_list.Close()?;
+                        let lists = [Some(d_list.cast::<ID3D12CommandList>()?)];
+                        let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                        self.queue.ExecuteCommandLists(&lists);
+                        let after_direct = *order;
+                        drop(order);
+                        self.card_sent();
+                        self.queue.Signal(&d_fence, d_sent)?;
+                        d_fence.SetEventOnCompletion(d_sent, d_event)?;
+                        WaitForSingleObject(d_event, INFINITE);
+                        Ok(after_direct)
+                    })()
+                };
+                let after_direct = match after_direct {
+                    Ok(a) => a,
+                    Err(e) => fail(format_args!("suspect pieces could not be re-fetched in order ({e})")),
+                };
+                RELAY_STATS[3].fetch_add(d_wait.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if land::on() {
+                    let titles: Vec<(usize, usize)> =
+                        refetch.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
+                    let jobs = land::jobs(&titles);
+                    let put = std::sync::atomic::AtomicU64::new(0);
+                    land::each(jobs.len(), &|j| {
+                        let working = std::time::Instant::now();
+                        let mut notes = land::Notes::default();
+                        for run in refetch[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                            let addressed: Vec<(usize, usize, usize)> =
+                                run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                            // SAFETY: direct-queue copy finished; untorn bytes.
+                            put.fetch_add(unsafe { run[0].0.land_card(&addressed, after_direct, &mut notes) }, Ordering::Relaxed);
+                        }
+                        notes.flush();
+                        land::spent(land::stat::CARD_ALL, working);
+                    });
+                    land::count(land::stat::JOBS, jobs.len() as u64);
+                    written += put.into_inner();
+                } else {
+                    let mut title = Vec::new();
+                    for (shadow, lo, hi, at) in &refetch {
+                        // SAFETY: as above.
+                        let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+                        let merged = shadow.card_merge_relay(*lo, gpu, after_direct, &mut title);
+                        shadow.walls_merged(gpu.len(), merged);
+                        written += merged as u64;
+                    }
+                }
+            }
+        } else if land::on() {
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
-                if let Some(check) = &check {
-                    for i in jobs[j].clone() {
-                        // SAFETY: as below.
-                        unsafe { check.look(i, data) };
-                    }
-                }
                 let mut notes = land::Notes::default();
                 for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
                     let addressed: Vec<(usize, usize, usize)> =
@@ -5303,11 +5456,7 @@ impl Host {
             written = put.into_inner();
         } else {
             let mut title = Vec::new();
-            for (i, (shadow, lo, hi, at)) in pieces.iter().enumerate() {
-                if let Some(check) = &check {
-                    // SAFETY: as below.
-                    unsafe { check.look(i, data) };
-                }
+            for (shadow, lo, hi, at) in &pieces {
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
@@ -5320,7 +5469,11 @@ impl Host {
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {
-                check.done(&mut f.suspects);
+                if any_suspect {
+                    check.done_direct(&mut f.suspects);
+                } else {
+                    check.done(&mut f.suspects);
+                }
             }
             f.had.fetched(
                 ahead,
@@ -10028,6 +10181,7 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -10035,7 +10189,8 @@ impl Meter {
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
+                     raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),

@@ -2383,7 +2383,10 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
             if head.sync_before == 0 || head.sync_after == 0 || head.access_after == ACCESS_NO_ACCESS {
                 continue;
             }
-            if head.access_before == access_common || (head.access_before & access_uav) != 0 {
+            if head.access_before == access_common
+                || (head.access_before & access_uav) != 0
+                || (head.access_after & access_uav) != 0
+            {
                 // For a texture barrier whose destination is purely RT/DSV/Copy,
                 // `ensure_state()` already emits a host transition barrier.
                 if g.kind == 1

@@ -31,9 +31,12 @@ pub(crate) enum Key {
     ExposureTrace = 12,
     ExposureMaxEv = 13,
     ExposureBias = 14,
+    RelayCopy = 15,
+    FetchCheck = 16,
+    CardSteps = 17,
 }
 
-const COUNT: usize = 15;
+const COUNT: usize = 18;
 const BIAS_ZERO: i64 = 1000;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
@@ -122,6 +125,9 @@ fn parse_key(name: &str) -> Option<(Key, bool)> {
         "exposure_max_ev_x10" | "VICTORY_EXPOSURE_MAX_EV_X10" => Some((Key::ExposureMaxEv, false)),
         "exposure_trace" | "VICTORY_EXPOSURE_TRACE" => Some((Key::ExposureTrace, true)),
         "bury_lag" | "VICTORY_BURY_LAG" => Some((Key::BuryLag, false)),
+        "relay_copy" | "VICTORY_RELAY_COPY" => Some((Key::RelayCopy, true)),
+        "fetch_check" | "VICTORY_FETCH_CHECK" => Some((Key::FetchCheck, true)),
+        "card_steps" | "VICTORY_CARD_STEPS" => Some((Key::CardSteps, false)),
         _ => None,
     }
 }

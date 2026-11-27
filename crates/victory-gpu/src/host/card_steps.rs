@@ -76,11 +76,12 @@ use crate::shadow::Shadow;
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
-    *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
+    let env = *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
         Some("1") => 1,
         Some("2") => 2,
         _ => 0,
-    })
+    });
+    crate::livecfg::get_u64(crate::livecfg::Key::CardSteps).map_or(env, |v| (v as u32).min(2))
 }
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
@@ -157,6 +158,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                             copy: false,
                         });
                     }
+                }
+                for &(from, to) in &flight.texture_back_ranges {
+                    out.push(Writer {
+                        shadow: None,
+                        from,
+                        to,
+                        copy: false,
+                    });
                 }
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
@@ -561,7 +570,10 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    // Include NON_PIXEL/PIXEL_SHADER_RESOURCE (via GENERIC_READ) so raw SRV
+    // constant-buffer reads under VICTORY_PORT_CBV=1 invalidate RDNA2 vL1/TCP
+    // cache when `own.between` is recycled from POOL across frames.
+    let constants = D3D12_RESOURCE_STATE_GENERIC_READ;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();

@@ -8,9 +8,11 @@ REM === + Unlocked FPS (VICTORY_FRAME_INTERVAL_MS=0: uncapped in menu & game; se
 
 set "VICTORY_FRAME_INTERVAL_MS=0"
 set "VICTORY_ASK_NORESET=1"
-set "VICTORY_GUARD_HOT=500"
+set "VICTORY_GUARD_HOT=0"
+REM Ports 1+2+5+6+7+High restored (proven innocent of foliage dropout in Rounds 4-6)
 set "VICTORY_PORT_CONSTANTS=1"
 set "VICTORY_PORT_CBV=1"
+set "VICTORY_PORT_CBV_PLACE=1"
 set "VICTORY_PORT_GUARD=1"
 set "VICTORY_PORT_JOURNAL=1"
 set "VICTORY_PORT_HIGH=1"
@@ -39,6 +41,7 @@ set "VICTORY_FAST_RCP=1"
 set "VICTORY_SHADER_KEY=source"
 set "VICTORY_SHADER_OPT=63"
 set "VICTORY_ALIAS_DEDUP=1"
+REM Scoped Enhanced Barriers + Smart Barriers (with SRV->UAV WAR fix in list.rs)
 set "VICTORY_COALESCE_BARRIERS=1"
 set "VICTORY_SMART_BARRIERS=1"
 set "VICTORY_ENHANCED_BARRIERS=1"
@@ -46,20 +49,19 @@ set "VICTORY_JOIN_BARRIERS=1"
 set "VICTORY_DEFER_RESIDENT=1"
 set "VICTORY_LANE_CORE=1"
 set "VICTORY_JOIN_PARTS=8"
+REM CARD_STEPS=2: keep blocked fills on GPU (CARD_STEPS=0 still flickered in live test while costing 64 ms/frame!)
 set "VICTORY_CARD_STEPS=2"
 set "VICTORY_PLACED_ORDER=1"
 set "VICTORY_CARD_AWAKE=1"
-REM INDIRECT_BATCH=1 + PORT_CONSTANTS_ORDER=1 + PORT_CONSTANTS_ORDER_ALONE=0 orders in-place indirect draws
-REM in shared batches after buffer-writing shaders (fixes foliage/tree pop-out, missing boat meshlets & shadow flicker without per-call overhead)
 set "VICTORY_INDIRECT_BATCH=1"
 set "VICTORY_INDIRECT_WINDOW=1"
 set "VICTORY_INDIRECT_REST=0"
 set "VICTORY_UNDER_WIDE=1"
 set "VICTORY_LAND_ECHO=1"
-REM RELAY=2 + PLACED_ORDER=1 activates VICTORY_CARD_STEPS=2 (eliminates ~49.7 ms/frame synchronous GPU settle stalls)
 set "VICTORY_RELAY=2"
 set "VICTORY_RELAY_COPY=1"
-set "VICTORY_LATE_WAIT_LISTS=96"
+set "VICTORY_FETCH_CHECK=0"
+set "VICTORY_LATE_WAIT_LISTS=128"
 set "VICTORY_SETTLE_ROOM=1"
 set "VICTORY_TABLE_STAGES=1"
 set "VICTORY_WIDE_BACK=1"
@@ -77,15 +79,15 @@ REM NOTE: NEVER skip CS_GatherRaymarchedLocalLightsClassified (kills all indoor 
 REM       or CS_IrradianceCache_ (kills indoor GI bounce) or CS_GenerateShadowMasks_HairOnly (blocky hair).
 set "VICTORY_SKIP_COMPUTE_NAMES=CS_RaytracingResolve,CS_RTDistantShadow"
 
-REM Balanced outdoor/indoor ambient + anti-whiteout EV ceiling + HDR bloom cap (live-tuned in Round 52)
-set "VICTORY_AMBIENT=0.25"
+REM Balanced outdoor/indoor ambient + anti-whiteout EV ceiling + HDR bloom cap (live-tuned in Round 54)
+set "VICTORY_AMBIENT=0.60"
 set "VICTORY_AMBIENT_AIR=0.0"
-set "VICTORY_AMBIENT_REFLECT=0.25"
+set "VICTORY_AMBIENT_REFLECT=0.50"
 set "VICTORY_AMBIENT_SETTLE=200,2.5,2.0"
 set "VICTORY_HDR_SCRUB=1"
-set "VICTORY_HDR_SCRUB_MAX=12"
-set "VICTORY_EXPOSURE_MAX_EV_X10=65"
-set "VICTORY_EXPOSURE_BIAS_X10=-30"
+set "VICTORY_HDR_SCRUB_MAX=16"
+set "VICTORY_EXPOSURE_MAX_EV_X10=120"
+set "VICTORY_EXPOSURE_BIAS_X10=0"
 set "VICTORY_EXPOSURE_TRACE=0"
 set "VICTORY_PORT_CONSTANTS_ORDER=1"
 set "VICTORY_PORT_CONSTANTS_ORDER_ALONE=0"
@@ -183,7 +185,7 @@ if not exist "%GAME_EXE%" (
     exit /b 1
 )
 
-echo Launching GTA 6 ^(Round 50, Series X Native 4K, Clean Pipeline + CARD_STEPS=2 + Active Texture Store^)...
+echo Launching GTA 6 ^(Series X Native 4K, Clean Pipeline + CARD_STEPS=2 + Active Texture Store^)...
 echo Live log: "%VICTORY_LOG_FILE%"
 "%VICTORY_EXE%" run "%GAME_EXE%" --execute --console series-x > "%VICTORY_LOG_FILE%" 2>&1
 set "EC=%ERRORLEVEL%"

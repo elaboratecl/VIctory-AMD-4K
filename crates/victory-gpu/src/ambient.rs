@@ -34,6 +34,7 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -516,6 +517,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (any(isnan(was)) || any(isinf(was))) was = 0.0;
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     // For `fresh` seconds after the light around jumped (a new room) the
@@ -576,22 +581,30 @@ void scrub_f1(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 #ifdef CLAMP_EXP
-// Automatic ceiling clamp + progressive relative EV bias on PS_CalculateExposure's 1x1
-// RGBA32F output (`[multiplier = 2^EV, EV, EV, 1.0]`, Belobug #139).
-// `level` carries the relative EV bias (e.g. -3.0); negative darkening bias ramps smoothly
-// from 0 on dark/indoor scenes (hist >= -6.5 EV) to full `level` in bright outdoor daylight
-// (hist <= -8.5 EV). Only the linear render multiplier `e.r` receives the bias while
-// `e.g`/`e.b` keep the unbiased adapted EV so temporal adaptation does not compound it.
+// Automatic scene-aware EV ceiling clamp + relative EV bias on PS_CalculateExposure's
+// 1x1 RGBA32F output (`[multiplier = 2^EV, EV, EV, 1.0]`, Belobug #139).
+// Reads `points[CELLS]` (bound to `pass.cells[CELLS]` from `ambient::mean()`) to tell
+// dark indoor cutscenes/interiors (~0.01-0.30) apart from bright sunlit outdoor open
+// world (~1.0-3.0): indoor cutscenes stay at `constant` (-4.0 EV: native exposure
+// untouched), while bright outdoor daylight smoothly ramps to `most` (e.g. -12.0 EV).
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void clamp_exp() {
     float4 e = cells[0];
     float ev = e.g;
     bool bad = isnan(ev) || isinf(ev) || isnan(e.r) || isinf(e.r) || !(e.r > 0.0);
-    float hist = bad ? constant : clamp(ev, -14.0, most);
-    float t = saturate((-6.5 - hist) * 0.5);
-    float weight = (level < 0.0) ? (t * t * (3.0 - 2.0 * t)) : 1.0;
-    float render = clamp(hist + level * weight, -14.0, most);
+
+    float4 room = points[CELLS];
+    bool room_ok = (fresh > 0.5) && !any(isnan(room.rgb)) && !any(isinf(room.rgb)) && (room.a > 0.0);
+    float room_luma = room_ok ? dot(room.rgb, LUMA) : 0.0;
+
+    // 0.0 in dark rooms/cutscenes (<= 0.30), 1.0 in bright sunlit open world (>= 1.10).
+    float outdoor = saturate((room_luma - 0.30) / 0.80);
+    outdoor = outdoor * outdoor * (3.0 - 2.0 * outdoor);
+
+    float eff_most = lerp(constant, most, outdoor);
+    float hist = bad ? eff_most : clamp(ev, -14.0, eff_most);
+    float render = clamp(hist + level * outdoor, -14.0, eff_most);
     if (bad || hist != ev || render != ev) {
         cells[0] = float4(exp2(render), hist, hist, 1.0);
     }
@@ -778,6 +791,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
+                LAST_RADIANCE_MS.store(crate::host::now_ms(), Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflections => run(&pass.hold, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
@@ -836,10 +850,13 @@ pub(crate) fn scrub_2d(
     true
 }
 
+static LAST_RADIANCE_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Automatically clamps `PS_CalculateExposure`'s 1x1 `RGBA32F` render target
-/// (`[2^EV, EV, EV, 1.0]`) so `EV <= max_ev` (e.g. `-6.5 EV`), scrubs `NaN`/`Inf`,
-/// and applies an optional relative `bias_ev` (e.g. `-3.0`) to the linear render
-/// multiplier `e.r` without biasing the adapted EV history in `e.g`/`e.b`.
+/// (`[2^EV, EV, EV, 1.0]`) using `ambient::mean()`'s scene radiance (`pass.cells[CELLS]`)
+/// so dark indoor cutscenes remain untouched (gentle `-4.0 EV` ceiling) while bright
+/// sunlit outdoor scenes smoothly clamp down to `max_ev` (e.g. `-12.0 EV`), with NaN/Inf
+/// scrubbing and optional outdoor-weighted relative `bias_ev`.
 pub(crate) fn clamp_exposure_1x1(
     list: &HostList,
     target: &ID3D12Resource,
@@ -850,11 +867,20 @@ pub(crate) fn clamp_exposure_1x1(
         return false;
     };
     list.keep(&pass.exp_buf);
-    list.keep(&pass.points);
+    list.keep(&pass.cells);
+    let indoor_most = max_ev.max(-4.0);
+    let room_fresh = if KEPT.load(Ordering::Relaxed)
+        && crate::host::now_ms().saturating_sub(LAST_RADIANCE_MS.load(Ordering::Relaxed)) < 2000
+    {
+        1.0f32
+    } else {
+        0.0f32
+    };
     let mut words = [0u32; 15];
-    words[0] = bias_ev.to_bits(); // level: relative EV bias applied to e.r
-    words[1] = max_ev.to_bits(); // constant: fallback EV if NaN/Inf
-    words[9] = max_ev.to_bits(); // most: upper EV ceiling (e.g. -6.5)
+    words[0] = bias_ev.to_bits(); // level: relative EV bias (scaled by outdoor factor)
+    words[1] = indoor_most.to_bits(); // constant: gentle indoor/cutscene EV ceiling (-4.0 EV)
+    words[9] = max_ev.to_bits(); // most: outdoor daylight EV ceiling (e.g. -12.0 EV)
+    words[13] = room_fresh.to_bits(); // fresh: 1.0 when pass.cells[CELLS] was updated recently
     let tex_loc = D3D12_TEXTURE_COPY_LOCATION {
         pResource: std::mem::ManuallyDrop::new(Some(target.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -905,7 +931,7 @@ pub(crate) fn clamp_exposure_1x1(
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
         l.SetComputeRootUnorderedAccessView(3, pass.exp_buf.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.cells.GetGPUVirtualAddress());
         l.SetPipelineState(&pass.clamp_exp);
         l.Dispatch(1, 1, 1);
         let b3 = [

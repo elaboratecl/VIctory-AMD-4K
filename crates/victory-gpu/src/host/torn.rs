@@ -32,7 +32,8 @@ use super::*;
 /// (3-4 ms for 96 MB beside the merge, spread over the threads that land).
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"));
+    crate::livecfg::get_bool(crate::livecfg::Key::FetchCheck).unwrap_or(env_on)
 }
 
 /// A piece: its copy's number, and the piece.
@@ -142,6 +143,18 @@ impl Check {
         self.found[i].store(if self::hash(bytes) == hash { 1 } else { 2 }, Ordering::Relaxed);
     }
 
+    /// Whether part `i` of what is landed belonged to a piece whose fetched
+    /// bytes did not match what the flight ended with (caught mid-write by a
+    /// later flight or modified concurrently).
+    pub(super) fn is_suspect(&self, i: usize) -> bool {
+        self.found[self.within[i]].load(Ordering::Relaxed) == 2
+    }
+
+    /// Whether any fetched piece was found suspect.
+    pub(super) fn any_suspect(&self) -> bool {
+        self.found.iter().any(|f| f.load(Ordering::Relaxed) == 2)
+    }
+
     /// All is landed: what was found is kept for later flights.
     pub(super) fn done(&self, suspects: &mut Suspects) {
         for ((piece, _), found) in self.of.iter().zip(&self.found) {
@@ -149,6 +162,23 @@ impl Check {
                 // Not compared on the card: fetched by every flight.
                 0 => {}
                 found => suspects.fetched(*piece, found == 1),
+            }
+        }
+    }
+
+    /// Suspect pieces were immediately re-fetched in order on the drawing
+    /// queue before landing: record stats and clear them from `suspects`.
+    pub(super) fn done_direct(&self, suspects: &mut Suspects) {
+        for ((piece, _), found) in self.of.iter().zip(&self.found) {
+            match found.load(Ordering::Relaxed) {
+                0 => {}
+                1 => suspects.fetched(*piece, true),
+                _ => {
+                    STATS[0].fetch_add(1, Ordering::Relaxed);
+                    STATS[1].fetch_add(1, Ordering::Relaxed);
+                    STATS[2].fetch_add(1, Ordering::Relaxed);
+                    suspects.0.remove(piece);
+                }
             }
         }
     }
