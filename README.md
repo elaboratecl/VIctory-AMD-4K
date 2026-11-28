@@ -1,5 +1,7 @@
 # VIctory-AMD-4K
 
+> **🇷🇺 [Полная инструкция по установке и запуску на русском языке → README.ru.md](README.ru.md)**
+
 A community **GDK compatibility layer** and **AMD RDNA2/RDNA3/RDNA4 shader recompiler** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory) focused on running an Xbox Series X|S (Scarlett) title natively on Windows x64 (`d3d12_xs` → host D3D12, `xgameruntime` HLE) on **AMD Radeon GPUs** — including **mid-range 6-core / 16 GB RAM PCs** — with a **one-click AMD launcher (`Play-AMD.cmd`)** and an **in-game `F1` settings menu**.
 
 > **Asset Policy & License:** **This repository contains no game files, executables, shaders, or proprietary assets.** Everything runs from files supplied locally by the user. Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)); see [docs/asset-policy.md](docs/asset-policy.md). Not affiliated with or endorsed by any game developer or publisher.
