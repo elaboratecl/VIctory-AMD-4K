@@ -6,12 +6,14 @@ REM === Round 41: Native 4K, Ports 1+2+5+6+7, FAST_MATH=30, AliasDedup, -Activat
 REM === + CPU Submit Overhaul + AVX2 take_page/merge + 16GB RAM caps + Readback Pool + Async Texback + Mouse ===
 REM === + Unlocked FPS (VICTORY_FRAME_INTERVAL_MS=0: uncapped in menu & game; set 33.333 or remove for 30)   ===
 
-REM === Series X Native 1440p (2560x1440 scene + output, full Series X assets; set =0 for native 4K) ===
+REM === Series X 1440p SDR Output (1920x1080 scene -> 2560x1440 temporal upscale + sharp 1440p UI) ===
+REM === Set VICTORY_RENDER_1080P=0 for native 2560x1440 scene, or both =0 for native 4K              ===
 set "VICTORY_NATIVE_1440P=1"
+set "VICTORY_RENDER_1080P=1"
 set "VICTORY_FRAME_INTERVAL_MS=0"
 set "VICTORY_TEARING=1"
 set "VICTORY_ASK_NORESET=1"
-set "VICTORY_ASK_SPREAD=0"
+set "VICTORY_ASK_SPREAD=1"
 set "VICTORY_GUARD_HOT=0"
 REM Ports 1+2+5+6+7+High restored (proven innocent of foliage dropout in Rounds 4-6)
 set "VICTORY_PORT_CONSTANTS=1"
@@ -30,7 +32,7 @@ set "VICTORY_SYNC_FINE=0"
 set "VICTORY_HEAP_SYNC_EARLY=4"
 set "VICTORY_THIN=0"
 set "VICTORY_ASYNC_SUBMIT=1"
-set "VICTORY_WIDE_THREADS=4"
+set "VICTORY_WIDE_THREADS=6"
 set "VICTORY_WIDE_SPIN=0"
 set "VICTORY_LAND_THREADS=4"
 set "VICTORY_LAND_SKIP=1"
@@ -47,10 +49,10 @@ set "VICTORY_EARLY_DEPTH=1"
 set "VICTORY_SHADER_KEY=source"
 set "VICTORY_SHADER_OPT=127"
 set "VICTORY_ALIAS_DEDUP=1"
-REM Keep ENHANCED_BARRIERS=0: eliminates dense foliage flickering under VICTORY_MESH_LAUNCH=1 + VICTORY_INDIRECT_BATCH=2
+REM Scoped D3D12_GLOBAL_BARRIER (list.rs includes COMPUTE_SHADING/NON_PIXEL_SHADING+SRV guards for indirect/mesh)
 set "VICTORY_COALESCE_BARRIERS=1"
 set "VICTORY_SMART_BARRIERS=1"
-set "VICTORY_ENHANCED_BARRIERS=0"
+set "VICTORY_ENHANCED_BARRIERS=1"
 set "VICTORY_JOIN_BARRIERS=1"
 set "VICTORY_DEFER_RESIDENT=1"
 set "VICTORY_LANE_CORE=1"

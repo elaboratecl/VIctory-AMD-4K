@@ -9597,7 +9597,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
-const WIDE_PLAN_STEPS: usize = 4096;
+const WIDE_PLAN_STEPS: usize = 1024;
 
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
@@ -9617,52 +9617,58 @@ struct ListScan {
 }
 
 fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan {
+    #[derive(Clone, Copy)]
+    struct Seen {
+        ask_idx: u32,
+        pending_idx: u32,
+    }
+    const NONE: u32 = u32::MAX;
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
-    let mut ask_map: ByCopy<usize> = ByCopy::default();
+    let mut seen: ByCopy<Seen> = ByCopy::default();
     let mut ask_spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut pending_map: ByCopy<Option<usize>> = ByCopy::default();
     let mut pending: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    let mut last_ask_key = 0usize;
-    let mut last_ask_ahead = false;
+    let mut last_key = 0usize;
+    let mut last_seen = Seen {
+        ask_idx: NONE,
+        pending_idx: NONE,
+    };
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             let end = *from + *len;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
-            }
-            let asked = if key == last_ask_key {
-                last_ask_ahead
+            let entry = if key == last_key {
+                last_seen
             } else {
-                last_ask_key = key;
-                last_ask_ahead = shadow.asked_ahead();
-                last_ask_ahead
-            };
-            if asked {
-                match ask_map.get(&key) {
-                    Some(&idx) => {
-                        let s = &mut ask_spans[idx];
-                        (s.1, s.2) = (s.1.min(*from), s.2.max(end));
-                    }
-                    None => {
-                        ask_map.insert(key, ask_spans.len());
+                let e = *seen.entry(key).or_insert_with(|| {
+                    shadows.push((key, shadow.clone()));
+                    let ask_idx = if shadow.asked_ahead() {
+                        let idx = ask_spans.len() as u32;
                         ask_spans.push((key, *from, end));
-                    }
-                }
-            }
-            if behind {
-                let place = pending_map.entry(key).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
+                        idx
+                    } else {
+                        NONE
+                    };
+                    let pending_idx = if behind && shadow.writes_pending() {
+                        let idx = pending.len() as u32;
                         pending.push((key, shadow.clone(), *from, end));
-                        pending.len() - 1
-                    })
+                        idx
+                    } else {
+                        NONE
+                    };
+                    Seen { ask_idx, pending_idx }
                 });
-                if let Some(i) = *place {
-                    let s = &mut pending[i];
-                    (s.2, s.3) = (s.2.min(*from), s.3.max(end));
-                }
+                last_key = key;
+                last_seen = e;
+                e
+            };
+            if entry.ask_idx != NONE {
+                let s = &mut ask_spans[entry.ask_idx as usize];
+                (s.1, s.2) = (s.1.min(*from), s.2.max(end));
+            }
+            if entry.pending_idx != NONE {
+                let s = &mut pending[entry.pending_idx as usize];
+                (s.2, s.3) = (s.2.min(*from), s.3.max(end));
             }
             Some(Touch::Refresh(key, *from, end))
         }

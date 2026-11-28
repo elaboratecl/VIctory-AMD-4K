@@ -117,6 +117,9 @@ pub(crate) struct Shadow {
     /// Backing parent shadow for a view-relative [`exact`] copy (`Weak` so it
     /// never pins the parent or inflates strong refcounts).
     exact_parent: Option<std::sync::Weak<Shadow>>,
+    /// Lock-free mirror of `pending.len()` so `writes_pending`, `nothing_new`,
+    /// and `update_or_defer` skip acquiring `self.pending` when empty (~99% of calls).
+    pending_len: std::sync::atomic::AtomicUsize,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM
@@ -3831,6 +3834,7 @@ impl Shadow {
             place: None,
             write_gen: AtomicU64::new(0),
             exact_parent: None,
+            pending_len: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -3908,6 +3912,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_len.store(pending.len(), Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3932,6 +3937,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.pending_len.store(pending.len(), Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -4223,6 +4229,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.pending_len.store(pending.len(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -4280,13 +4287,19 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.pending_len.load(Ordering::Acquire) != 0
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        self.pending_len.load(Ordering::Acquire) != 0
+            && self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -4644,27 +4657,29 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
-        if !busy.is_empty() {
-            busy.sort_unstable();
-            let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
-                if a > at {
-                    bytes += self.update_free_or_defer(at, a, big_parts, deferred_ranged);
+        if self.pending_len.load(Ordering::Acquire) != 0 {
+            let mut busy: Vec<(usize, usize)> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect();
+            if !busy.is_empty() {
+                busy.sort_unstable();
+                let (mut at, mut bytes) = (from, 0);
+                for (a, e) in busy {
+                    if a > at {
+                        bytes += self.update_free_or_defer(at, a, big_parts, deferred_ranged);
+                    }
+                    at = at.max(e);
                 }
-                at = at.max(e);
+                if at < to {
+                    bytes += self.update_free_or_defer(at, to, big_parts, deferred_ranged);
+                }
+                return bytes;
             }
-            if at < to {
-                bytes += self.update_free_or_defer(at, to, big_parts, deferred_ranged);
-            }
-            return bytes;
         }
         self.update_free_or_defer(from, to, big_parts, deferred_ranged)
     }
@@ -4701,7 +4716,7 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.writes_pending_in(from, to) {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -5836,7 +5851,11 @@ mod land_tests {
         let Some(shadow) = copy_of(title, LEN) else {
             return; // no host GPU
         };
-        shadow.pending.lock().unwrap().push((title, title + LEN));
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.push((title, title + LEN));
+            shadow.pending_len.store(p.len(), Ordering::Release);
+        }
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };

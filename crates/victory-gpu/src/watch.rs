@@ -1097,9 +1097,21 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !held_ahead.holds(first, last) {
             alone_ranges.push((first, last));
         }
+    }
+    if alone_ranges.len() > 1 {
+        alone_ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(alone_ranges.len());
+        for (first, last) in alone_ranges {
+            match merged.last_mut() {
+                // Coalesce overlapping/touching ranges without bridging unmapped holes.
+                Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
+                _ => merged.push((first, last)),
+            }
+        }
+        alone_ranges = merged;
     }
     let mut ahead = held_ahead.take();
     if spread() {
