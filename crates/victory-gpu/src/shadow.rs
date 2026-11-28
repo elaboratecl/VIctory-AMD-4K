@@ -1033,9 +1033,10 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
+#[allow(dead_code)]
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
+    if bytes >= 256 << 10 {
         wide(copy_jobs(copies));
         return;
     }
@@ -1900,13 +1901,16 @@ impl Drop for InWideGuard {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+fn wide(mut jobs: Vec<Job>) {
     if jobs.len() < 2 || IN_WIDE.get() {
         for job in jobs {
             job();
         }
         return;
     }
+    // Keep one job directly on the calling thread so we do not contend with
+    // waking workers on `workers.jobs` just to pop our own first item back out.
+    let local = jobs.pop();
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
     let done = Arc::new(WideDone {
@@ -1932,7 +1936,11 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     workers.more.notify_all();
-    loop {
+    if let Some(job) = local {
+        let _in_wide = InWideGuard::enter();
+        job();
+    }
+    while done.left.load(Ordering::Acquire) > 0 {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
             Some(job) => {
@@ -1988,7 +1996,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 }
 
 /// About this many bytes to a piece of work for [`wide`].
-const WIDE_JOB: usize = 1 << 20;
+const WIDE_JOB: usize = 256 << 10;
 
 /// With [`wide_back`]: the snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
@@ -4476,6 +4484,67 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// Like [`Shadow::update`], but instead of running an internal `wide_each`
+    /// barrier when a single shadow has `>= 256 KiB` of dirty runs, appends
+    /// 128 KiB `(shadow_ptr, from, to, known)` chunks to `big_parts` and
+    /// `(shadow_ptr, from, to, now)` to `deferred_ranged` so the caller can
+    /// execute ALL large shadows' chunks together in ONE `wide_each` pass.
+    pub(crate) fn update_or_defer(
+        &self,
+        address: usize,
+        len: usize,
+        big_parts: &mut Vec<(usize, usize, usize, bool)>,
+        deferred_ranged: &mut Vec<(usize, usize, usize, u64)>,
+    ) -> usize {
+        if self.place.is_some() {
+            return 0;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return 0;
+        }
+        let mut busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .filter(|&(a, e)| a < to && e > from)
+            .collect();
+        if !busy.is_empty() {
+            busy.sort_unstable();
+            let (mut at, mut bytes) = (from, 0);
+            for (a, e) in busy {
+                if a > at {
+                    bytes += self.update_free_or_defer(at, a, big_parts, deferred_ranged);
+                }
+                at = at.max(e);
+            }
+            if at < to {
+                bytes += self.update_free_or_defer(at, to, big_parts, deferred_ranged);
+            }
+            return bytes;
+        }
+        self.update_free_or_defer(from, to, big_parts, deferred_ranged)
+    }
+
+    /// Executes one deferred chunk produced by [`Shadow::update_or_defer`].
+    pub(crate) fn take_deferred_part(&self, from: usize, to: usize, known: bool) {
+        self.take(from, to, known);
+    }
+
+    /// Commits a deferred `ranged` record after [`Shadow::take_deferred_part`] completes.
+    pub(crate) fn finish_deferred_ranged(&self, from: usize, to: usize, now: u64) {
+        if crate::watch::light() {
+            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            ranged[0] = (from, to, now);
+            if to - from >= ranged[1].1 - ranged[1].0 {
+                ranged[1] = (from, to, now);
+            }
+        }
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
@@ -4523,6 +4592,38 @@ impl Shadow {
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                }
+                return copied;
+            }
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        self.copy(from, to);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        to - from
+    }
+
+    fn update_free_or_defer(
+        &self,
+        from: usize,
+        to: usize,
+        big_parts: &mut Vec<(usize, usize, usize, bool)>,
+        deferred_ranged: &mut Vec<(usize, usize, usize, u64)>,
+    ) -> usize {
+        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let copied = self.copy_stale_or_defer(from, to, now, &written, big_parts, deferred_ranged);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -4664,6 +4765,81 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+        }
+        bytes
+    }
+
+    fn copy_stale_or_defer(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        big_parts: &mut Vec<(usize, usize, usize, bool)>,
+        deferred_ranged: &mut Vec<(usize, usize, usize, u64)>,
+    ) -> usize {
+        const LONG: usize = 256 << 10;
+        const PART: usize = 128 << 10;
+        let base = self.start as usize / PAGE;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writes = written.iter().peekable();
+        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let last = (to - 1) / PAGE;
+        for page in from / PAGE..=last {
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => {
+                    writes.next();
+                    w
+                }
+                _ => 0,
+            };
+            let at = &mut copied[page - base];
+            let taken = (*at).max(ranged);
+            if taken == 0 || write > taken {
+                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    *at = now;
+                }
+                let again = taken != 0;
+                if again {
+                    again_at.push((page, taken));
+                }
+                if let Some((first, known)) = run
+                    && known != again
+                {
+                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    run = None;
+                }
+                run.get_or_insert((page, again));
+            } else if let Some((first, known)) = run.take() {
+                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+        }
+        if let Some((first, known)) = run {
+            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+        }
+        drop(copied);
+        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
+        self.prof_up.fetch_add(bytes as u64, Ordering::Relaxed);
+        if bytes >= LONG && crate::watch::light() {
+            let this = std::ptr::from_ref(self) as usize;
+            for (rfrom, rto, known) in runs {
+                let mut at = rfrom;
+                while at < rto {
+                    let next = ((at / PAGE) * PAGE + PART).min(rto);
+                    big_parts.push((this, at, next, known));
+                    at = next;
+                }
+            }
+            deferred_ranged.push((this, from, to, now));
+        } else {
+            for (rfrom, rto, known) in runs {
+                self.take(rfrom, rto, known);
+            }
+            self.finish_deferred_ranged(from, to, now);
         }
         bytes
     }

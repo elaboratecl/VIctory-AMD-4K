@@ -221,57 +221,136 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    // Track per-copy `(from_ptr, ranges_slice_idx, chunk_start, chunk_end, dst_offset_in_mem)`
+    // in ONE pass over `dirty` (eliminates 2 redundant scans of `ranges`).
+    let mut word_chunks: Vec<(usize, usize, usize, usize, u64)> = Vec::new();
+    for (di, (_, ranges)) in dirty.iter().enumerate() {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut short_total = 0usize;
+        for &(a, b) in ranges {
+            if short(&(a, b)) {
+                short_total += (b - a) / 4;
+            } else {
+                runs.push((a, at, b - a));
+                at += ((b - a) as u64).next_multiple_of(16);
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        let pairs_at = at;
+        if short_total > 0 {
+            let mut cur_at = pairs_at;
+            let mut cstart = 0usize;
+            while cstart < ranges.len() {
+                let cend = (cstart + RUNS_AT_A_TIME).min(ranges.len());
+                let words: usize = ranges[cstart..cend]
+                    .iter()
+                    .filter(|r| short(r))
+                    .map(|r| (r.1 - r.0) / 4)
+                    .sum();
+                if words > 0 {
+                    word_chunks.push((di, cstart, cend, words, cur_at));
+                    cur_at += words as u64 * 8;
+                }
+                cstart = cend;
+            }
+        }
+        copies.push(Copy { runs, pairs: (pairs_at, short_total as u32) });
+        at += (short_total as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    const MOVE_CHUNK: usize = 256 << 10;
+    let mut move_bytes = 0u64;
+    let mut move_runs = 0u64;
+    let mut move_chunks: Vec<(usize, usize, usize)> = Vec::new();
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+        move_runs += copy.runs.len() as u64;
+        for &(a, to, n) in &copy.runs {
+            move_bytes += n as u64;
+            let mut off = 0;
+            while off < n {
+                let len = (n - off).min(MOVE_CHUNK);
+                move_chunks.push((from + a + off, memory.data + to as usize + off, len));
+                off += len;
             }
         }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+    let total_words: u64 = copies.iter().map(|c| u64::from(c.pairs.1)).sum();
+    STATS[0].fetch_add(move_bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(move_runs, Ordering::Relaxed);
+    STATS[2].fetch_add(total_words, Ordering::Relaxed);
+
+    // Execute both short-word pair packing AND long byte moves in ONE single
+    // `wide_each` barrier across all `wide` workers (all destinations in
+    // `memory.data` are strictly disjoint).
+    let n_words = word_chunks.len();
+    let n_total = n_words + move_chunks.len();
+    if n_total > 0 {
+        #[derive(Clone, Copy)]
+        struct WordJob {
+            from: usize,
+            ranges_ptr: usize,
+            ranges_len: usize,
+            to: usize,
+        }
+        let word_jobs: Vec<WordJob> = word_chunks
+            .into_iter()
+            .map(|(di, cs, ce, _, to_off)| {
+                let (ref shadow, ref ranges) = dirty[di];
+                let slice = &ranges[cs..ce];
+                WordJob {
+                    from: shadow.card_data() as usize,
+                    ranges_ptr: slice.as_ptr() as usize,
+                    ranges_len: slice.len(),
+                    to: memory.data + to_off as usize,
+                }
+            })
+            .collect();
+        if n_total == 1 || (move_bytes < (128 << 10) && total_words < 4096) {
+            for wj in &word_jobs {
+                // SAFETY: `dirty` and `memory` outlive this loop; destinations are disjoint.
+                let slice = unsafe { std::slice::from_raw_parts(wj.ranges_ptr as *const (usize, usize), wj.ranges_len) };
+                let mut to = wj.to as *mut [u32; 2];
+                for &(a, b) in slice.iter().filter(|r| short(r)) {
+                    for offset in (a..b).step_by(4) {
+                        unsafe {
+                            let word = ((wj.from + offset) as *const u32).read_unaligned();
+                            to.write([offset as u32, word]);
+                            to = to.add(1);
+                        }
+                    }
                 }
             }
+            for &(src, dst, len) in &move_chunks {
+                // SAFETY: disjoint source & destination mappings.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        } else {
+            crate::shadow::wide_each(n_total, move |i| {
+                if let Some(mi) = i.checked_sub(n_words) {
+                    let (src, dst, len) = move_chunks[mi];
+                    // SAFETY: disjoint source & destination mappings; `dirty` & `memory` outlive `wide_each`.
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                } else {
+                    let wj = word_jobs[i];
+                    // SAFETY: `dirty` & `memory` outlive `wide_each`; destinations are disjoint.
+                    let slice = unsafe { std::slice::from_raw_parts(wj.ranges_ptr as *const (usize, usize), wj.ranges_len) };
+                    let mut to = wj.to as *mut [u32; 2];
+                    for &(a, b) in slice.iter().filter(|r| short(r)) {
+                        for offset in (a..b).step_by(4) {
+                            unsafe {
+                                let word = ((wj.from + offset) as *const u32).read_unaligned();
+                                to.write([offset as u32, word]);
+                                to = to.add(1);
+                            }
+                        }
+                    }
+                }
+            });
         }
-    };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }
