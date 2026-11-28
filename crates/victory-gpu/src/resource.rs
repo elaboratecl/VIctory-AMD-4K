@@ -2619,19 +2619,26 @@ fn host_texture_as(
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        if let Some(t) = unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
             )
+        } {
+            crate::host::name(&t, || {
+                format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+            });
+            return Some((t, true));
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Some((t, true));
+        // When `VICTORY_POOL_GATE=1` deferred a speculative texture because raw
+        // DXGI VRAM is already at >= 96%, do NOT fall back to CreateCommittedResource
+        // and spill VRAM over 100% into WDDM PCIe paging.
+        if crate::pool::take_gate_deferred() {
+            return None;
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     // When `VICTORY_SHOW_AFTER=1` or `VICTORY_HEAP_WORKER=1` defers descriptor
