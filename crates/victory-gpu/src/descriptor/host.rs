@@ -3085,8 +3085,8 @@ impl HostHeap {
         let slot_of = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: base_start + i as usize * base_step,
         };
-        let made = if views.made.contains_key(&words) {
-            let made = views.made.get_mut(&words).unwrap();
+        let made = if let Some(&slot_idx) = views.index.get(&words) {
+            let made = &mut views.entries[slot_idx as usize];
             if made.listed.texture && made.made_recording != recording {
                 // Refresh texture views once per command-list recording in
                 // case a mid-frame texture upload changed mip/prefill state.
@@ -3102,14 +3102,16 @@ impl HostHeap {
             made
         } else {
             let view = super::view_at(words[1], words[2])?;
-            if 2 * views.made.len() as u32 + 2 > ListViews::SLOTS {
+            if 2 * views.entries.len() as u32 + 2 > ListViews::SLOTS {
                 // Reset once full so fresh views stay cached instead of falling
                 // back to uncached `make_at` for the rest of the 16-frame window.
                 batch.flush();
                 views.frame = frame;
-                views.made.clear();
+                views.index.clear();
+                views.entries.clear();
             }
-            let at = 2 * views.made.len() as u32;
+            let entry_idx = views.entries.len() as u32;
+            let at = 2 * entry_idx;
             let (twin, kept, in_place_cbv, buffer_info) = match view {
                 View::Constant(address, size) => {
                     if !crate::port_cbv::in_place_on() {
@@ -3146,7 +3148,7 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            views.made.entry(words).or_insert(ListView {
+            views.entries.push(ListView {
                 view,
                 at,
                 twin,
@@ -3155,7 +3157,9 @@ impl HostHeap {
                 made_recording: recording,
                 in_place_cbv,
                 buffer_info,
-            })
+            });
+            views.index.insert(words, entry_idx);
+            &mut views.entries[entry_idx as usize]
         };
         batch.push(self, index, slot_of(made.at));
         if made.twin && twins {
@@ -6983,7 +6987,10 @@ pub(crate) struct ListViews {
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Compact 16-byte/entry lookup table (`[u32; 3] -> index into entries`)
+    /// so hash probes stay hot in L2 cache with zero double-hash on hits.
+    index: std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    entries: Vec<ListView>,
 }
 
 impl ListViews {
@@ -7011,7 +7018,8 @@ impl ListViews {
                 _heap: heap,
                 step,
                 start,
-                made: Default::default(),
+                index: Default::default(),
+                entries: Vec::new(),
             })
         }
     }
@@ -7028,18 +7036,20 @@ impl ListViews {
         self.frame = frame;
         self.buffers_gen = buffers_gen;
         self.heap_id = heap_id;
-        self.made.clear();
+        self.index.clear();
+        self.entries.clear();
     }
 
     #[inline]
     pub(crate) fn buffer(&self, words: [u32; 3]) -> Option<&ResolvedBuffer> {
-        self.made.get(&words)?.buffer_info.as_ref()
+        let &idx = self.index.get(&words)?;
+        self.entries[idx as usize].buffer_info.as_ref()
     }
 
     #[inline]
     pub(crate) fn set_ready(&mut self, words: [u32; 3], ready: (u64, usize, bool)) {
-        if let Some(made) = self.made.get_mut(&words) {
-            made.listed.ready = ready;
+        if let Some(&idx) = self.index.get(&words) {
+            self.entries[idx as usize].listed.ready = ready;
         }
     }
 }

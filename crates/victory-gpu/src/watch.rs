@@ -293,6 +293,9 @@ impl Held<'_> {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
     let j = journal();
     pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
 }
@@ -1620,6 +1623,58 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+}
+
+/// Outcome of fused [`writes_if_needed`] check (replaces separate `nothing_new` + `writes`).
+pub(crate) enum WritesCheck {
+    Clean,
+    Ahead(u64, Vec<(usize, u64)>),
+    AskKernel,
+}
+
+/// Fused `nothing_new` + `writes` fast-path under ONE `journal()` read-lock and
+/// ONE `Notes::each` BTreeMap traversal (allocates zero `Vec` when unchanged).
+pub(crate) fn writes_if_needed(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+) -> WritesCheck {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    let j = journal();
+    let ahead = j.ahead.holds(first, last);
+    if !known && !ahead {
+        return WritesCheck::AskKernel;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return WritesCheck::AskKernel;
+    };
+    let all_copied = ranged != 0 || taken.iter().all(|&at| at != 0);
+    let mut dirty = !all_copied;
+    let mut out = Vec::new();
+    j.notes.each(first, last, |page, write| {
+        if !dirty && write > taken[page - first].max(ranged) {
+            dirty = true;
+        }
+        if dirty && ahead {
+            out.push((page, write));
+        }
+        !dirty || ahead
+    });
+    if !dirty {
+        return WritesCheck::Clean;
+    }
+    if ahead {
+        WritesCheck::Ahead(j.ahead_asked, out)
+    } else {
+        WritesCheck::AskKernel
+    }
 }
 
 impl Tracked {

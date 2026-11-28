@@ -4816,9 +4816,51 @@ impl Shadow {
         big_parts: &mut Vec<(usize, usize, usize, bool)>,
         deferred_ranged: &mut Vec<(usize, usize, usize, u64)>,
     ) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+        let watched = self.watched.load(Ordering::Relaxed);
+        if watched != NOT_WATCHED {
+            // Fast fused path for already-watched shadows: ONE `copied` lock, ONE
+            // `ranged` lock, ONE `journal()` read-lock, ONE `BTreeMap` scan (zero
+            // `Vec` allocation when clean).
+            if matches!(watched, 1 | GUARDED) {
+                let base = self.start as usize / PAGE;
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+                match crate::watch::writes_if_needed(from, to, base, &copied, ranged) {
+                    crate::watch::WritesCheck::Clean => {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (to - from) as u64);
+                            add(C::Unchanged, (to - from) as u64);
+                        }
+                        return 0;
+                    }
+                    crate::watch::WritesCheck::Ahead(now, written) => {
+                        let copied_bytes = self.copy_stale_or_defer_locked(
+                            from,
+                            to,
+                            now,
+                            &written,
+                            copied,
+                            ranged,
+                            big_parts,
+                            deferred_ranged,
+                        );
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (to - from) as u64);
+                            add(C::Unchanged, (to - from).saturating_sub(copied_bytes) as u64);
+                        }
+                        return copied_bytes;
+                    }
+                    crate::watch::WritesCheck::AskKernel => {
+                        drop(copied);
+                    }
+                }
+            }
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                let guarded = crate::watch::guarded(from, to) || watched == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale_or_defer(from, to, now, &written, big_parts, deferred_ranged);
                 #[cfg(feature = "diagnostics")]
@@ -4975,12 +5017,34 @@ impl Shadow {
         big_parts: &mut Vec<(usize, usize, usize, bool)>,
         deferred_ranged: &mut Vec<(usize, usize, usize, u64)>,
     ) -> usize {
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        self.copy_stale_or_defer_locked(from, to, now, written, copied, ranged, big_parts, deferred_ranged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_stale_or_defer_locked(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        mut copied: std::sync::MutexGuard<'_, Vec<u64>>,
+        ranged: u64,
+        big_parts: &mut Vec<(usize, usize, usize, bool)>,
+        deferred_ranged: &mut Vec<(usize, usize, usize, u64)>,
+    ) -> usize {
         const LONG: usize = 256 << 10;
         const PART: usize = 128 << 10;
+        if written.is_empty() && ranged != 0 {
+            drop(copied);
+            if ranged < now {
+                self.finish_deferred_ranged(from, to, now);
+            }
+            return 0;
+        }
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         let mut again_at: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
@@ -5018,7 +5082,17 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
         drop(copied);
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        if runs.is_empty() {
+            if ranged < now {
+                self.finish_deferred_ranged(from, to, now);
+            }
+            return 0;
+        }
+        let runs = if again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         self.prof_up.fetch_add(bytes as u64, Ordering::Relaxed);
         if bytes >= LONG && crate::watch::light() {

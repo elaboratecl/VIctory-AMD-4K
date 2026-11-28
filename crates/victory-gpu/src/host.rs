@@ -10391,11 +10391,8 @@ impl Batch {
                         return;
                     };
                     let (shadow, from, to) = &spans_w[i];
-                    if many && shadow.nothing_new(*from, *to - *from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
+                    // `update_or_defer` runs the fused `writes_if_needed` fast-path
+                    // directly (1 lock + 1 BTreeMap pass instead of separate `nothing_new` + `writes`).
                     #[cfg(feature = "diagnostics")]
                     let t0 = std::time::Instant::now();
                     let _one = crate::timeline::span("a copy's refresh");
