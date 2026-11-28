@@ -6709,32 +6709,6 @@ static EXACT: std::sync::OnceLock<RwLock<std::collections::HashMap<(u64, u64), (
     std::sync::OnceLock::new();
 static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
 static EXACT_NEXT_PRUNE: AtomicU64 = AtomicU64::new(0);
-static EXACT_PRUNE_GEN: AtomicU64 = AtomicU64::new(1);
-
-const EXACT_TLS_SLOTS: usize = 256;
-
-thread_local! {
-    static EXACT_TLS: std::cell::RefCell<Vec<(u64, u64, u64, std::sync::Weak<Shadow>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static EXACT_TLS_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-#[inline]
-fn exact_tls_slot(address: u64, len: u64) -> usize {
-    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((h >> 56) as usize) & (EXACT_TLS_SLOTS - 1)
-}
-
-#[inline]
-fn exact_tls_remember(address: u64, len: u64, prune_gen: u64, shadow: &Arc<Shadow>) {
-    EXACT_TLS.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.is_empty() {
-            c.resize_with(EXACT_TLS_SLOTS, || (0, 0, 0, std::sync::Weak::new()));
-        }
-        c[exact_tls_slot(address, len)] = (address, len, prune_gen, Arc::downgrade(shadow));
-    });
-}
 
 #[allow(clippy::type_complexity)]
 fn exact_map() -> &'static RwLock<std::collections::HashMap<(u64, u64), (Arc<Shadow>, AtomicU64)>> {
@@ -6764,37 +6738,16 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     /// Copies kept before idle ones are pruned, how many askings an idle copy
     /// stays for, and minimum askings between full prunes (avoids O(N^2)
     /// `map.retain` + COM refcount storms under high miss rates).
-    const MANY: usize = 4096;
-    const LATELY: u64 = 32768;
-    const PRUNE_INTERVAL: u64 = 16384;
+    /// Keep these tight (~900 kept) so dead ring-buffer views immediately recycle
+    /// back into `SPARE_SHARED` instead of starving it and triggering WDDM
+    /// `CreateCommittedResource` / `dxgmms2.sys` paging stalls.
+    const MANY: usize = 512;
+    const LATELY: u64 = 2048;
+    const PRUNE_INTERVAL: u64 = 2048;
     /// The largest, and no view the title made on purpose: off its elements.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(2) {
         return None;
-    }
-    let prune_gen = EXACT_PRUNE_GEN.load(Ordering::Acquire);
-    let tls_hit = EXACT_TLS.with(|c| {
-        let c = c.borrow();
-        let (a, l, g, weak) = c.get(exact_tls_slot(address, len))?;
-        ((*a, *l, *g) == (address, len, prune_gen)).then(|| weak.upgrade()).flatten()
-    });
-    if let Some(shadow) = tls_hit {
-        if EXACT_PRUNE_GEN.load(Ordering::Acquire) == prune_gen {
-            let now_s = crate::host::moment();
-            if shadow.used.load(Ordering::Relaxed) != now_s {
-                shadow.used.store(now_s, Ordering::Relaxed);
-            }
-            let hits = EXACT_TLS_HITS.with(|h| {
-                let v = h.get().wrapping_add(1);
-                h.set(v);
-                v
-            });
-            if hits & 63 == 0 {
-                EXACT_STATS[0].fetch_add(64, Ordering::Relaxed);
-                EXACT_TICK.fetch_add(64, Ordering::Relaxed);
-            }
-            return Some(shadow);
-        }
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
     let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6808,7 +6761,6 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
             if shadow.used.load(Ordering::Relaxed) != now_s {
                 shadow.used.store(now_s, Ordering::Relaxed);
             }
-            exact_tls_remember(address, len, prune_gen, shadow);
             return Some(shadow.clone());
         }
     }
@@ -6845,11 +6797,9 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
             let next_prune = EXACT_NEXT_PRUNE.load(Ordering::Relaxed);
             if guard.len() >= MANY && now >= next_prune {
                 EXACT_NEXT_PRUNE.store(now.saturating_add(PRUNE_INTERVAL), Ordering::Relaxed);
-                let now_s = crate::host::moment();
                 // Check cheap timestamp & Arc count BEFORE COM AddRef/Release (`references`).
                 guard.retain(|_, (shadow, used)| {
                     let keep = used.load(Ordering::Relaxed).saturating_add(LATELY) > now
-                        || shadow.used.load(Ordering::Relaxed).saturating_add(4) >= now_s
                         || Arc::strong_count(shadow) > 1
                         || crate::host::references(&shadow.buffer) > 1;
                     if !keep {
@@ -6857,9 +6807,6 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
                     }
                     keep
                 });
-                if !evicted.is_empty() {
-                    EXACT_PRUNE_GEN.fetch_add(1, Ordering::SeqCst);
-                }
             }
             guard.insert((address, len), (candidate.clone(), AtomicU64::new(now)));
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -6870,8 +6817,6 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     if !inserted {
         drop(candidate);
     }
-    let final_gen = EXACT_PRUNE_GEN.load(Ordering::Acquire);
-    exact_tls_remember(address, len, final_gen, &winner);
     for old in evicted {
         crate::host::retire(old);
     }

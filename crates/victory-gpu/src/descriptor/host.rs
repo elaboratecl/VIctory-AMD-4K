@@ -3349,9 +3349,36 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_inner(None, index, buffer, offset, len);
+    }
+
+    /// Like [`HostHeap::raw_at`], holding dynamic-slot resources on `list`.
+    pub(crate) fn raw_at_for(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+    ) {
+        self.raw_at_inner(Some(list), index, buffer, offset, len);
+    }
+
+    fn raw_at_inner(
+        &self,
+        list: Option<&crate::host::HostList>,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+    ) {
         let Some(host) = host() else { return };
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
-            self.null_raw_at(index);
+            if let Some(list) = list {
+                self.null_raw_at_for(list, index);
+            } else {
+                self.null_raw_at(index);
+            }
             return;
         };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3375,7 +3402,11 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep_ref(index, Some(buffer));
+        if let Some(list) = list {
+            self.dynamic_keep(list, index, Some(buffer));
+        } else {
+            self.keep_ref(index, Some(buffer));
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3385,6 +3416,14 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep_ref(index, None);
+    }
+
+    /// Like [`HostHeap::null_raw_at`], skipping per-slot `self.kept` on dynamic slots.
+    pub(crate) fn null_raw_at_for(&self, list: &crate::host::HostList, index: u32) {
+        null_buffer_view(self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        self.dynamic_keep(list, index, None);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -6952,7 +6991,7 @@ struct ListViews {
     frame: u64,
     buffers_gen: u64,
     heap_id: u64,
-    heap: ID3D12DescriptorHeap,
+    _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -6980,17 +7019,12 @@ impl ListViews {
                 frame: u64::MAX,
                 buffers_gen: u64::MAX,
                 heap_id: 0,
-                heap,
+                _heap: heap,
                 step,
                 start,
                 made: Default::default(),
             })
         }
-    }
-
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
 }
 

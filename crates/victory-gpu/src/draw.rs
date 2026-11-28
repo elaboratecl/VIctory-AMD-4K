@@ -2226,16 +2226,14 @@ impl State {
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                        let offset = s.gpu(*a) - base;
+                        let offset = s.offset(*a);
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at_for(list, index, &s.buffer, offset - bias, s.left(*a) + bias);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at_for(list, index, &s.buffer, offset, s.left(*a));
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -2243,10 +2241,10 @@ impl State {
                                 address = format_args!("{a:#x}"),
                                 "a root SRV not on 16 bytes reads zeros"
                             );
-                            host.null_raw_at(index);
+                            host.null_raw_at_for(list, index);
                         }
                     }
-                    None => host.null_raw_at(index),
+                    None => host.null_raw_at_for(list, index),
                 }
                 (index, shadow)
             }
