@@ -1668,6 +1668,23 @@ struct AliasTracker {
     copied: std::collections::HashMap<usize, (usize, u64)>,
 }
 
+/// GPU-to-GPU copy from a shader-written parent buffer into an unaligned
+/// view-relative [`crate::shadow::exact`] buffer before the list runs.
+#[derive(Clone)]
+struct ExactSync {
+    exact: std::sync::Arc<crate::shadow::Shadow>,
+    parent: std::sync::Arc<crate::shadow::Shadow>,
+    src_offset: u64,
+    len: u64,
+}
+
+/// Whether unaligned `exact` SRV copies sync on the GPU from shader-written
+/// parent buffers in the list prelude (`VICTORY_EXACT_SYNC=0` disables).
+fn exact_sync_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_SYNC").is_none_or(|v| v != "0"))
+}
+
 /// Per-list prelude plan produced sequentially in submission order so the D3D12
 /// command-list resets, barriers and copies can be recorded in parallel across workers.
 struct PreludePlan {
@@ -1682,11 +1699,14 @@ struct PreludePlan {
     )>,
     barriers: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    exact_syncs: Vec<ExactSync>,
 }
 
 static ALIAS_TRACKER: Mutex<Option<AliasTracker>> = Mutex::new(None);
 /// Per-frame prelude alias copies: `[executed, skipped]`.
 static ALIAS_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Per-frame GPU `parent -> exact` buffer prelude copies.
+static EXACT_SYNC_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Release-mode Host::submit phase timers in microseconds:
 /// `[0: pre, 1: ask, 2: stale, 3: front_plan, 4: front_small, 5: front_large, 6: steps, 7: prelude, 8: fill+flush, 9: snap, 10: card+heaps, 11: exec]`.
 static SUBMIT_PHASES_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
@@ -2892,6 +2912,11 @@ struct Deferred {
     /// Title textures whose upload the list copies from what the card detiles
     /// in its prelude (`crate::gpudetile`), in recorded order.
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Unaligned `exact` SRV copies to sync on the GPU from shader-written
+    /// parent buffers in this list's prelude.
+    exact_syncs: Vec<ExactSync>,
+    /// Deduplication set of `exact` shadow pointers already queued in `exact_syncs`.
+    exact_synced: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -4428,6 +4453,12 @@ fn late_line(frames: f64) {
     if alias_exec > 0.0 || alias_skip > 0.0 {
         tracing::info!(
             "prelude alias copies per frame (VICTORY_ALIAS_DEDUP): {alias_exec:.1} executed, {alias_skip:.1} skipped (unchanged source)"
+        );
+    }
+    let exact_syncs = EXACT_SYNC_COPIES.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9);
+    if exact_syncs > 0.0 {
+        tracing::info!(
+            "exact buffer views synced from GPU-written parents per frame (VICTORY_EXACT_SYNC): {exact_syncs:.1}"
         );
     }
     let sp: [f64; 12] = std::array::from_fn(|i| SUBMIT_PHASES_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames.max(1e-9));
@@ -6805,14 +6836,17 @@ impl Host {
         stage.next("submit: the lists' steps");
         let (mut steps_us, mut prelude_us) = (0u64, 0u64);
         let mut prelude_plans: Vec<PreludePlan> = Vec::new();
-        #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
-        for (_run, list) in runs.iter().enumerate() {
+        let mut exact_cut_runs: Vec<usize> = Vec::new();
+        for (run, list) in runs.iter().enumerate() {
             let t0 = std::time::Instant::now();
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             steps_us += t0.elapsed().as_micros() as u64;
             firsts.push(lists.len());
             let t1 = std::time::Instant::now();
             if let Some(plan) = list.plan_prelude(lists.len(), this_submission) {
+                if !plan.exact_syncs.is_empty() && run > 0 {
+                    exact_cut_runs.push(run);
+                }
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(None);
@@ -6824,7 +6858,7 @@ impl Host {
                 lists.len(),
                 match &own {
                     Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
-                    _ => crate::copystat::Timed::Title(_run),
+                    _ => crate::copystat::Timed::Title(run),
                 },
             ));
             lists.push(list.list.cast().ok());
@@ -6957,12 +6991,20 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = parts
+                .iter()
+                .chain(exact_cut_runs.iter())
+                .filter_map(|&n| firsts.get(n).copied())
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    if to > from {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                    }
                     from = to;
                 }
                 if let Some(check) = &check {
@@ -8222,8 +8264,17 @@ impl HostList {
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first).then(|| (copy.clone(), real, *first))
         }));
-        if barriers.is_empty() && syncs.is_empty() && alias_runs.is_empty() && detiles.is_empty() {
+        let exact_syncs = self.deferred().exact_syncs.clone();
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && alias_runs.is_empty()
+            && detiles.is_empty()
+            && exact_syncs.is_empty()
+        {
             return None;
+        }
+        if !exact_syncs.is_empty() {
+            EXACT_SYNC_COPIES.fetch_add(exact_syncs.len() as u64, Ordering::Relaxed);
         }
         Some(PreludePlan {
             list_ptr: std::ptr::from_ref(self) as usize,
@@ -8233,6 +8284,7 @@ impl HostList {
             alias_runs,
             barriers,
             detiles,
+            exact_syncs,
         })
     }
 
@@ -8284,6 +8336,34 @@ impl HostList {
                 // Buffers only: texture states above are untouched.
                 for staging in &plan.detiles {
                     staging.record_detile(list);
+                }
+                if !plan.exact_syncs.is_empty() {
+                    for s in &plan.exact_syncs {
+                        list.CopyBufferRegion(&s.exact.buffer, 0, &s.parent.buffer, s.src_offset, s.len);
+                    }
+                    let mut seen_src = std::collections::HashSet::with_capacity(plan.exact_syncs.len());
+                    let mut seen_dst = std::collections::HashSet::with_capacity(plan.exact_syncs.len());
+                    let mut buf_barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                        Vec::with_capacity(plan.exact_syncs.len() * 2);
+                    for s in &plan.exact_syncs {
+                        if seen_src.insert(std::sync::Arc::as_ptr(&s.parent) as usize) {
+                            buf_barriers.push(transition(
+                                &s.parent.buffer,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            ));
+                        }
+                        if seen_dst.insert(std::sync::Arc::as_ptr(&s.exact) as usize) {
+                            buf_barriers.push(transition(
+                                &s.exact.buffer,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            ));
+                        }
+                    }
+                    if !buf_barriers.is_empty() {
+                        list.ResourceBarrier(&buf_barriers);
+                    }
                 }
                 list.Close()
             })
@@ -8490,6 +8570,39 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+    }
+
+    /// Schedules a GPU `CopyBufferRegion` in this list's prelude from a
+    /// shader-written `parent` buffer into an unaligned view-relative `exact`
+    /// SRV copy so draws observe fresh GPU writes without CPU readback lag.
+    pub(crate) fn defer_exact_sync(
+        &self,
+        exact: &std::sync::Arc<crate::shadow::Shadow>,
+        parent: &std::sync::Arc<crate::shadow::Shadow>,
+    ) -> bool {
+        if !exact_sync_on() || std::sync::Arc::ptr_eq(exact, parent) {
+            return false;
+        }
+        let (start, len) = exact.span();
+        let Some(src_offset) = parent.offset_in(start).map(|_| parent.offset(start)) else {
+            return false;
+        };
+        if len == 0
+            || src_offset.saturating_add(len) > parent.width()
+            || len > exact.width()
+        {
+            return false;
+        }
+        let mut deferred = self.deferred();
+        if deferred.exact_synced.insert(std::sync::Arc::as_ptr(exact) as usize) {
+            deferred.exact_syncs.push(ExactSync {
+                exact: exact.clone(),
+                parent: parent.clone(),
+                src_offset,
+                len,
+            });
+        }
+        true
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's

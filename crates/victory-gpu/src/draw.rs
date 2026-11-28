@@ -5120,8 +5120,25 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, address, len);
+    // When an unaligned SRV view was redirected to a view-relative `exact`
+    // buffer whose backing parent has GPU writes, sync from the parent's GPU
+    // buffer in the list prelude so draws see fresh shader output without
+    // waiting for CPU readback.
+    if let Some((shadow, parent, address, len)) = crate::descriptor::host::buffer_copy_with_parent(view) {
+        let synced = kind == ResourceType::Srv
+            && parent.as_ref().is_some_and(|p| p.gpu_written())
+            && !shadow.gpu_written()
+            && parent.as_ref().is_some_and(|p| {
+                if list.defer_exact_sync(&shadow, p) {
+                    p.refresh(list, address, len);
+                    true
+                } else {
+                    false
+                }
+            });
+        if !synced {
+            shadow.refresh(list, address, len);
+        }
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.

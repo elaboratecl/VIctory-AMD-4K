@@ -125,7 +125,7 @@ fn kept() -> u64 {
     if on_card() {
         256 << 20
     } else if crate::residency::small_host_ram() {
-        if crate::residency::pressured() { 64 << 20 } else { 128 << 20 }
+        if crate::residency::critical_commit() { 64 << 20 } else { 128 << 20 }
     } else if crate::residency::pressured() {
         192 << 20
     } else if crate::residency::limited_host_ram() {

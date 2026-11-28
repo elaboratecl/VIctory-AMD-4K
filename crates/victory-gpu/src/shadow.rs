@@ -3849,6 +3849,11 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// Whether GPU shaders have declared unordered-access writes to this copy.
+    pub(crate) fn gpu_written(&self) -> bool {
+        self.written.load(Ordering::Relaxed)
+    }
+
     /// At submission, after the range's refresh: a submitted list's shaders
     /// write this range. Its bytes are kept to tell later what the GPU wrote:
     /// one snapshot per copy and submission, each byte taken once, when the

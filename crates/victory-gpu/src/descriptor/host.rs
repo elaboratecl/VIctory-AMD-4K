@@ -3996,21 +3996,40 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    let (home, _, address, len) = buffer_copy_with_parent(view)?;
+    Some((home, address, len))
+}
+
+/// Like [`buffer_copy`], also returning the backing parent copy when the view
+/// was redirected onto a view-relative [`crate::shadow::exact`] buffer so the
+/// caller can GPU-sync from a shader-written parent instead of reading stale
+/// title memory.
+pub(crate) fn buffer_copy_with_parent(
+    view: &View,
+) -> Option<(
+    std::sync::Arc<crate::shadow::Shadow>,
+    Option<std::sync::Arc<crate::shadow::Shadow>>,
+    u64,
+    u64,
+)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
-    if view_extent()
+    let parent = if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
-    }
-    let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+        shadow
+    } else {
+        crate::shadow::find(address, len)?
+    };
+    let home = view_home(parent.clone(), address, len, view_elements(view)?);
+    let redirected_from = (!std::sync::Arc::ptr_eq(&home, &parent)).then_some(parent);
+    Some((home, redirected_from, address, len))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -6066,11 +6085,13 @@ mod tests {
         (r16_desc[10], r16_desc[11]) = (r16_addr as u32, (r16_addr >> 32) as u32);
         let r16_view = View::Placed(false, resource, r16_desc);
         let r16_made = make(&r16_view, at).expect("r16 view").expect("r16 buffer");
-        let (r16_copy, r16_copy_addr, r16_copy_bytes) = buffer_copy(&r16_view).unwrap();
+        let (r16_copy, r16_parent, r16_copy_addr, r16_copy_bytes) =
+            buffer_copy_with_parent(&r16_view).unwrap();
         assert_eq!((r16_copy_addr, r16_copy_bytes), (r16_addr, 10));
         assert_eq!(r16_made, r16_copy.buffer);
         if victory_shader::emit::raw_views() != 0 && exact_raw_twins() && !move_raw_supported() {
             assert_eq!(r16_copy.span(), (r16_addr, 10));
+            assert!(r16_parent.is_some(), "redirected exact view reports its parent");
         }
         // Verify exact GTA 6 live R16 shape (len=294914, 147457 elements) on an exact copy (first=0).
         assert_eq!(
