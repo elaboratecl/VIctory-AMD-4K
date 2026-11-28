@@ -3644,6 +3644,7 @@ pub(crate) fn let_go_idle() {
         victim_keys.extend(non_ram_victims);
         if !victim_keys.is_empty() {
             BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+            BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
         }
         victim_keys
             .into_iter()
@@ -3785,6 +3786,15 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.in_place() {
+            // In-place memory is read directly by the GPU (no CPU copy at submit);
+            // just keep the placed buffer and its backing heap alive on `list`.
+            list.keep(&self.buffer);
+            if let Some((ref heap, _)) = self.place {
+                list.keep(heap);
+            }
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -5931,12 +5941,15 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+/// How often an existing buffer/window was actually removed or evicted
+/// (NOT incremented on pure additions, so thread-local `ListViews` caches stay
+/// warm across frames until something is truly unregistered or evicted).
+static BUFFERS_REMOVED: AtomicU64 = AtomicU64::new(1);
 
-/// Monotonic generation of buffer/window registrations and evictions
-/// (used to keep thread-local descriptor caches valid across lists of a frame).
+/// Monotonic generation of buffer/window removals and evictions.
 #[inline]
-pub(crate) fn buffers_changed() -> u64 {
-    BUFFERS_CHANGED.load(Ordering::Acquire)
+pub(crate) fn buffers_removed() -> u64 {
+    BUFFERS_REMOVED.load(Ordering::Acquire)
 }
 
 /// Answers a thread remembers.
@@ -6025,6 +6038,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = buffers().remove(&(start, resource)).and_then(|e| e.shadow);
     if let Some(shadow) = removed {
+        BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
         crate::host::retire(shadow);
     }
 }
@@ -6070,6 +6084,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if n > 0 {
+        BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }

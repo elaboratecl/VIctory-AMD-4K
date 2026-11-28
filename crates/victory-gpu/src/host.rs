@@ -2975,11 +2975,17 @@ struct Deferred {
     /// when consecutive draws reuse the same indirect-argument or heap objects.
     kept_recent: [usize; 4],
     kept_cursor: usize,
+    /// Full per-list dedup set for `kept` so each unique COM resource pays
+    /// `QueryInterface`/`AddRef`/`Release` at most once per command list.
+    kept_seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// 2-slot fast cache ahead of `refreshed` for consecutive identical ranges.
+    last_refreshed: [(usize, usize, usize); 2],
+    last_refreshed_cursor: usize,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3036,6 +3042,8 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.last_refreshed = [(0, 0, 0); 2];
+        self.last_refreshed_cursor = 0;
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -3058,8 +3066,11 @@ impl Deferred {
         }
         self.kept_recent = [0; 4];
         self.kept_cursor = 0;
+        self.kept_seen.clear();
         self.bound.clear();
         self.refreshed.clear();
+        self.last_refreshed = [(0, 0, 0); 2];
+        self.last_refreshed_cursor = 0;
         self.gpu_written.clear();
         self.filled.clear();
         self.textures.clear();
@@ -8687,6 +8698,12 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.last_refreshed[0] == key || deferred.last_refreshed[1] == key {
+            return;
+        }
+        let slot = deferred.last_refreshed_cursor & 1;
+        deferred.last_refreshed[slot] = key;
+        deferred.last_refreshed_cursor = deferred.last_refreshed_cursor.wrapping_add(1);
         if deferred.refreshed.insert(key) {
             if let Some(Step::Refresh(prev_shadow, prev_addr, prev_len)) = deferred.copies.last_mut()
                 && std::sync::Arc::ptr_eq(prev_shadow, shadow)
@@ -9131,10 +9148,13 @@ impl HostList {
         if d.kept_recent.contains(&raw) {
             return;
         }
+        let slot = d.kept_cursor & 3;
+        d.kept_recent[slot] = raw;
+        d.kept_cursor = d.kept_cursor.wrapping_add(1);
+        if !d.kept_seen.insert(raw) {
+            return;
+        }
         if let Ok(unknown) = object.cast::<windows::core::IUnknown>() {
-            let slot = d.kept_cursor & 3;
-            d.kept_recent[slot] = raw;
-            d.kept_cursor = d.kept_cursor.wrapping_add(1);
             d.kept.push(unknown);
         }
     }

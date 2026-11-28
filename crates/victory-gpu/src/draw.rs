@@ -3981,6 +3981,12 @@ impl State {
                     .flatten();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if let Some(words) = crate::descriptor::record_at(handle)
+                        && let Some(resolved) = crate::descriptor::host::listed_buffer(words)
+                    {
+                        readable_buffer(list, u.kind, &resolved);
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                         if let Some(title) = staged_title
@@ -4054,6 +4060,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let mut copy_batch = crate::descriptor::host::DescriptorCopyBatch::new();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4062,7 +4069,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(list, &mut copy_batch, recording, words, index)
                 {
                     if listed.in_place_cbv {
                         continue;
@@ -4122,6 +4129,7 @@ impl State {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
                                     if host.constant_raw_at(
+                                        list,
                                         index,
                                         &shadow.buffer,
                                         shadow.gpu(address),
@@ -4138,15 +4146,15 @@ impl State {
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            host.make_null_for(list, index);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_at_for(list, index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        host.make_at_for(list, index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -4168,13 +4176,14 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        host.make_null_for(list, index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
             }
+            copy_batch.flush();
             made.push((slot, first * 32));
         }
         made
