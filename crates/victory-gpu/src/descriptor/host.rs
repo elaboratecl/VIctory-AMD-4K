@@ -1520,7 +1520,7 @@ fn view_home(
         && !offset.is_multiple_of(16)
         && offset.is_multiple_of(4)
         && len > 0
-        && len <= (16 << 20)
+        && len <= (32 << 20)
         && !move_raw_supported();
     if !off_elements(offset, stride, raw, element, has_raw_twins) && !need_exact_twin {
         return shadow;
@@ -4299,6 +4299,21 @@ fn buffer_srv(
             };
             if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 8
+                    && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+                {
+                    tracing::info!(
+                        offset,
+                        len,
+                        stride,
+                        raw,
+                        by,
+                        count,
+                        width,
+                        "unaligned SRV raw twin fell back to null"
+                    );
+                }
                 null_buffer_view(twin);
             }
         } else {
@@ -4423,6 +4438,21 @@ fn buffer_uav(
             };
             if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 8
+                    && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+                {
+                    tracing::info!(
+                        offset,
+                        len,
+                        stride,
+                        raw,
+                        by,
+                        count,
+                        width,
+                        "unaligned UAV raw twin fell back to null"
+                    );
+                }
                 null_buffer_view(twin);
             }
         } else {

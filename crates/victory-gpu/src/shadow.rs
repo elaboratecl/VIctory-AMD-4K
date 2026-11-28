@@ -548,7 +548,7 @@ fn shared_pool_limit() -> u64 {
     } else if crate::residency::pressured() {
         16 << 20
     } else if crate::residency::limited_host_ram() {
-        48 << 20
+        64 << 20
     } else {
         96 << 20
     }
@@ -6549,9 +6549,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before idle ones are pruned, how many askings an idle copy
     /// stays for, and minimum askings between full prunes (avoids O(N^2)
     /// `map.retain` + COM refcount storms under high miss rates).
-    const MANY: usize = 1024;
-    const LATELY: u64 = 8192;
-    const PRUNE_INTERVAL: u64 = 8192;
+    const MANY: usize = 512;
+    const LATELY: u64 = 2048;
+    const PRUNE_INTERVAL: u64 = 2048;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
