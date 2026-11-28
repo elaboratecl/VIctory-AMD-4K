@@ -2604,9 +2604,13 @@ impl HostHeap {
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        // Callers (`State::tables`) already resolved a live `View` for `handle`:
+        // if `self.quick[index]` already matches `handle`, `mirror` would do nothing.
+        if quick_mirror() && self.texture_slot_made_from(index, handle) {
+            return;
+        }
         if show_after()
             && index < self.count
-            && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()

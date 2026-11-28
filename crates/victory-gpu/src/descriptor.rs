@@ -1349,6 +1349,19 @@ const TLS_VAL_SLOTS: usize = 64;
 thread_local! {
     static SHAPE_BY_ID: std::cell::RefCell<Vec<(u32, Shape)>> = const { std::cell::RefCell::new(Vec::new()) };
     static SHAPE_BY_VAL: std::cell::RefCell<Vec<(u32, Shape)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Direct-mapped 256-slot TLS cache for `kind == 0` `view_at(i, generation)`,
+    /// validated by `FORGET_GEN` so `HostHeap::mirror` / `sync_heaps` skip `VIEWS.read()`.
+    static VIEW_BY_SLOT: std::cell::RefCell<Vec<(u32, u32, u64, View)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const TLS_VIEW_SLOTS: usize = 256;
+
+#[inline]
+fn tls_view_idx(i: u32, generation: u32) -> usize {
+    let h = (i ^ generation.rotate_left(13)).wrapping_mul(0x9E37_79B9);
+    ((h >> 24) as usize) & (TLS_VIEW_SLOTS - 1)
 }
 
 fn tls_shape_get(id: u32) -> Option<Shape> {
@@ -1581,6 +1594,7 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1588,9 +1602,32 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let fgen = FORGET_GEN.load(std::sync::atomic::Ordering::Acquire);
+            let idx = tls_view_idx(i, generation);
+            let cached = VIEW_BY_SLOT.with(|cell| {
+                let map = cell.borrow();
+                let entry = map.get(idx)?;
+                (entry.0 == i && entry.1 == generation && entry.2 == fgen).then(|| entry.3.clone())
+            });
+            if let Some(view) = cached {
+                return Some(view);
+            }
+            let view = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())?
+            };
+            let fgen_after = FORGET_GEN.load(std::sync::atomic::Ordering::Acquire);
+            if fgen_after == fgen {
+                VIEW_BY_SLOT.with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    if map.is_empty() {
+                        map.resize_with(TLS_VIEW_SLOTS, || (0, 0, 0, View::Constant(0, 0)));
+                    }
+                    map[idx] = (i, generation, fgen, view.clone());
+                });
+            }
+            Some(view)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => {
