@@ -1518,7 +1518,7 @@ fn view_home(
     let need_exact_twin = has_raw_twins
         && exact_raw_twins()
         && !offset.is_multiple_of(16)
-        && offset.is_multiple_of(4)
+        && offset.is_multiple_of(2)
         && len > 0
         && len <= (32 << 20)
         && !move_raw_supported();
@@ -6056,6 +6056,27 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+        // A 16-bit typed SRV at a 2-byte offset (offset % 4 == 2, by = 2) also
+        // needs a view-relative exact copy when `move_raw` is unsupported so its
+        // raw twin starts at byte 0 instead of falling back to null.
+        let r16_addr = start + 2;
+        let resource: [u32; 14] = [1, 0, 0, 0, 4 * 456, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut r16_desc = [0u32; 16];
+        r16_desc[..10].copy_from_slice(&[57, 1, 5768, 0, 0, 0, 5, 0, 0, 0]); // R16_UINT, 5 elements (10 bytes)
+        (r16_desc[10], r16_desc[11]) = (r16_addr as u32, (r16_addr >> 32) as u32);
+        let r16_view = View::Placed(false, resource, r16_desc);
+        let r16_made = make(&r16_view, at).expect("r16 view").expect("r16 buffer");
+        let (r16_copy, r16_copy_addr, r16_copy_bytes) = buffer_copy(&r16_view).unwrap();
+        assert_eq!((r16_copy_addr, r16_copy_bytes), (r16_addr, 10));
+        assert_eq!(r16_made, r16_copy.buffer);
+        if victory_shader::emit::raw_views() != 0 && exact_raw_twins() && !move_raw_supported() {
+            assert_eq!(r16_copy.span(), (r16_addr, 10));
+        }
+        // Verify exact GTA 6 live R16 shape (len=294914, 147457 elements) on an exact copy (first=0).
+        assert_eq!(
+            twin_window(DXGI_FORMAT_R16_UINT, 0, 147_457, 0, false, 327_680),
+            Some((0, 73_729, 0))
+        );
     }
 
     /// The queue of textures picked by index serves the slots looked at

@@ -509,6 +509,21 @@ impl<T> SparePool<T> {
         Some(item)
     }
 
+    /// Pops an exact-size spare if present, otherwise the smallest spare in
+    /// `[min_size, max_size]`, returning `(item, actual_size)` so the caller
+    /// records the backing buffer's true capacity for recycling on `Drop`.
+    fn take_at_least(&mut self, min_size: u64, max_size: u64) -> Option<(T, u64)> {
+        if let Some(item) = self.take(min_size) {
+            return Some((item, min_size));
+        }
+        if max_size <= min_size {
+            return None;
+        }
+        let (&actual, _) = self.buckets.range(min_size..=max_size).next()?;
+        let item = self.take(actual)?;
+        Some((item, actual))
+    }
+
     fn give(&mut self, size: u64, item: T, limit: u64) {
         if size == 0 || size > limit {
             return;
@@ -545,8 +560,10 @@ static POOL_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 fn shared_pool_limit() -> u64 {
     if !shadow_pool_on() {
         0
-    } else if crate::residency::pressured() {
+    } else if crate::residency::critical_commit() {
         16 << 20
+    } else if crate::residency::pressured() {
+        48 << 20
     } else if crate::residency::limited_host_ram() {
         64 << 20
     } else {
@@ -575,6 +592,30 @@ fn take_shared_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12Reso
     }
     POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
     host.shared_buffer(size)
+}
+
+/// Shared-buffer acquisition for `shadow::exact`: prefers an exact bucket hit,
+/// otherwise reuses the smallest spare in `[size, size * 2]` to avoid
+/// `CreateCommittedResource` + synchronous `mapped()` stalls across transient
+/// view sizes, returning `(buffer, ptr, actual_alloc_size)`.
+fn take_shared_buffer_exact(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    if shadow_pool_on()
+        && let Some((spare, actual)) = SPARE_SHARED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_at_least(size, size.saturating_mul(2))
+    {
+        // SAFETY: sole owner of a mapped write-back buffer of `actual` bytes.
+        unsafe { std::ptr::write_bytes(spare.data, 0, actual as usize) };
+        POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+        return Some((spare.buffer, spare.data, actual));
+    }
+    POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    let (buffer, data) = host.shared_buffer(size)?;
+    Some((buffer, data, size))
 }
 
 fn give_shared_buffer(size: u64, buffer: ID3D12Resource, data: *mut u8) {
@@ -6552,9 +6593,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     const MANY: usize = 512;
     const LATELY: u64 = 2048;
     const PRUNE_INTERVAL: u64 = 2048;
-    /// The largest, and no view the title made on purpose: off its dwords.
+    /// The largest, and no view the title made on purpose: off its elements.
     const MOST: u64 = 64 << 20;
-    if len == 0 || len > MOST || !address.is_multiple_of(4) {
+    if len == 0 || len > MOST || !address.is_multiple_of(2) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -6569,17 +6610,17 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             return Some(shadow.clone());
         }
     }
-    // Allocate/recycle the 64 KiB-aligned shared buffer completely outside `EXACT.write()`.
+    // Allocate/recycle a 64 KiB-aligned shared buffer completely outside `EXACT.write()`.
     // D3D12 committed buffers already allocate in 64 KiB physical units; rounding to 64 KiB
-    // costs zero extra RAM and lets misaligned ring views hit the recycled `SPARE_SHARED` bucket.
+    // costs zero extra RAM and lets misaligned ring views hit the recycled `SPARE_SHARED` pool.
     let alloc = len.next_multiple_of(64 << 10);
-    let (buffer, data) = take_shared_buffer(host()?, alloc)?;
+    let (buffer, data, actual_alloc) = take_shared_buffer_exact(host()?, alloc)?;
     #[cfg(feature = "diagnostics")]
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut candidate = Shadow::new(buffer, data, gpu, address, len);
-    candidate.alloc_size = alloc;
+    candidate.alloc_size = actual_alloc;
     let candidate = Arc::new(candidate);
 
     let mut evicted: Vec<Arc<Shadow>> = Vec::new();
@@ -6679,6 +6720,29 @@ mod window_tests {
         pool.trim_to(0);
         assert_eq!(pool.bytes, 0);
         assert_eq!(pool.take(2 * M), None);
+    }
+
+    #[test]
+    fn spare_pool_take_at_least_prefers_exact_then_smallest_fit() {
+        use super::SparePool;
+        const K: u64 = 64 << 10;
+        let mut pool: SparePool<u32> = SparePool::new();
+        pool.give(2 * K, 10, 32 * K);
+        pool.give(4 * K, 20, 32 * K);
+        pool.give(6 * K, 30, 32 * K);
+        assert_eq!(pool.bytes, 12 * K);
+        // Exact hit beats larger buckets.
+        assert_eq!(pool.take_at_least(2 * K, 4 * K), Some((10, 2 * K)));
+        assert_eq!(pool.bytes, 10 * K);
+        // No exact 3*K bucket -> reuses smallest fit (4*K <= 6*K).
+        assert_eq!(pool.take_at_least(3 * K, 6 * K), Some((20, 4 * K)));
+        assert_eq!(pool.bytes, 6 * K);
+        // Remaining 6*K exceeds 2*K * 2 = 4*K -> rejected.
+        assert_eq!(pool.take_at_least(2 * K, 4 * K), None);
+        assert_eq!(pool.bytes, 6 * K);
+        // Request for 3*K with max 6*K takes the 6*K buffer and reports true capacity.
+        assert_eq!(pool.take_at_least(3 * K, 6 * K), Some((30, 6 * K)));
+        assert_eq!(pool.bytes, 0);
     }
 
     #[test]
