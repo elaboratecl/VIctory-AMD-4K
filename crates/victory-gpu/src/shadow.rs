@@ -111,6 +111,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Incremented whenever GPU shaders declare UAV writes to this copy so
+    /// unaligned `exact` child views know when a GPU parent-to-exact sync is due.
+    write_gen: AtomicU64,
+    /// Backing parent shadow for a view-relative [`exact`] copy (`Weak` so it
+    /// never pins the parent or inflates strong refcounts).
+    exact_parent: Option<std::sync::Weak<Shadow>>,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM
@@ -597,10 +603,13 @@ fn take_shared_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12Reso
 /// Shared-buffer acquisition for `shadow::exact`: prefers an exact bucket hit,
 /// otherwise reuses the smallest spare in `[size, size * 2]` to avoid
 /// `CreateCommittedResource` + synchronous `mapped()` stalls across transient
-/// view sizes, returning `(buffer, ptr, actual_alloc_size)`.
+/// view sizes, returning `(buffer, ptr, actual_alloc_size)`. Only zeroes the
+/// tail `[seed_len..actual]` on pool hits because the caller immediately fills
+/// `[0..seed_len]` from title memory.
 fn take_shared_buffer_exact(
     host: &crate::host::Host,
     size: u64,
+    seed_len: u64,
 ) -> Option<(ID3D12Resource, *mut u8, u64)> {
     if shadow_pool_on()
         && let Some((spare, actual)) = SPARE_SHARED
@@ -608,8 +617,12 @@ fn take_shared_buffer_exact(
             .unwrap_or_else(|e| e.into_inner())
             .take_at_least(size, size.saturating_mul(2))
     {
-        // SAFETY: sole owner of a mapped write-back buffer of `actual` bytes.
-        unsafe { std::ptr::write_bytes(spare.data, 0, actual as usize) };
+        let tail_start = seed_len.min(actual) as usize;
+        let tail_len = (actual as usize).saturating_sub(tail_start);
+        if tail_len > 0 {
+            // SAFETY: sole owner of a mapped write-back buffer of `actual` bytes.
+            unsafe { std::ptr::write_bytes(spare.data.add(tail_start), 0, tail_len) };
+        }
         POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
         return Some((spare.buffer, spare.data, actual));
     }
@@ -3816,6 +3829,8 @@ impl Shadow {
             mapped: false,
             alloc_size: 0,
             place: None,
+            write_gen: AtomicU64::new(0),
+            exact_parent: None,
         }
     }
 
@@ -3845,6 +3860,7 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
+        self.write_gen.fetch_add(1, Ordering::Release);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -3852,6 +3868,16 @@ impl Shadow {
     /// Whether GPU shaders have declared unordered-access writes to this copy.
     pub(crate) fn gpu_written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic counter incremented on each declared GPU shader write.
+    pub(crate) fn gpu_write_gen(&self) -> u64 {
+        self.write_gen.load(Ordering::Acquire)
+    }
+
+    /// Backing parent copy if this is an unaligned view-relative [`exact`] copy.
+    pub(crate) fn exact_parent(&self) -> Option<Arc<Shadow>> {
+        self.exact_parent.as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -6591,7 +6617,7 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go periodically once there are many (ring
 /// positions change every frame).
-pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Option<Arc<Shadow>> {
     /// Copies kept before idle ones are pruned, how many askings an idle copy
     /// stays for, and minimum askings between full prunes (avoids O(N^2)
     /// `map.retain` + COM refcount storms under high miss rates).
@@ -6619,13 +6645,22 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // D3D12 committed buffers already allocate in 64 KiB physical units; rounding to 64 KiB
     // costs zero extra RAM and lets misaligned ring views hit the recycled `SPARE_SHARED` pool.
     let alloc = len.next_multiple_of(64 << 10);
-    let (buffer, data, actual_alloc) = take_shared_buffer_exact(host()?, alloc)?;
+    let (buffer, data, actual_alloc) = take_shared_buffer_exact(host()?, alloc, len)?;
+    // Immediately seed `[0..len]` from title memory so newly created bindless
+    // descriptors in lists #2..#N (after the frame's once-per-frame heap buffer
+    // pass already ran) never read an all-zero buffer for a frame.
+    // SAFETY: sole owner of a mapped write-back buffer of at least `len` bytes.
+    let seed = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    if !crate::host::read_into(address as *const u8, seed) {
+        crate::host::read_there(address as *const u8, seed);
+    }
     #[cfg(feature = "diagnostics")]
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut candidate = Shadow::new(buffer, data, gpu, address, len);
     candidate.alloc_size = actual_alloc;
+    candidate.exact_parent = parent.map(Arc::downgrade);
     let candidate = Arc::new(candidate);
 
     let mut evicted: Vec<Arc<Shadow>> = Vec::new();

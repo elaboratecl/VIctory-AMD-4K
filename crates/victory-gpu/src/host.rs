@@ -1685,6 +1685,35 @@ fn exact_sync_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_SYNC").is_none_or(|v| v != "0"))
 }
 
+fn queue_exact_sync(
+    deferred: &mut Deferred,
+    exact: &std::sync::Arc<crate::shadow::Shadow>,
+    parent: &std::sync::Arc<crate::shadow::Shadow>,
+) -> bool {
+    if !exact_sync_on() || std::sync::Arc::ptr_eq(exact, parent) {
+        return false;
+    }
+    let (start, len) = exact.span();
+    let Some(src_offset) = parent.offset_in(start).map(|_| parent.offset(start)) else {
+        return false;
+    };
+    if len == 0
+        || src_offset.saturating_add(len) > parent.width()
+        || len > exact.width()
+    {
+        return false;
+    }
+    if deferred.exact_synced.insert(std::sync::Arc::as_ptr(exact) as usize) {
+        deferred.exact_syncs.push(ExactSync {
+            exact: exact.clone(),
+            parent: parent.clone(),
+            src_offset,
+            len,
+        });
+    }
+    true
+}
+
 /// Per-list prelude plan produced sequentially in submission order so the D3D12
 /// command-list resets, barriers and copies can be recorded in parallel across workers.
 struct PreludePlan {
@@ -7752,9 +7781,23 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let steps: Vec<Step> = found
+            .into_iter()
+            .map(|(shadow, from, to)| {
+                let len = (to - from) as usize;
+                if exact_sync_on()
+                    && !shadow.gpu_written()
+                    && let Some(parent) = shadow.exact_parent()
+                    && parent.gpu_written()
+                    && queue_exact_sync(&mut deferred, &shadow, &parent)
+                {
+                    Step::Refresh(parent, from as usize, len)
+                } else {
+                    Step::Refresh(shadow, from as usize, len)
+                }
+            })
+            .collect();
+        deferred.copies.splice(at..at, steps);
     }
 
     /// Returns this list's prelude to [`PRELUDES`] (or drops it past the cap).
@@ -8580,29 +8623,8 @@ impl HostList {
         exact: &std::sync::Arc<crate::shadow::Shadow>,
         parent: &std::sync::Arc<crate::shadow::Shadow>,
     ) -> bool {
-        if !exact_sync_on() || std::sync::Arc::ptr_eq(exact, parent) {
-            return false;
-        }
-        let (start, len) = exact.span();
-        let Some(src_offset) = parent.offset_in(start).map(|_| parent.offset(start)) else {
-            return false;
-        };
-        if len == 0
-            || src_offset.saturating_add(len) > parent.width()
-            || len > exact.width()
-        {
-            return false;
-        }
         let mut deferred = self.deferred();
-        if deferred.exact_synced.insert(std::sync::Arc::as_ptr(exact) as usize) {
-            deferred.exact_syncs.push(ExactSync {
-                exact: exact.clone(),
-                parent: parent.clone(),
-                src_offset,
-                len,
-            });
-        }
-        true
+        queue_exact_sync(&mut deferred, exact, parent)
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's

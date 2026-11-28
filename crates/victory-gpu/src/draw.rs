@@ -707,6 +707,11 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    // Active bindless `exact` shadows paired with their backing parent (`Weak`
+    // so neither pins memory or inflates `EXACT` pruning strong counts).
+    exact_with_parent: Vec<(std::sync::Weak<crate::shadow::Shadow>, std::sync::Weak<crate::shadow::Shadow>)>,
+    // Last `parent.gpu_write_gen()` synced into each `exact` shadow pointer.
+    exact_synced_gen: std::collections::HashMap<usize, u64>,
 }
 
 impl<T> HeapRanges<T> {
@@ -1008,7 +1013,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep {
+        passes,
+        ranges,
+        unwatched,
+        exact_with_parent,
+        exact_synced_gen,
+    } = &mut *kept;
     let changed = host.buffer_changes();
     let round = heap_round();
     let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
@@ -1123,7 +1134,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     });
     let mut found = Vec::with_capacity(spans.len());
     let mut next_unwatched = std::collections::HashMap::new();
+    let mut next_exact_parents = Vec::new();
+    let mut next_synced_gen = std::collections::HashMap::new();
     for (shadow, from, to) in spans.values() {
+        if !shadow.gpu_written()
+            && let Some(parent) = shadow.exact_parent()
+        {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let g = parent.gpu_write_gen();
+            if g > 0 {
+                next_synced_gen.insert(key, g);
+            }
+            next_exact_parents.push((std::sync::Arc::downgrade(shadow), std::sync::Arc::downgrade(&parent)));
+        }
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1137,6 +1160,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
     }
     *unwatched = next_unwatched;
+    *exact_with_parent = next_exact_parents;
+    *exact_synced_gen = next_synced_gen;
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -2262,6 +2287,31 @@ impl State {
         let frame = crate::frame::current();
         let last = if per_heap { &host.buffer_frame } else { &FRAME };
         if last.swap(frame, Ordering::Relaxed) == frame {
+            // Lists #2..#N in the same frame: if any shader wrote to a parent
+            // buffer since the last sync, schedule a GPU `parent -> exact`
+            // prelude copy before this list's draws read the bindless `exact` view.
+            let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            let BufferSweep {
+                exact_with_parent,
+                exact_synced_gen,
+                ..
+            } = &mut *kept;
+            for (ew, pw) in exact_with_parent.iter() {
+                let (Some(exact), Some(parent)) = (ew.upgrade(), pw.upgrade()) else {
+                    continue;
+                };
+                if exact.gpu_written() {
+                    continue;
+                }
+                let g = parent.gpu_write_gen();
+                if g == 0 {
+                    continue;
+                }
+                let key = std::sync::Arc::as_ptr(&exact) as usize;
+                if exact_synced_gen.get(&key) != Some(&g) && list.defer_exact_sync(&exact, &parent) {
+                    exact_synced_gen.insert(key, g);
+                }
+            }
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -2281,7 +2331,16 @@ impl State {
             });
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+                let synced = !shadow.gpu_written()
+                    && shadow.exact_parent().is_some_and(|parent| {
+                        parent.gpu_written() && list.defer_exact_sync(&shadow, &parent) && {
+                            parent.refresh(list, from, to - from);
+                            true
+                        }
+                    });
+                if !synced {
+                    shadow.refresh(list, from, to - from);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

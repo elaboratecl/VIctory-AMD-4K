@@ -1525,7 +1525,7 @@ fn view_home(
     if !off_elements(offset, stride, raw, element, has_raw_twins) && !need_exact_twin {
         return shadow;
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    crate::shadow::exact(start, len, Some(&shadow)).unwrap_or(shadow)
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -6092,6 +6092,10 @@ mod tests {
         if victory_shader::emit::raw_views() != 0 && exact_raw_twins() && !move_raw_supported() {
             assert_eq!(r16_copy.span(), (r16_addr, 10));
             assert!(r16_parent.is_some(), "redirected exact view reports its parent");
+            assert!(
+                r16_copy.exact_parent().is_some(),
+                "exact shadow retains weak link to its backing parent"
+            );
         }
         // Verify exact GTA 6 live R16 shape (len=294914, 147457 elements) on an exact copy (first=0).
         assert_eq!(
