@@ -347,8 +347,27 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Attribution tag for synchronous [`resident_as`] waits so logs show which
+/// resource family caused `MakeResident` stalls.
+#[derive(Clone, Copy)]
+pub(crate) enum ResidentKind {
+    SharedBuf = 0,
+    MappedCard = 1,
+    UavBuf = 2,
+    TexCommitted = 3,
+    TexPoolHeap = 4,
+    Other = 5,
+}
+
+static RESIDENT_BY_KIND: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_as(device, object, ResidentKind::Other)
+}
+
+/// [`resident`] with a caller attribution tag for diagnostics.
+pub(crate) fn resident_as(device: &ID3D12Device, object: &impl Interface, kind: ResidentKind) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -360,14 +379,17 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
+    RESIDENT_BY_KIND[kind as usize].fetch_add(1, Ordering::Relaxed);
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
+        let k = |idx: usize| RESIDENT_BY_KIND[idx].load(Ordering::Relaxed);
         tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms [shared={} mapped_card={} uav={} tex={} pool={} other={}]",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
+            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            k(0), k(1), k(2), k(3), k(4), k(5),
         );
     }
     made
@@ -1491,6 +1513,9 @@ static ALIAS_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// Release-mode Host::submit phase timers in microseconds:
 /// `[0: pre, 1: ask, 2: stale, 3: front_plan, 4: front_small, 5: front_large, 6: steps, 7: prelude, 8: fill+flush, 9: snap, 10: card+heaps, 11: exec]`.
 static SUBMIT_PHASES_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// Sub-breakdown of `SUBMIT_PHASES_US[10]` (`card+heaps`) in microseconds:
+/// `[0: decl+dirty, 1: send+before, 2: rec+exec, 3: heaps+wait]`.
+static CARD_PHASE_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -4094,11 +4119,12 @@ fn late_line(frames: f64) {
         );
     }
     let sp: [f64; 12] = std::array::from_fn(|i| SUBMIT_PHASES_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames.max(1e-9));
+    let cp: [f64; 4] = std::array::from_fn(|i| CARD_PHASE_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames.max(1e-9));
     let sp_sum: f64 = sp.iter().sum();
     if sp_sum > 0.1 {
         tracing::info!(
-            "submit phases per frame ({sp_sum:.1} ms): pre={:.1} ask={:.1} stale={:.1} front={:.1}(plan={:.1} sm={:.1} lg={:.1}) steps={:.1} prel={:.1} fill={:.1} snap={:.1} card={:.1} exec={:.1}",
-            sp[0], sp[1], sp[2], sp[3] + sp[4] + sp[5], sp[3], sp[4], sp[5], sp[6], sp[7], sp[8], sp[9], sp[10], sp[11]
+            "submit phases per frame ({sp_sum:.1} ms): pre={:.1} ask={:.1} stale={:.1} front={:.1}(plan={:.1} sm={:.1} lg={:.1}) steps={:.1} prel={:.1} fill={:.1} snap={:.1} card={:.1}(d={:.1} s={:.1} r={:.1} w={:.1}) exec={:.1}",
+            sp[0], sp[1], sp[2], sp[3] + sp[4] + sp[5], sp[3], sp[4], sp[5], sp[6], sp[7], sp[8], sp[9], sp[10], cp[0], cp[1], cp[2], cp[3], sp[11]
         );
     }
     crate::picked::log(frames);
@@ -4679,7 +4705,7 @@ impl Host {
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        let (differs, data) = self.shared_upload_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
@@ -4743,12 +4769,15 @@ impl Host {
             }
             None => 0,
         };
+        let t_dirty = std::time::Instant::now();
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        CARD_PHASE_US[0].fetch_add(t_dirty.elapsed().as_micros() as u64, Ordering::Relaxed);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
+        let t_send = std::time::Instant::now();
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
@@ -4756,7 +4785,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let before = self.uav_buffer_deferred(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -4773,6 +4802,8 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        CARD_PHASE_US[1].fetch_add(t_send.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let t_rec = std::time::Instant::now();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5008,6 +5039,7 @@ impl Host {
             plan.lists.push((true, check));
         }
         work.out += 1;
+        CARD_PHASE_US[2].fetch_add(t_rec.elapsed().as_micros() as u64, Ordering::Relaxed);
         Some(plan)
     }
 
@@ -5222,7 +5254,7 @@ impl Host {
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            f.buffer = self.shared_upload_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -5686,7 +5718,7 @@ impl Host {
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = self.shared_upload_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -6433,12 +6465,15 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        let t_decl = std::time::Instant::now();
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        CARD_PHASE_US[0].fetch_add(t_decl.elapsed().as_micros() as u64, Ordering::Relaxed);
         let card = self.card_before(&declared, &picked, flown);
+        let t_wait = std::time::Instant::now();
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6458,6 +6493,7 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        CARD_PHASE_US[3].fetch_add(t_wait.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(15);
         SUBMIT_PHASES_US[10].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -7939,7 +7975,7 @@ impl HostList {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
+                let (b, d) = host()?.shared_upload_buffer(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
@@ -7983,7 +8019,7 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = host()?.uav_buffer_deferred(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -8064,7 +8100,7 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let buffer = host()?.uav_buffer_deferred(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -8086,7 +8122,7 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
+            let made = host()?.uav_buffer_deferred(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -10850,7 +10886,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     if !defer {
-                        resident(&self.device, b)?;
+                        resident_as(&self.device, b, ResidentKind::SharedBuf)?;
                         mapped(&self.device)?;
                     }
                     b.Map(0, None, Some(&mut data))
@@ -10940,7 +10976,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_as(&self.device, b, ResidentKind::MappedCard)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -10957,6 +10993,18 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(size, false)
+    }
+
+    /// A device-local UAV buffer only referenced by command lists submitted
+    /// *after* creation (never published into a live descriptor heap read by
+    /// already-in-flight lists). Skips synchronous `MakeResident` + Copy-Queue
+    /// `mapped()` waits when [`defer_resident`] is on.
+    pub(crate) fn uav_buffer_deferred(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(size, defer_resident())
+    }
+
+    fn uav_buffer_inner(&self, size: u64, defer: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10978,11 +11026,12 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident() };
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                heap_flags,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -10993,7 +11042,12 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = if defer {
+            made
+        } else {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_as(&self.device, b, ResidentKind::UavBuf)))
+                .and_then(|()| mapped(&self.device))
+        };
         match made {
             Ok(()) => buffer,
             Err(e) => {

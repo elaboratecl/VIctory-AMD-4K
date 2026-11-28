@@ -145,6 +145,7 @@ pub(crate) fn refresh() {
             crate::texstore::trim();
             crate::texture::trim_linear_spares();
             crate::host::trim_send_spares();
+            crate::shadow::trim_shadow_pools();
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),

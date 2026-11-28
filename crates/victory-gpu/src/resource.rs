@@ -2671,7 +2671,8 @@ fn host_texture_as(
         && !defer_resident
         && made.is_ok()
         && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
+        && let Err(e) = crate::host::resident_as(&host.device, t, crate::host::ResidentKind::TexCommitted)
+            .and_then(|()| crate::host::mapped(&host.device))
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;

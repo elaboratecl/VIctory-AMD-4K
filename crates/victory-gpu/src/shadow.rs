@@ -100,6 +100,11 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Exact allocated backing D3D12 buffer width in bytes (`0` for placed /
+    /// unbacked / non-recycled shadows) so [`Drop`] can recycle sole-owned
+    /// resident buffers back into [`ShadowPool`] without another
+    /// `CreateCommittedResource` + `MakeResident` + `mapped()` round-trip.
+    alloc_size: u64,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -130,6 +135,8 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// Weak self-handle set once when registered in `CARDED`, for O(dirty) queueing.
+    weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -313,6 +320,30 @@ pub(crate) fn card_room_kept() -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// Copies in the card's memory whose `touched` flag transitioned `false -> true`
+/// since the last [`card_dirty`] drain (`VICTORY_CARD_DIRTY_QUEUE=0` reverts to
+/// scanning all `CARDED` entries every submission).
+static CARD_DIRTY: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+fn card_dirty_queue_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_DIRTY_QUEUE").is_none_or(|v| v != "0"))
+}
+
+/// Registers a newly-created card-backed shadow in `CARDED` and binds its weak
+/// self-handle so `card_changed_runs` can enqueue it in O(1) without scanning all
+/// 3,000+ carded shadows on every submission.
+fn register_carded(shadow: &Arc<Shadow>) {
+    let weak = Arc::downgrade(shadow);
+    if let Some(card) = &shadow.card {
+        let _ = card.weak.set(weak.clone());
+        if card_dirty_queue_on() && card.touched.load(Ordering::Acquire) {
+            CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+        }
+    }
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+}
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -333,7 +364,11 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.retain(|w| w.strong_count() > 0);
+        out[7] = carded.len() as u64;
+    }
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -420,6 +455,202 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Whether retired/sole-owned shadow backing D3D12 buffers (`shared_buffer`,
+/// BAR `mapped_card_buffer`, and card `uav_buffer`) are recycled by exact size
+/// instead of destroyed and re-allocated through `CreateCommittedResource` +
+/// `MakeResident` + CopyQueue `mapped()` (`VICTORY_SHADOW_POOL=0` disables).
+fn shadow_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_POOL").is_none_or(|v| v != "0"))
+}
+
+struct SpareMapped {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+// SAFETY: D3D12 resources are free-threaded; mappings are exclusively owned
+// while parked in the spare pool (refcount == 1, no GPU commands in flight).
+unsafe impl Send for SpareMapped {}
+
+struct SparePool<T> {
+    buckets: BTreeMap<u64, Vec<T>>,
+    bytes: u64,
+}
+
+impl<T> SparePool<T> {
+    const fn new() -> Self {
+        Self { buckets: BTreeMap::new(), bytes: 0 }
+    }
+
+    fn take(&mut self, size: u64) -> Option<T> {
+        let bucket = self.buckets.get_mut(&size)?;
+        let item = bucket.pop()?;
+        self.bytes = self.bytes.saturating_sub(size);
+        if bucket.is_empty() {
+            self.buckets.remove(&size);
+        }
+        Some(item)
+    }
+
+    fn give(&mut self, size: u64, item: T, limit: u64) {
+        if size == 0 || size > limit {
+            return;
+        }
+        self.buckets.entry(size).or_default().push(item);
+        self.bytes = self.bytes.saturating_add(size);
+        self.trim_to(limit);
+    }
+
+    fn trim_to(&mut self, limit: u64) {
+        while self.bytes > limit {
+            let Some((&largest, _)) = self.buckets.iter().next_back() else {
+                self.bytes = 0;
+                break;
+            };
+            if let Some(bucket) = self.buckets.get_mut(&largest) {
+                if bucket.pop().is_some() {
+                    self.bytes = self.bytes.saturating_sub(largest);
+                }
+                if bucket.is_empty() {
+                    self.buckets.remove(&largest);
+                }
+            }
+        }
+    }
+}
+
+static SPARE_SHARED: Mutex<SparePool<SpareMapped>> = Mutex::new(SparePool::new());
+static SPARE_MAPPED_CARD: Mutex<SparePool<SpareMapped>> = Mutex::new(SparePool::new());
+static SPARE_UAV: Mutex<SparePool<ID3D12Resource>> = Mutex::new(SparePool::new());
+/// `[shared_hit, shared_miss, mapped_hit, mapped_miss, uav_hit, uav_miss]`
+static POOL_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn shared_pool_limit() -> u64 {
+    if !shadow_pool_on() {
+        0
+    } else if crate::residency::pressured() {
+        16 << 20
+    } else if crate::residency::limited_host_ram() {
+        48 << 20
+    } else {
+        96 << 20
+    }
+}
+
+fn vram_pool_limit(default_bytes: u64) -> u64 {
+    if !shadow_pool_on() {
+        return 0;
+    }
+    let tight = host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| used.saturating_mul(100) >= budget.saturating_mul(86));
+    if tight { 0 } else { default_bytes }
+}
+
+fn take_shared_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if shadow_pool_on()
+        && let Some(spare) = SPARE_SHARED.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    {
+        // SAFETY: sole owner of a mapped write-back buffer of `size` bytes.
+        unsafe { std::ptr::write_bytes(spare.data, 0, size as usize) };
+        POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+        return Some((spare.buffer, spare.data));
+    }
+    POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    host.shared_buffer(size)
+}
+
+fn give_shared_buffer(size: u64, buffer: ID3D12Resource, data: *mut u8) {
+    let limit = shared_pool_limit();
+    if limit == 0 || data.is_null() {
+        return;
+    }
+    SPARE_SHARED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(size, SpareMapped { buffer, data }, limit);
+}
+
+fn take_mapped_card_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !shadow_pool_on() {
+        return None;
+    }
+    let spare = SPARE_MAPPED_CARD.lock().unwrap_or_else(|e| e.into_inner()).take(size)?;
+    // SAFETY: sole owner of a mapped BAR GPU_UPLOAD buffer of `size` bytes.
+    unsafe { std::ptr::write_bytes(spare.data, 0, size as usize) };
+    POOL_STATS[2].fetch_add(1, Ordering::Relaxed);
+    Some((spare.buffer, spare.data))
+}
+
+fn give_mapped_card_buffer(size: u64, buffer: ID3D12Resource, data: *mut u8) {
+    let limit = vram_pool_limit(96 << 20);
+    if limit == 0 || data.is_null() {
+        return;
+    }
+    SPARE_MAPPED_CARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(size, SpareMapped { buffer, data }, limit);
+}
+
+fn take_uav_buffer(size: u64) -> Option<ID3D12Resource> {
+    if !shadow_pool_on() {
+        return None;
+    }
+    let buf = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner()).take(size)?;
+    POOL_STATS[4].fetch_add(1, Ordering::Relaxed);
+    Some(buf)
+}
+
+fn give_uav_buffer(size: u64, buffer: ID3D12Resource) {
+    let limit = vram_pool_limit(64 << 20);
+    if limit == 0 {
+        return;
+    }
+    SPARE_UAV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(size, buffer, limit);
+}
+
+/// Immediately drops excess idle recycled shadow buffers when host RAM or VRAM
+/// pressure rises (called from `residency::refresh`).
+pub(crate) fn trim_shadow_pools() {
+    SPARE_SHARED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_to(shared_pool_limit());
+    SPARE_MAPPED_CARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_to(vram_pool_limit(96 << 20));
+    SPARE_UAV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_to(vram_pool_limit(64 << 20));
+}
+
+fn log_shadow_pool_if_due() {
+    if !shadow_pool_on() {
+        return;
+    }
+    static TICK: AtomicU64 = AtomicU64::new(0);
+    if !TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(3) {
+        return;
+    }
+    let s: [u64; 6] = std::array::from_fn(|i| POOL_STATS[i].load(Ordering::Relaxed));
+    if s[0] + s[2] + s[4] == 0 {
+        return;
+    }
+    let sh_mb = SPARE_SHARED.lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20;
+    let bar_mb = SPARE_MAPPED_CARD.lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20;
+    let uav_mb = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20;
+    tracing::info!(
+        "shadow buffer pool (VICTORY_SHADOW_POOL=1): shared hit={} miss={} ({sh_mb} MB), mapped_card hit={} miss={} ({bar_mb} MB), uav hit={} miss={} ({uav_mb} MB)",
+        s[0], s[1], s[2], s[3], s[4], s[5]
+    );
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -433,6 +664,14 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Reserve budget before pool lookup so live accounting stays exact.
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    if let Some(reused) = take_uav_buffer(size) {
+        return Some(reused);
+    }
     // Only while the card has room: with this copy on it, a fifth of the
     // budget the system gives us must still be free. Copies are made when
     // the world loads, before the textures fill the card; the texture
@@ -445,6 +684,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
@@ -467,10 +707,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
+    POOL_STATS[5].fetch_add(1, Ordering::Relaxed);
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
@@ -554,16 +791,24 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if most == 0 {
         return None;
     }
-    let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * 90
-    {
-        return None;
-    }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
+    if let Some(reused) = take_mapped_card_buffer(size) {
+        return Some(reused);
+    }
+    let Some(host) = host() else {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * 90
+    {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    POOL_STATS[3].fetch_add(1, Ordering::Relaxed);
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -665,8 +910,41 @@ impl SentRuns {
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    if card_dirty_queue_on() {
+        let pending = std::mem::take(&mut *CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
+        for weak in pending {
+            let Some(shadow) = weak.upgrade() else {
+                continue;
+            };
+            let Some(c) = shadow.card.as_ref() else {
+                continue;
+            };
+            // Clear `touched` while holding `c.dirty` so any concurrent producer
+            // either appends before our take (we collect it now) or acquires
+            // `c.dirty` after we clear `touched` (sees `false` and re-enqueues).
+            let ranges = {
+                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                c.touched.store(false, Ordering::Release);
+                if dirty.is_empty() {
+                    Vec::new()
+                } else {
+                    let ranges = joined(std::mem::take(&mut *dirty));
+                    if relay() {
+                        let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                        sent.forget(fetched);
+                        sent.note_joined(sent_as, ranges.clone());
+                    }
+                    ranges
+                }
+            };
+            if !ranges.is_empty() {
+                out.push((shadow, ranges));
+            }
+        }
+        return out;
+    }
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
@@ -2745,6 +3023,22 @@ impl Drop for Shadow {
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+            // Recycle sole-owned backing D3D12 buffers after GPU retirement so
+            // subsequent buffers skip `CreateCommittedResource + MakeResident + mapped()`.
+            if self.alloc_size > 0 && shadow_pool_on() {
+                if !window && crate::host::references(&self.buffer) == 1 {
+                    give_uav_buffer(self.alloc_size, self.buffer.clone());
+                }
+                if !self.data.is_null() && crate::host::references(&card.staging) == 1 {
+                    give_shared_buffer(self.alloc_size, card.staging.clone(), self.data);
+                }
+            }
+        } else if self.alloc_size > 0 && shadow_pool_on() && crate::host::references(&self.buffer) == 1 {
+            if self.mapped {
+                give_mapped_card_buffer(self.alloc_size, self.buffer.clone(), self.data);
+            } else {
+                give_shared_buffer(self.alloc_size, self.buffer.clone(), self.data);
+            }
         }
     }
 }
@@ -3107,6 +3401,7 @@ fn window_evict_policy(
     placed: bool,
     ram_idle_ms: u64,
     vram_tight: bool,
+    bar_high: bool,
     live_override: Option<u64>,
     ram_only: bool,
 ) -> (u64, bool) {
@@ -3118,9 +3413,16 @@ fn window_evict_policy(
     }
     if mapped {
         // Lives in local VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`), not system RAM:
-        // do not evict every 2s for system-RAM pressure, only shorten when
-        // local VRAM itself is tight.
-        let ms = if vram_tight { 5_000 } else { 30_000 };
+        // keep calm BAR windows alive (120s) while both VRAM and BAR are under
+        // budget; rotate at 15s once BAR >= 85% full so new map regions reuse
+        // freed BAR buffers via `SPARE_MAPPED_CARD`, or 5s when VRAM >= 84%.
+        let ms = if vram_tight {
+            5_000
+        } else if bar_high {
+            15_000
+        } else {
+            120_000
+        };
         return (live_override.unwrap_or(ms), false);
     }
     (live_override.unwrap_or(ram_idle_ms), true)
@@ -3154,6 +3456,10 @@ pub(crate) fn let_go_idle() {
         && host()
             .and_then(|h| h.video_memory())
             .is_some_and(|[budget, used, ..]| used.saturating_mul(100) >= budget.saturating_mul(84));
+    let bar_most = window_mapped_most();
+    let bar_high = ram_only
+        && bar_most > 0
+        && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed).saturating_mul(100) >= bar_most.saturating_mul(85);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3174,6 +3480,7 @@ pub(crate) fn let_go_idle() {
                 s.place.is_some(),
                 idle_ms,
                 vram_tight,
+                bar_high,
                 live_override,
                 ram_only,
             );
@@ -3214,6 +3521,7 @@ pub(crate) fn let_go_idle() {
                         s.place.is_some(),
                         idle_ms,
                         vram_tight,
+                        bar_high,
                         live_override,
                         ram_only,
                     );
@@ -3389,6 +3697,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            alloc_size: 0,
             place: None,
         }
     }
@@ -4635,8 +4944,16 @@ impl Shadow {
                 _ => dirty.push((from, to)),
             }
         }
-        // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        // (Under the lock: `card_dirty` clears `touched` under the same lock,
+        // so `false -> true` guarantees enqueue without missing any update.)
+        let enqueue = !card.touched.swap(true, Ordering::AcqRel);
+        drop(dirty);
+        if enqueue
+            && card_dirty_queue_on()
+            && let Some(weak) = card.weak.get()
+        {
+            CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+        }
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4933,6 +5250,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                weak: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -5089,6 +5407,7 @@ mod land_tests {
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
+                weak: std::sync::OnceLock::new(),
             size: len as u64,
         });
         Some(shadow)
@@ -5358,7 +5677,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let removed = buffers().remove(&(start, resource)).and_then(|e| e.shadow);
+    if let Some(shadow) = removed {
+        crate::host::retire(shadow);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5520,7 +5842,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        let (buffer, data) = take_shared_buffer(host()?, size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -5538,6 +5860,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
+                    weak: std::sync::OnceLock::new(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5560,10 +5883,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             );
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        shadow.alloc_size = size;
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            register_carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -5766,10 +6090,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        weak: std::sync::OnceLock::new(),
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    register_carded(&shadow);
     Some(shadow)
 }
 
@@ -5832,9 +6157,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        shadow.alloc_size = len;
         Arc::new(shadow)
     } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
+        let (buffer, data) = take_shared_buffer(host()?, len)?;
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // With room for windows on the card (`window_card_most`): shaders get a
         // buffer there, and the one just made is the CPU's side.
@@ -5847,6 +6173,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                     touched: Default::default(),
+                    weak: std::sync::OnceLock::new(),
                     size: len,
                 };
                 (on_card, Some(card))
@@ -5862,6 +6189,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         );
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
+        shadow.alloc_size = len;
         shadow.card = card;
         Arc::new(shadow)
     };
@@ -5889,7 +6217,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // Drop any losing candidate and update `CARDED` outside `LOOSE.write()`.
     drop(candidate);
     if inserted && winner.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&winner));
+        register_carded(&winner);
     }
     Some(winner)
 }
@@ -5929,30 +6257,49 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
+    let mut evicted: Vec<Arc<Shadow>> = Vec::new();
+    let shadow = {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        if map.len() >= MANY {
+            // Held by the map alone (no list), its buffer by the copy alone (no
+            // slot shows it), and not asked for lately.
+            map.retain(|_, (shadow, used)| {
+                let keep = Arc::strong_count(shadow) > 1
+                    || crate::host::references(&shadow.buffer) > 1
+                    || *used + LATELY > now;
+                if !keep {
+                    evicted.push(shadow.clone());
+                }
+                keep
+            });
+        }
+        // D3D12 committed buffers already allocate in 64 KiB physical units;
+        // rounding to 64 KiB costs zero extra RAM and lets virtually all
+        // misaligned ring views hit the same recycled `SPARE_SHARED` bucket.
+        let alloc = len.next_multiple_of(64 << 10);
+        let (buffer, data) = take_shared_buffer(host()?, alloc)?;
+        crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+        shadow.alloc_size = alloc;
+        let shadow = Arc::new(shadow);
+        map.insert((address, len), (shadow.clone(), now));
+        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+        shadow
+    };
+    for old in evicted {
+        crate::host::retire(old);
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
 }
 
@@ -5963,6 +6310,7 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
+    log_shadow_pool_if_due();
     let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
@@ -5985,16 +6333,36 @@ mod window_tests {
 
     #[test]
     fn window_evict_policy_keeps_vram_bar_and_placed_off_ram_budget() {
-        // Under High system-RAM pressure (2s idle) with calm VRAM:
-        // system-RAM windows obey 2s + RAM budget, while BAR/placed windows
-        // stay on calm 30s timeout and outside the RAM budget.
-        assert_eq!(window_evict_policy(false, false, 2_000, false, None, true), (2_000, true));
-        assert_eq!(window_evict_policy(true, false, 2_000, false, None, true), (30_000, false));
-        assert_eq!(window_evict_policy(false, true, 2_000, false, None, true), (30_000, false));
+        // Under High system-RAM pressure (2s idle) with calm VRAM and calm BAR:
+        // system-RAM windows obey 2s + RAM budget, BAR stays 120s, placed 30s.
+        assert_eq!(window_evict_policy(false, false, 2_000, false, false, None, true), (2_000, true));
+        assert_eq!(window_evict_policy(true, false, 2_000, false, false, None, true), (120_000, false));
+        assert_eq!(window_evict_policy(false, true, 2_000, false, false, None, true), (30_000, false));
+        // BAR >= 85% full rotates BAR windows at 15s (feeding SPARE_MAPPED_CARD).
+        assert_eq!(window_evict_policy(true, false, 2_000, false, true, None, true), (15_000, false));
         // Tight local VRAM shortens BAR window timeout to 5s.
-        assert_eq!(window_evict_policy(true, false, 2_000, true, None, true), (5_000, false));
+        assert_eq!(window_evict_policy(true, false, 2_000, true, false, None, true), (5_000, false));
         // Legacy mode (VICTORY_WINDOW_RAM_ONLY=0) treats all windows uniformly.
-        assert_eq!(window_evict_policy(true, false, 2_000, false, None, false), (2_000, true));
+        assert_eq!(window_evict_policy(true, false, 2_000, false, false, None, false), (2_000, true));
+    }
+
+    #[test]
+    fn spare_pool_reuses_exact_size_and_trims_largest_first() {
+        use super::SparePool;
+        const M: u64 = 1 << 20;
+        let mut pool: SparePool<u32> = SparePool::new();
+        pool.give(2 * M, 1, 8 * M);
+        pool.give(4 * M, 2, 8 * M);
+        pool.give(2 * M, 3, 8 * M);
+        assert_eq!(pool.bytes, 8 * M);
+        assert_eq!(pool.take(2 * M), Some(3));
+        assert_eq!(pool.bytes, 6 * M);
+        // Adding 4 MiB exceeds 8 MiB -> trims largest bucket (4 MiB) back to <= 8 MiB.
+        pool.give(4 * M, 4, 8 * M);
+        assert!(pool.bytes <= 8 * M);
+        pool.trim_to(0);
+        assert_eq!(pool.bytes, 0);
+        assert_eq!(pool.take(2 * M), None);
     }
 
     #[test]
@@ -6146,6 +6514,34 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn card_dirty_queue_collects_dirty_and_skips_clean() {
+        use super::{Arc, Shadow, card_dirty, register_carded};
+        let mut buf_a = vec![0u8; 4096];
+        let mut buf_b = vec![0u8; 4096];
+        let a = Shadow::unbacked(0x2_0000_0000, buf_a.as_mut_ptr(), 4096, true);
+        let b = Shadow::unbacked(0x2_0010_0000, buf_b.as_mut_ptr(), 4096, true);
+        register_carded(&a);
+        register_carded(&b);
+        // Drain any pre-existing items from parallel tests.
+        let _ = card_dirty(1);
+        a.card_changed_runs([(0, 64), (64, 128)].into_iter());
+        a.card_changed_runs([(256, 512)].into_iter());
+        let first = card_dirty(2);
+        let found_a = first.iter().find(|(s, _)| Arc::ptr_eq(s, &a));
+        assert!(found_a.is_some(), "dirty card shadow must be collected");
+        assert_eq!(found_a.unwrap().1, vec![(0, 128), (256, 512)]);
+        assert!(!first.iter().any(|(s, _)| Arc::ptr_eq(s, &b)), "clean card shadow must not appear");
+        // Second drain sees neither until touched again.
+        let second = card_dirty(3);
+        assert!(!second.iter().any(|(s, _)| Arc::ptr_eq(s, &a) || Arc::ptr_eq(s, &b)));
+        // Touching again re-enqueues properly after `touched` was cleared.
+        a.card_changed_runs([(1024, 2048)].into_iter());
+        let third = card_dirty(4);
+        let again = third.iter().find(|(s, _)| Arc::ptr_eq(s, &a));
+        assert_eq!(again.map(|(_, r)| r.as_slice()), Some([(1024, 2048)].as_slice()));
     }
 }
 

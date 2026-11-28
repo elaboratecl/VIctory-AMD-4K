@@ -139,7 +139,7 @@ pub(crate) fn trim_linear_spares() {
 fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
     let size = total.max(64 << 10).next_power_of_two();
     if size > LINEAR_SPARE_MAX_ONE || crate::residency::pressured() {
-        return host.uav_buffer(total).map(|b| (b, 0));
+        return host.uav_buffer_deferred(total).map(|b| (b, 0));
     }
     let spare = {
         let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,7 +151,7 @@ fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource
     };
     match spare {
         Some(SpareLinear(buffer)) => Some((buffer, size)),
-        None => host.uav_buffer(size).map(|b| (b, size)),
+        None => host.uav_buffer_deferred(size).map(|b| (b, size)),
     }
 }
 
@@ -366,7 +366,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
+                let Some(buffer) = host.uav_buffer_deferred(bytes[0]) else {
                     return false;
                 };
                 crate::host::name(&buffer, || {
