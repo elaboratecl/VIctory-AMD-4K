@@ -169,16 +169,22 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 30_000;
     const SHORT_MS: u64 = 15_000;
+    const CRIT_MS: u64 = 5_000;
+    const PANIC_MS: u64 = 2_000;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    if used < share(86) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(94) {
-        (IDLE_MS, used - share(85))
+    } else if used < share(92) {
+        (IDLE_MS, used - share(84))
+    } else if used < share(95) {
+        (SHORT_MS, used - share(86))
+    } else if used < share(99) {
+        (CRIT_MS, used - share(86))
     } else {
-        (SHORT_MS, used - share(88))
+        (PANIC_MS, used - share(84))
     }
 }
 
@@ -582,7 +588,7 @@ pub(crate) fn send_own() -> bool {
 
 /// Whether the once-per-second sweep runs asynchronously on a low-priority
 /// background thread (`VICTORY_SWEEP_ASYNC=0` runs inline; ported from RAZDA4A-XEN d16ca9a7).
-fn sweep_async() -> bool {
+pub(crate) fn sweep_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASYNC").is_none_or(|v| v != "0"))
 }
@@ -1545,6 +1551,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
+    /// or dispatch restores graphics state `record_plane_pass` clobbered.
+    plane_clobbered: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4920,6 +4929,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                plane_clobbered: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -7738,6 +7748,7 @@ impl HostList {
         self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.plane_clobbered.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7779,6 +7790,14 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Returns true once if a mid-list `pass_plane` clobbered graphics state
+    /// on this list since the last restore.
+    #[inline]
+    pub(crate) fn take_plane_clobbered(&self) -> bool {
+        self.plane_clobbered.load(Ordering::Relaxed)
+            && self.plane_clobbered.swap(false, Ordering::AcqRel)
     }
 
     /// Whether `resource` has already been transitioned in this list.
@@ -7943,18 +7962,30 @@ impl HostList {
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
-            u.late = true;
-            crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+        // When the depth texture's colour/plane twin was written earlier in
+        // this same list and the depth plane is now read or bound, run
+        // `pass_plane` immediately so this pass sees fresh depth instead of
+        // 1-frame-stale depth, and flag `plane_clobbered` so `State::bind`
+        // restores the graphics state `record_plane_pass` touches.
+        let flush_plane = copy && !colour && twin.plane.is_some();
+        if flush_plane && crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed) == 0 {
+            // SAFETY: a live host depth texture.
+            let d = unsafe { depth.texture.GetDesc() };
+            tracing::info!(
+                width = d.Width,
+                height = d.Height,
+                format = d.Format.0,
+                mips = d.MipLevels,
+                "first mid-list depth plane pass flushed before depth use (PLANES[2])"
+            );
         }
         drop(twins);
         if copy {
             self.twin_copy(&depth, &twin, colour);
+            if flush_plane {
+                self.pass_plane(&depth, &twin);
+                self.plane_clobbered.store(true, Ordering::Release);
+            }
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
@@ -13066,11 +13097,12 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
+        assert_eq!(vram_keep(100 * gib, 85 * gib).0, 600_000);
         // Past it: the longest idle ones, enough to come down.
-        assert_eq!(vram_keep(100 * gib, 90 * gib), (30_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 96 * gib), (15_000, 8 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (15_000, 32 * gib));
+        assert_eq!(vram_keep(100 * gib, 90 * gib), (30_000, 6 * gib));
+        assert_eq!(vram_keep(100 * gib, 93 * gib), (15_000, 7 * gib));
+        assert_eq!(vram_keep(100 * gib, 96 * gib), (5_000, 10 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (2_000, 36 * gib));
         assert_eq!(vram_keep(0, 7).0, 30_000);
     }
 

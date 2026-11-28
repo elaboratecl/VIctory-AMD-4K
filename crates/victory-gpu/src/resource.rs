@@ -1781,9 +1781,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
+        // used. When the texture pool is gated (`VICTORY_POOL_GATE=1`) and
+        // already holds >= 64 MiB of free space inside existing VRAM blocks,
+        // allow queued textures to fill those already-allocated slices without
+        // growing DXGI VRAM (eliminates 47k-texture deadlocks while hundreds
+        // of MB of pool blocks sit empty).
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            let pool_free = crate::pool::texture_room();
+            if crate::pool::on() && crate::pool::gate() && pool_free >= (64 << 20) {
+                return true;
+            }
+            used.saturating_sub(pool_free) + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
@@ -2129,7 +2137,7 @@ pub(crate) fn let_go_idle() {
             memory,
             Some([budget, used, ..])
                 if budget > 0
-                    && (u128::from(used.saturating_sub(crate::pool::texture_room())) * 100) / u128::from(budget) >= 95
+                    && (u128::from(used.saturating_sub(crate::pool::texture_room())) * 100) / u128::from(budget) >= 93
         );
         if !critical_vram {
             return;
@@ -2158,16 +2166,23 @@ pub(crate) fn let_go_idle() {
     if most == 0 {
         return;
     }
-    // Cap each synchronous sweep on the submitting thread so evictions never
-    // stall frame submission for hundreds of milliseconds; remaining work
-    // finishes cleanly on the next 1-second sweep.
+    // Cap each sweep so inline evictions never stall frame submission; when
+    // running asynchronously on `victory-sweep` under severe VRAM overflow
+    // (>= 95%), allow up to 64 ms so spikes drain within 1-2 seconds.
     const MAX_SWEEP_US: u64 = 4_000;
     const MAX_SWEEP_EMERGENCY_US: u64 = 16_000;
-    let emergency = matches!(
-        memory,
-        Some([budget, used, ..]) if budget > 0 && (u128::from(used) * 100) / u128::from(budget) >= 92
-    );
-    let max_sweep_us = if emergency { MAX_SWEEP_EMERGENCY_US } else { MAX_SWEEP_US };
+    const MAX_SWEEP_ASYNC_EMERGENCY_US: u64 = 64_000;
+    let used_pct = match memory {
+        Some([budget, used, ..]) if budget > 0 => ((u128::from(used) * 100) / u128::from(budget)) as u64,
+        _ => 0,
+    };
+    let max_sweep_us = if used_pct >= 95 && crate::host::sweep_async() {
+        MAX_SWEEP_ASYNC_EMERGENCY_US
+    } else if used_pct >= 92 {
+        MAX_SWEEP_EMERGENCY_US
+    } else {
+        MAX_SWEEP_US
+    };
     let began = std::time::Instant::now();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.

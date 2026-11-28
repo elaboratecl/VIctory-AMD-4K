@@ -2425,6 +2425,7 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
             if head.access_before == access_common
                 || (head.access_before & access_uav) != 0
                 || (head.access_after & access_uav) != 0
+                || (g.kind == 2 && (head.access_before & D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32) != 0)
             {
                 // For a texture barrier whose destination is purely RT/DSV/Copy,
                 // `ensure_state()` already emits a host transition barrier.

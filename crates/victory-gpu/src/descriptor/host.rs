@@ -544,6 +544,16 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
+/// Texture slots whose `ahead` copy-queue upload failed or returned incomplete:
+/// `(heap_ptr, slot_index, handle, record_key)`. Drained by `texture_slots_remapped`
+/// so the slot is immediately re-queued for normal list upload instead of staying
+/// stuck on the neutral placeholder (ported from RAZDA4A-XEN 75333d7b).
+static AHEAD_REQUEUE: Mutex<Vec<(usize, u32, u64, u64)>> = Mutex::new(Vec::new());
+
+fn requeue_ahead(heap: usize, index: u32, handle: u64, key: u64) {
+    AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((heap, index, handle, key));
+}
+
 /// Makes the slots whose new texture's upload has run
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
@@ -1505,7 +1515,14 @@ fn view_home(
         probe_view_limit();
     }
     let has_raw_twins = victory_shader::emit::raw_views() != 0;
-    if !off_elements(offset, stride, raw, element, has_raw_twins) {
+    let need_exact_twin = has_raw_twins
+        && exact_raw_twins()
+        && !offset.is_multiple_of(16)
+        && offset.is_multiple_of(4)
+        && len > 0
+        && len <= (16 << 20)
+        && !move_raw_supported();
+    if !off_elements(offset, stride, raw, element, has_raw_twins) && !need_exact_twin {
         return shadow;
     }
     crate::shadow::exact(start, len).unwrap_or(shadow)
@@ -2063,7 +2080,8 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
+        let ahead_retry = !AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || ahead_retry)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2150,9 +2168,28 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        let mut requeued = 0usize;
+        {
+            let mut pending = AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.is_empty() {
+                let own = std::ptr::from_ref(self) as usize;
+                let (mine, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|e| e.0 == own);
+                *pending = rest;
+                drop(pending);
+                if !mine.is_empty() {
+                    let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                    for (_, slot, handle, key) in mine {
+                        if key != 0 && record_key(handle) == key && !self.tabled_lately(slot, frame) {
+                            textures.changed(slot, frame, frame + 1);
+                            requeued += 1;
+                        }
+                    }
+                }
+            }
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
-            return 0;
+            return requeued;
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
@@ -2167,7 +2204,7 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
-        slots.len()
+        slots.len() + requeued
     }
 
     /// Makes the slots of the textures filled with less than was mapped
@@ -2391,6 +2428,9 @@ impl HostHeap {
         let wait = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
+        // Under VRAM pressure (`!room_lately`), release unmapped textures promptly
+        // so dead streamed-out slots do not starve live textures.
+        let wait = if crate::resource::room_lately() { wait } else { wait.min(500) };
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -2542,6 +2582,9 @@ impl HostHeap {
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        });
+        job.on_fail(move || {
+            requeue_ahead(heap, index, handle, key);
         });
     }
 
@@ -4085,6 +4128,56 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
         words.add(2).write(bytes - by);
     }
     true
+}
+
+/// Whether unaligned raw buffer twins fall back to an aligned `shadow::exact`
+/// copy when the host driver does not support in-place `move_raw` descriptor
+/// patching (`VICTORY_EXACT_RAW_TWINS=0` disables).
+fn exact_raw_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_RAW_TWINS").is_none_or(|v| v != "0"))
+}
+
+/// One-time hardware probe of whether `move_raw` can patch CPU-staged raw SRV
+/// descriptors in place on this D3D12 driver. Returns `false` on AMD `amdxc64`
+/// indirect descriptor handles (and WARP/NVIDIA), so `view_home` routes
+/// 4-byte-aligned non-16-byte-aligned buffer views to a 16-byte-aligned
+/// `shadow::exact` copy instead of dropping ~1,000 raw twins/frame to `null`.
+fn move_raw_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let (Some(host), Some(at)) = (host(), staged(false, 1)) else {
+            return true;
+        };
+        let Some((buffer, _)) = host.shared_buffer(1 << 16) else {
+            return true;
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 8,
+                    NumElements: 100,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: thread-local CPU descriptor slot and a live temporary buffer.
+        let start = unsafe {
+            host.device.CreateShaderResourceView(&buffer, Some(&desc), at);
+            buffer.GetGPUVirtualAddress() + 32
+        };
+        let supported = move_raw(at, start, 400, 8);
+        tracing::info!(
+            supported,
+            exact_fallback = !supported && exact_raw_twins(),
+            "raw twin move_raw driver probe"
+        );
+        supported
+    })
 }
 
 /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
@@ -5920,9 +6013,9 @@ mod tests {
         let (copy, address, bytes) = refreshed.unwrap();
         assert_eq!((address, bytes), (start + 456, 3 * 456));
         assert_eq!(made, copy.buffer, "the descriptor and refresh share a copy");
-        if victory_shader::emit::raw_views() == 0 {
+        if victory_shader::emit::raw_views() == 0 || (exact_raw_twins() && !move_raw_supported()) {
             assert_eq!(copy.span(), (address, bytes));
-            eprintln!("the structured slot without a raw twin uses a view-relative copy");
+            eprintln!("the structured slot uses a 16-byte-aligned view-relative copy");
         } else {
             assert_eq!(copy.span(), (start, 4 * 456));
         }
