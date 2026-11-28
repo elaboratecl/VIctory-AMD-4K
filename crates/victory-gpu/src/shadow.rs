@@ -533,16 +533,17 @@ impl<T> SparePool<T> {
         Some((item, actual))
     }
 
-    fn give(&mut self, size: u64, item: T, limit: u64) {
+    fn give(&mut self, size: u64, item: T, limit: u64) -> u64 {
         if size == 0 || size > limit {
-            return;
+            return 1;
         }
         self.buckets.entry(size).or_default().push(item);
         self.bytes = self.bytes.saturating_add(size);
-        self.trim_to(limit);
+        self.trim_to(limit)
     }
 
-    fn trim_to(&mut self, limit: u64) {
+    fn trim_to(&mut self, limit: u64) -> u64 {
+        let mut evicted = 0u64;
         while self.bytes > limit {
             // Trim proportionally from the bucket holding the most bytes (preferring
             // buckets with >1 spare so every active size class keeps a warm spare
@@ -561,12 +562,14 @@ impl<T> SparePool<T> {
             if let Some(bucket) = self.buckets.get_mut(&victim) {
                 if bucket.pop().is_some() {
                     self.bytes = self.bytes.saturating_sub(victim);
+                    evicted += 1;
                 }
                 if bucket.is_empty() {
                     self.buckets.remove(&victim);
                 }
             }
         }
+        evicted
     }
 }
 
@@ -575,6 +578,28 @@ static SPARE_MAPPED_CARD: Mutex<SparePool<SpareMapped>> = Mutex::new(SparePool::
 static SPARE_UAV: Mutex<SparePool<ID3D12Resource>> = Mutex::new(SparePool::new());
 /// `[shared_hit, shared_miss, mapped_hit, mapped_miss, uav_hit, uav_miss]`
 static POOL_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Miss size buckets for `SPARE_SHARED`: `[<=64K, <=128K, <=256K, <=512K, <=1M, >1M]`.
+static POOL_MISS_SIZE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `SPARE_SHARED` drop/trim lifecycle counters: `[returned, skipped_refcount_gt1, trimmed]`.
+static POOL_DROP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline]
+fn note_shared_miss(size: u64) {
+    let idx = if size <= (64 << 10) {
+        0
+    } else if size <= (128 << 10) {
+        1
+    } else if size <= (256 << 10) {
+        2
+    } else if size <= (512 << 10) {
+        3
+    } else if size <= (1 << 20) {
+        4
+    } else {
+        5
+    };
+    POOL_MISS_SIZE[idx].fetch_add(1, Ordering::Relaxed);
+}
 
 fn shared_pool_limit() -> u64 {
     if !shadow_pool_on() {
@@ -610,6 +635,7 @@ fn take_shared_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12Reso
         return Some((spare.buffer, spare.data));
     }
     POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    note_shared_miss(size);
     host.shared_buffer(size)
 }
 
@@ -640,6 +666,7 @@ fn take_shared_buffer_exact(
         return Some((spare.buffer, spare.data, actual));
     }
     POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    note_shared_miss(size);
     let (buffer, data) = host.shared_buffer(size)?;
     Some((buffer, data, size))
 }
@@ -649,10 +676,14 @@ fn give_shared_buffer(size: u64, buffer: ID3D12Resource, data: *mut u8) {
     if limit == 0 || data.is_null() {
         return;
     }
-    SPARE_SHARED
+    POOL_DROP_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let trimmed = SPARE_SHARED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .give(size, SpareMapped { buffer, data }, limit);
+    if trimmed > 0 {
+        POOL_DROP_STATS[2].fetch_add(trimmed, Ordering::Relaxed);
+    }
 }
 
 fn take_mapped_card_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -700,10 +731,13 @@ fn give_uav_buffer(size: u64, buffer: ID3D12Resource) {
 /// Immediately drops excess idle recycled shadow buffers when host RAM or VRAM
 /// pressure rises (called from `residency::refresh`).
 pub(crate) fn trim_shadow_pools() {
-    SPARE_SHARED
+    let trimmed = SPARE_SHARED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .trim_to(shared_pool_limit());
+    if trimmed > 0 {
+        POOL_DROP_STATS[2].fetch_add(trimmed, Ordering::Relaxed);
+    }
     SPARE_MAPPED_CARD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -726,12 +760,14 @@ fn log_shadow_pool_if_due() {
     if s[0] + s[2] + s[4] == 0 {
         return;
     }
+    let ms: [u64; 6] = std::array::from_fn(|i| POOL_MISS_SIZE[i].load(Ordering::Relaxed));
+    let ds: [u64; 3] = std::array::from_fn(|i| POOL_DROP_STATS[i].load(Ordering::Relaxed));
     let sh_mb = SPARE_SHARED.lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20;
     let bar_mb = SPARE_MAPPED_CARD.lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20;
     let uav_mb = SPARE_UAV.lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20;
     tracing::info!(
-        "shadow buffer pool (VICTORY_SHADOW_POOL=1): shared hit={} miss={} ({sh_mb} MB), mapped_card hit={} miss={} ({bar_mb} MB), uav hit={} miss={} ({uav_mb} MB)",
-        s[0], s[1], s[2], s[3], s[4], s[5]
+        "shadow buffer pool (VICTORY_SHADOW_POOL=1): shared hit={} miss={} ({sh_mb} MB) miss_sz[64K={} 128K={} 256K={} 512K={} 1M={} >1M={}] drop[ret={} ref>1={} trim={}], mapped_card hit={} miss={} ({bar_mb} MB), uav hit={} miss={} ({uav_mb} MB)",
+        s[0], s[1], ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ds[0], ds[1], ds[2], s[2], s[3], s[4], s[5]
     );
 }
 
@@ -3162,11 +3198,15 @@ impl Drop for Shadow {
                     give_shared_buffer(self.alloc_size, staging.clone(), self.data);
                 }
             }
-        } else if self.alloc_size > 0 && shadow_pool_on() && crate::host::references(&self.buffer) == 1 {
-            if self.mapped {
-                give_mapped_card_buffer(self.alloc_size, self.buffer.clone(), self.data);
-            } else {
-                give_shared_buffer(self.alloc_size, self.buffer.clone(), self.data);
+        } else if self.alloc_size > 0 && shadow_pool_on() {
+            if crate::host::references(&self.buffer) == 1 {
+                if self.mapped {
+                    give_mapped_card_buffer(self.alloc_size, self.buffer.clone(), self.data);
+                } else {
+                    give_shared_buffer(self.alloc_size, self.buffer.clone(), self.data);
+                }
+            } else if !self.mapped {
+                POOL_DROP_STATS[1].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -6737,8 +6777,8 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     /// back into `SPARE_SHARED` instead of starving it and triggering WDDM
     /// `CreateCommittedResource` / `dxgmms2.sys` paging stalls.
     const MANY: usize = 512;
-    const LATELY: u64 = 1024;
-    const PRUNE_INTERVAL: u64 = 512;
+    const LATELY: u64 = 2048;
+    const PRUNE_INTERVAL: u64 = 2048;
     /// The largest, and no view the title made on purpose: off its elements.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(2) {
@@ -6759,15 +6799,10 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
             return Some(shadow.clone());
         }
     }
-    // Allocate/recycle a power-of-two (<= 1 MiB) or 256 KiB-aligned shared buffer
-    // outside `EXACT.write()`, collapsing fragmented 64 KiB step buckets into a few
-    // hot size classes so `SPARE_SHARED` absorbs transient ring views without
-    // triggering `CreateCommittedResource + MakeResident + mapped()` stalls.
-    let alloc = if len <= (1 << 20) {
-        len.next_multiple_of(64 << 10).next_power_of_two()
-    } else {
-        len.next_multiple_of(256 << 10)
-    };
+    // Allocate/recycle a 64 KiB-aligned shared buffer completely outside `EXACT.write()`.
+    // D3D12 committed buffers already allocate in 64 KiB physical units; rounding to 64 KiB
+    // costs zero extra RAM and lets misaligned ring views hit the recycled `SPARE_SHARED` pool.
+    let alloc = len.next_multiple_of(64 << 10);
     let (buffer, data, actual_alloc) = take_shared_buffer_exact(host()?, alloc, len)?;
     // Immediately seed `[0..len]` from title memory so newly created bindless
     // descriptors in lists #2..#N (after the frame's once-per-frame heap buffer
