@@ -6,6 +6,8 @@ REM === Round 41: Native 4K, Ports 1+2+5+6+7, FAST_MATH=30, AliasDedup, -Activat
 REM === + CPU Submit Overhaul + AVX2 take_page/merge + 16GB RAM caps + Readback Pool + Async Texback + Mouse ===
 REM === + Unlocked FPS (VICTORY_FRAME_INTERVAL_MS=0: uncapped in menu & game; set 33.333 or remove for 30)   ===
 
+REM === Series X Native 1440p (2560x1440 scene + output, full Series X assets; set =0 for native 4K) ===
+set "VICTORY_NATIVE_1440P=1"
 set "VICTORY_FRAME_INTERVAL_MS=0"
 set "VICTORY_TEARING=1"
 set "VICTORY_ASK_NORESET=1"
@@ -202,7 +204,7 @@ if not exist "%GAME_EXE%" (
     exit /b 1
 )
 
-echo Launching GTA 6 ^(Series X Native 4K, Clean Pipeline + CARD_STEPS=2 + Active Texture Store^)...
+echo Launching GTA 6 ^(Series X Native 1440p [VICTORY_NATIVE_1440P=%VICTORY_NATIVE_1440P%], Stage 10^)...
 echo Live log: "%VICTORY_LOG_FILE%"
 "%VICTORY_EXE%" run "%GAME_EXE%" --execute --console series-x > "%VICTORY_LOG_FILE%" 2>&1
 set "EC=%ERRORLEVEL%"
