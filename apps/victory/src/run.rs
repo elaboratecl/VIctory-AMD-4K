@@ -65,13 +65,26 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // Series X 1440p output (with selectable 1440/1080/900/720 scene height) or
+    // Series S custom temporal scene height (1080/900/626/540 -> 1080p output):
+    // each patched image gets its own cache folder beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let scene_height_env: Option<u32> = std::env::var("VICTORY_SCENE_HEIGHT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    let native_1440p = matches!(console, Console::SeriesX)
+        && (render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"));
+    let series_s_height: Option<u32> = matches!(console, Console::SeriesS)
+        .then(|| {
+            std::env::var("VICTORY_SERIES_S_HEIGHT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&h| h != 720)
+        })
+        .flatten();
     let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p)?;
+        let scene_h = scene_height_env.unwrap_or(if render_1080p { 1080 } else { 1440 });
+        let (w, h) = native_1440p::prepare(&mut prepared, scene_h)?;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
@@ -79,7 +92,22 @@ pub fn run(
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-        cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+        let subdir = match scene_h {
+            1440 => "images/native-1440p-sdr",
+            1080 => "images/1080p-to-1440p-sdr",
+            900 => "images/900p-to-1440p-sdr",
+            720 => "images/720p-to-1440p-sdr",
+            _ => "images/native-1440p-sdr",
+        };
+        cfg.cache_subdir(subdir)?
+    } else if let Some(s_h) = series_s_height {
+        let (w, h) = native_1440p::prepare_series_s(&mut prepared, s_h)?;
+        println!(
+            "display        {}x{} SDR (Series S temporal), scene {w}x{h}",
+            native_1440p::SERIES_S_WIDTH,
+            native_1440p::SERIES_S_HEIGHT
+        );
+        cfg.cache_subdir(&format!("images/series-s-{s_h}p"))?
     } else {
         cfg.cache_subdir("images")?
     };

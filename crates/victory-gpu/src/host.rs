@@ -4530,9 +4530,11 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod font;
 pub(crate) mod gpu_prof;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
+mod menu;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
@@ -10887,6 +10889,7 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    menu: menu::Menu,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
     tearing: bool,
@@ -10968,6 +10971,10 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Latest presented frame rate in tenths of FPS (e.g. 145 = 14.5 FPS) for the
+/// in-game top-left FPS line in `menu.rs`.
+pub(super) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -11036,6 +11043,7 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        METER_FPS_TENTHS.store((fps * 10.0).round().clamp(0.0, u32::MAX as f64) as u32, Ordering::Relaxed);
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         if draws >= 800.0 {
@@ -11626,6 +11634,7 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11696,6 +11705,7 @@ impl Host {
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
             }
+            p.menu.frame();
             let presented = p.meter.record_present(p.hwnd, status);
             showing.end();
             if !presented { return None; }
@@ -11759,6 +11769,7 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,

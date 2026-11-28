@@ -1311,6 +1311,9 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             let mut down = scripted();
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
