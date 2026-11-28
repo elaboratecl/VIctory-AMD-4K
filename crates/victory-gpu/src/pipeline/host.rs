@@ -698,6 +698,9 @@ impl HostPipeline {
             params.extend(crate::launch::params());
             [first, first + 1, first + 2]
         });
+        // Its static samplers have their places in the driver's table first
+        // (`sampler_order`): the same in every run.
+        super::sampler_order::before(&host.device, &samplers);
         let made = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Err(e) if let Some([first, ..]) = launch_roots => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused with the launch stage's parameters: made without");

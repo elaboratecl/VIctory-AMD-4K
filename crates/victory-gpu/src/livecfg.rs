@@ -35,9 +35,10 @@ pub(crate) enum Key {
     FetchCheck = 16,
     CardSteps = 17,
     AmbientFloor = 18,
+    GpuProfile = 19,
 }
 
-const COUNT: usize = 19;
+const COUNT: usize = 20;
 const BIAS_ZERO: i64 = 1000;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
@@ -47,6 +48,9 @@ static LAST_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
 static EXTRA_SKIP_GEN: AtomicU64 = AtomicU64::new(0);
 static EXTRA_SKIP_SEQ: AtomicU64 = AtomicU64::new(0);
 static EXTRA_SKIP: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// Monotonic trigger for one-shot release GPU timestamp profiling (`gpu_profile = <frames>`).
+static GPU_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static GPU_PROFILE_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 fn config_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -80,6 +84,14 @@ pub(crate) fn get_exposure_bias_ev() -> Option<f32> {
 #[inline]
 pub(crate) fn extra_skip_gen() -> u64 {
     EXTRA_SKIP_GEN.load(Ordering::Relaxed)
+}
+
+/// Returns `(sequence, requested_frames)` for `gpu_profile` triggers.
+#[inline]
+pub(crate) fn gpu_profile_trigger() -> (u64, u64) {
+    let seq = GPU_PROFILE_SEQ.load(Ordering::Acquire);
+    let frames = GPU_PROFILE_FRAMES.load(Ordering::Relaxed);
+    (seq, frames)
 }
 
 pub(crate) fn matches_extra_skip<'a>(names: impl Iterator<Item = &'a str>) -> bool {
@@ -130,6 +142,7 @@ fn parse_key(name: &str) -> Option<(Key, bool)> {
         "relay_copy" | "VICTORY_RELAY_COPY" => Some((Key::RelayCopy, true)),
         "fetch_check" | "VICTORY_FETCH_CHECK" => Some((Key::FetchCheck, true)),
         "card_steps" | "VICTORY_CARD_STEPS" => Some((Key::CardSteps, false)),
+        "gpu_profile" | "VICTORY_GPU_PROFILE" => Some((Key::GpuProfile, false)),
         _ => None,
     }
 }
@@ -189,6 +202,14 @@ fn apply_text(text: &str) -> Vec<String> {
     }
     for (slot, val) in VALUES.iter().zip(parsed) {
         slot.store(val, Ordering::Relaxed);
+    }
+    let gp = parsed[Key::GpuProfile as usize];
+    if gp != UNSET && gp > 0 {
+        GPU_PROFILE_FRAMES.store(gp, Ordering::Relaxed);
+        GPU_PROFILE_SEQ.fetch_add(1, Ordering::Release);
+    } else if GPU_PROFILE_FRAMES.load(Ordering::Relaxed) != 0 {
+        GPU_PROFILE_FRAMES.store(0, Ordering::Relaxed);
+        GPU_PROFILE_SEQ.fetch_add(1, Ordering::Release);
     }
     {
         let mut guard = EXTRA_SKIP.write().unwrap_or_else(|e| e.into_inner());
@@ -281,5 +302,23 @@ mod tests {
         assert!(matches_patterns(&["PS_DeferredTextured_abc"], &all_except_ui));
         assert!(matches_patterns(&[], &all_except_ui));
         assert!(!matches_patterns(&["VS_UI", "PS_UI_Text"], &all_except_ui));
+    }
+
+    #[test]
+    fn gpu_profile_trigger_arms_and_disarms() {
+        apply_text("");
+        let (seq0, frames0) = gpu_profile_trigger();
+        assert_eq!(frames0, 0);
+
+        let summary = apply_text("gpu_profile = 10\n");
+        assert!(summary.iter().any(|s| s == "gpu_profile=10"));
+        let (seq1, frames1) = gpu_profile_trigger();
+        assert_eq!(seq1, seq0 + 1);
+        assert_eq!(frames1, 10);
+
+        apply_text("# gpu_profile = 10\n");
+        let (seq2, frames2) = gpu_profile_trigger();
+        assert_eq!(seq2, seq1 + 1);
+        assert_eq!(frames2, 0);
     }
 }

@@ -1471,6 +1471,13 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// Lightweight release GPU timestamp profiler (`gpu_profile` in `victory_live.cfg`),
+    /// allocated lazily only when armed.
+    prof_stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    prof_ops: Mutex<Vec<String>>,
+    prof_count: std::sync::atomic::AtomicU32,
+    prof_overflow: std::sync::atomic::AtomicU32,
+    prof_resolved: std::sync::atomic::AtomicU32,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -2384,13 +2391,18 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+    // 6-step parallel tree reduction (matching `host::torn::finish`), replacing
+    // a 63-iteration serial loop on thread 0 while 63 lanes idled.
+    [unroll]
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (thread < s) {
+            uint4 x = (parts[thread] ^ parts[thread + s]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = x.yzwx ^ (x >> 15);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (thread != 0u) return;
     h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
@@ -4158,6 +4170,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+pub(crate) mod gpu_prof;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -4324,6 +4337,7 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    list.collect_prof();
     use crate::land::{count, spent, stat};
     let started = std::time::Instant::now();
     // Textures shaders wrote that the title reads on the CPU
@@ -4616,6 +4630,11 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                prof_stamps: OnceLock::new(),
+                prof_ops: Mutex::default(),
+                prof_count: std::sync::atomic::AtomicU32::new(0),
+                prof_overflow: std::sync::atomic::AtomicU32::new(0),
+                prof_resolved: std::sync::atomic::AtomicU32::new(0),
             })
         }
     }
@@ -7177,6 +7196,132 @@ impl HostList {
             .as_ref()
     }
 
+    /// Lazily allocates this list's release GPU profiler timestamp heap + 64 KiB readback buffer.
+    fn prof_stamps_init(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
+        self.prof_stamps
+            .get_or_init(|| {
+                let device = &host()?.device;
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                let mut back: Option<ID3D12Resource> = None;
+                let readback = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(gpu_prof::PROF_STAMPS) * 8,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                // SAFETY: plain object creation on our live host device.
+                unsafe {
+                    device
+                        .CreateQueryHeap(
+                            &D3D12_QUERY_HEAP_DESC {
+                                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                                Count: gpu_prof::PROF_STAMPS,
+                                NodeMask: 0,
+                            },
+                            &mut heap,
+                        )
+                        .ok()?;
+                    device
+                        .CreateCommittedResource(
+                            &readback,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut back,
+                        )
+                        .ok()?;
+                }
+                Some((heap?, back?))
+            })
+            .as_ref()
+    }
+
+    /// Begins a release GPU timestamp span around one draw/dispatch (1 relaxed atomic load when off).
+    #[inline]
+    pub(crate) fn prof_span(&self, label: impl FnOnce() -> String) -> Option<gpu_prof::ProfGuard<'_>> {
+        if !gpu_prof::active() {
+            return None;
+        }
+        self.prof_span_slow(label)
+    }
+
+    #[cold]
+    fn prof_span_slow(&self, label: impl FnOnce() -> String) -> Option<gpu_prof::ProfGuard<'_>> {
+        let (heap, _) = self.prof_stamps_init()?;
+        let slot = {
+            let mut ops = self.prof_ops.lock().unwrap_or_else(|e| e.into_inner());
+            if ops.len() >= gpu_prof::PROF_SLOTS as usize {
+                self.prof_overflow.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let slot = ops.len() as u32;
+            ops.push(label());
+            self.prof_count.store(slot + 1, Ordering::Relaxed);
+            slot
+        };
+        // SAFETY: open command list and valid timestamp query heap owned by `self`.
+        unsafe {
+            self.list
+                .EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+        }
+        Some(gpu_prof::ProfGuard {
+            list: self,
+            heap,
+            end_idx: slot * 2 + 1,
+        })
+    }
+
+    /// Reads back resolved GPU profiler timestamps once this list's fence has completed.
+    fn collect_prof(&self) {
+        let n = self.prof_resolved.swap(0, Ordering::AcqRel) as usize;
+        if n == 0 {
+            return;
+        }
+        let Some((_, back)) = self.prof_stamps.get().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        let stamps_len = n * 2 + 1;
+        let mut data = std::ptr::null_mut();
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: stamps_len * 8,
+        };
+        // SAFETY: read-back buffer resolved by this list, whose GPU fence has completed.
+        let stamps = unsafe {
+            if back.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
+                return;
+            }
+            let s = std::slice::from_raw_parts(data.cast::<u64>(), stamps_len).to_vec();
+            back.Unmap(0, None);
+            s
+        };
+        let overflow = self.prof_overflow.swap(0, Ordering::Relaxed);
+        let ops = {
+            let mut guard = self.prof_ops.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        self.prof_count.store(0, Ordering::Relaxed);
+        let used = ops.len().min(n);
+        gpu_prof::record_list(&ops[..used], &stamps, gpu_prof::timestamp_freq(), overflow);
+    }
+
+    fn prof_reset(&self) {
+        self.prof_resolved.store(0, Ordering::Relaxed);
+        if self.prof_count.swap(0, Ordering::Relaxed) > 0 {
+            self.prof_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.prof_overflow.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// The noted commands that took longest on the GPU, longest first, as
     /// (milliseconds, text) (diagnostics, timing on, after the list ran).
     #[cfg(feature = "diagnostics")]
@@ -7211,12 +7356,7 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
-        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((scratch, _)) = scratch {
-            self.indirect_common(&scratch);
-        }
-        self.batches_common();
-        self.card_budget_out();
+        self.close_indirect_and_budget();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -7226,6 +7366,19 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        let prof_n = self.prof_count.load(Ordering::Relaxed);
+        if prof_n > 0
+            && let Some((heap, back)) = self.prof_stamps.get().and_then(|o| o.as_ref())
+        {
+            let end = prof_n * 2;
+            // SAFETY: an open list, our profiler timestamp heap and read-back buffer.
+            unsafe {
+                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, end);
+                self.list
+                    .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, end + 1, back, 0);
+            }
+            self.prof_resolved.store(prof_n, Ordering::Release);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -7276,6 +7429,7 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.prof_reset();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -7559,6 +7713,10 @@ impl HostList {
             })
             .collect();
         drop(twins);
+        if written.is_empty() {
+            return;
+        }
+        let _prof = self.prof_span(|| "<close:twins>".to_owned());
         for (depth, twin, copy) in &written {
             if *copy {
                 self.twin_copy(depth, twin, false);
@@ -7590,6 +7748,10 @@ impl HostList {
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
+        if wanted.is_empty() {
+            return;
+        }
+        let _prof = self.prof_span(|| "<close:texback>".to_owned());
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
             if let Some(back) = crate::texback::record(&self.list, target) {
@@ -8166,32 +8328,102 @@ impl HostList {
         }
     }
 
-    /// Before the list closes, if this recording charged the card's copy
-    /// of the budget: its notes on mesh records go to the mapped words
-    /// (read at the next submission), and it goes back to common.
-    fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+    /// Fuses `indirect_common`, `batches_common`, and `card_budget_out` into a
+    /// single `ResourceBarrier` call at `HostList::close()`. Samples the 16-byte
+    /// PCIe diagnostic readback (`MESH_GROUPS` / `BUDGET_NOTES`) every 32nd list
+    /// (~3x/frame at 88 lists/frame; `VICTORY_BUDGET_READBACK=1` reads back every
+    /// list) so 97% of lists avoid the extra `UAV -> COPY_SOURCE -> Copy -> COMMON`
+    /// stall.
+    fn close_indirect_and_budget(&self) {
+        static BUDGET_SAMPLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static READBACK_ALL: OnceLock<bool> = OnceLock::new();
+        let readback_all = cfg!(test)
+            || *READBACK_ALL.get_or_init(|| {
+                std::env::var_os("VICTORY_BUDGET_READBACK").is_some_and(|v| v == "1")
+            });
+
+        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let scratch_needs = if let Some((ref s, _)) = scratch {
+            let mut deferred = self.deferred();
+            if deferred.indirect_readable == s.as_raw() as usize {
+                deferred.indirect_readable = 0;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let batch_bufs: Vec<ID3D12Resource> = {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+            args.0[..used].to_vec()
+        };
+
+        let budget_zeroed = self.deferred().budget_zeroed;
+        let budget_pair = if budget_zeroed {
+            match (self.card_budget.get(), self.budget.get()) {
+                (Some(Some(card)), Some(Some((mapped, _)))) => Some((card, mapped)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if !scratch_needs && batch_bufs.is_empty() && budget_pair.is_none() {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
-            return;
-        };
-        // SAFETY: an open list; both buffers are the list's own. The
-        // mapped one is promoted from common to the copy destination.
-        unsafe {
-            self.list.ResourceBarrier(&[transition(
+
+        let _prof = self.prof_span(|| "<close:barriers_budget>".to_owned());
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+            Vec::with_capacity(usize::from(scratch_needs) + batch_bufs.len() + 1);
+        if scratch_needs
+            && let Some((ref s, _)) = scratch
+        {
+            barriers.push(transition(
+                s,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COMMON,
+            ));
+        }
+        for b in &batch_bufs {
+            barriers.push(transition(
+                b,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COMMON,
+            ));
+        }
+        let sample_copy = budget_pair.filter(|_| {
+            readback_all || (BUDGET_SAMPLE.fetch_add(1, Ordering::Relaxed) & 31) == 0
+        });
+        if let Some((card, _)) = sample_copy {
+            barriers.push(transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            self.list.ResourceBarrier(&[transition(
+            ));
+        } else if let Some((card, _)) = budget_pair {
+            barriers.push(transition(
                 card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            ));
+        }
+
+        // SAFETY: an open list; all resources in `barriers` live on our stack or in `self`.
+        unsafe {
+            if !barriers.is_empty() {
+                self.list.ResourceBarrier(&barriers);
+            }
+            if let Some((card, mapped)) = sample_copy {
+                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
         }
     }
 
@@ -8246,7 +8478,8 @@ impl HostList {
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
-    /// back to the common state, where the next recording expects them.
+    /// back to the common state (superseded by `close_indirect_and_budget`).
+    #[allow(dead_code)]
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
@@ -10909,6 +11142,7 @@ impl Host {
             let presented = p.meter.record_present(p.hwnd, status);
             showing.end();
             if !presented { return None; }
+            gpu_prof::on_present();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

@@ -3136,8 +3136,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let _prof = list.prof_span(|| format!("CS:{}", p.name));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        drop(_prof);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3287,6 +3289,13 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
         })
+    }
+
+    fn prof_label(&self, tag: &str) -> String {
+        match crate::pipeline::host_pipeline(self.pipeline as This) {
+            Some(p) => format!("{tag}:{}", p.name),
+            None => format!("{tag}:<unknown>"),
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3569,6 +3578,7 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     let count = x.min(65_535);
+                    let _prof = list.prof_span(|| self.prof_label("MS"));
                     match launch {
                         Some(launch) if crate::launch::now() => {
                             crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(count));
@@ -3588,6 +3598,7 @@ impl State {
                         // SAFETY: an open list with everything set.
                         None => unsafe { l6.DispatchMesh(count, 1, 1) },
                     }
+                    drop(_prof);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4103,11 +4114,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let _prof = list.prof_span(|| self.prof_label("DR"));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            drop(_prof);
             let pipe = crate::pipeline::host_pipeline(self.pipeline as This);
             if self.after_exposure(list, pipe) {
                 self.host_pipeline = 0;
@@ -4217,11 +4230,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let _prof = list.prof_span(|| self.prof_label("IX"));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            drop(_prof);
             let pipe = crate::pipeline::host_pipeline(self.pipeline as This);
             if self.after_exposure(list, pipe) {
                 self.host_pipeline = 0;
@@ -4555,7 +4570,9 @@ impl State {
             let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
             list.keep(&args.buffer);
             self.mesh_scissor(list, true);
+            let _prof = list.prof_span(|| format!("IN-MS:{}", p.name));
             let launched = crate::launch::record(list, launch.roots, crate::launch::Launch::Record(record));
+            drop(_prof);
             self.drew(Some(p));
             self.mesh_scissor(list, false);
             if !launched {
@@ -4701,6 +4718,16 @@ impl State {
             }
             self.mesh_scissor(list, true);
         }
+        let _prof = list.prof_span(|| {
+            let tag = match kind {
+                DISPATCH => "IN-CS",
+                MESH => "IN-MS",
+                DRAW => "IN-DR",
+                INDEXED => "IN-IX",
+                _ => "IN",
+            };
+            format!("{tag}:{}", p.name)
+        });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -4713,6 +4740,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        drop(_prof);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
