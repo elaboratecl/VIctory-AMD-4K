@@ -338,6 +338,11 @@ $envMap = [ordered]@{
     VICTORY_SLOT_EVICT             = '1'
     VICTORY_ALLOCATOR_TRIM         = '1'
     VICTORY_ALLOCATOR_TRIM_MS      = '5000'
+    VICTORY_PIPELINE_WORKERS       = '4'
+    VICTORY_PIPELINE_LOWEST        = '0'
+    VICTORY_PIPELINE_LOW_MEMORY    = '1'
+    VICTORY_LIBRARY_STORE_LATER    = '1'
+    VICTORY_BURY_LAG               = '8'
     VICTORY_LIVE_CONFIG            = (Join-Path $repo 'victory_live.cfg')
     VICTORY_MENU_FILE              = $settingsPath
     VICTORY_MENU_PLAY              = (Join-Path $repo 'Play-AMD.cmd')
@@ -370,6 +375,8 @@ Write-Host '====================================================================
 Write-Host "  VIctory-AMD  |  $what"
 Write-Host "  GPU: $gpuName  |  CPU: $cpus threads (wide=$wideThreads, land=$landThreads)  |  RAM: $ramGb GB"
 Write-Host '  In-game: F1 = Settings Menu (Save & Restart)   F8/MMB = Mouse Cam'
+$logFile = $envMap['VICTORY_LOG_FILE']
+Write-Host "  Live log: $logFile"
 Write-Host '===================================================================='
 
 if ($menu.VICTORY_MENU_HIGH_PRIO -eq '1') {
@@ -386,7 +393,9 @@ if ($menu.VICTORY_MENU_HIGH_PRIO -eq '1') {
 
 Push-Location $repo
 try {
-    & $victory run $gameExe --console $consoleArg --execute
+    # Redirect stdout/stderr to victory_live.log via cmd.exe (avoids PowerShell
+    # pipeline overhead and slow synchronous Windows console writes).
+    & cmd.exe /d /c "`"$victory`" run `"$gameExe`" --console $consoleArg --execute > `"$logFile`" 2>&1"
     exit $LASTEXITCODE
 } finally {
     Pop-Location
