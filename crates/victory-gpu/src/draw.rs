@@ -1353,7 +1353,7 @@ impl State {
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
-            list.list.OMSetRenderTargets(
+            list.list.raw().OMSetRenderTargets(
                 rtvs.len() as u32,
                 (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
                 false,
@@ -2122,14 +2122,13 @@ impl State {
             ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            let gpu = base + ((s.gpu(a) - base) & !15);
+            let gpu = s.gpu(a) & !15;
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
+                    list.list.raw().SetComputeRootUnorderedAccessView(param, gpu);
                 } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+                    list.list.raw().SetGraphicsRootUnorderedAccessView(param, gpu);
                 }
             }
             return true;
@@ -2152,9 +2151,7 @@ impl State {
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
@@ -2178,9 +2175,9 @@ impl State {
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
+                list.list.raw().SetComputeRootDescriptorTable(param, handle);
             } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
             }
         }
         true
@@ -2259,9 +2256,9 @@ impl State {
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
+                list.list.raw().SetComputeRootDescriptorTable(param, handle);
             } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
             }
         }
         true
@@ -3270,7 +3267,7 @@ impl State {
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
-                unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                unsafe { list.list.raw().SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
         let _prof = list.prof_span(|| format!("CS:{}", p.name));
@@ -3725,7 +3722,8 @@ impl State {
                                 // SAFETY: an open list and a live pipeline of
                                 // the same root signature; everything set.
                                 unsafe {
-                                    list.list.SetPipelineState(plain);
+                                    list.list.raw().SetPipelineState(plain);
+                                    list.list.flush_if_needed();
                                     l6.DispatchMesh(count, 1, 1);
                                 }
                                 self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
@@ -3733,7 +3731,10 @@ impl State {
                             }
                         }
                         // SAFETY: an open list with everything set.
-                        None => unsafe { l6.DispatchMesh(count, 1, 1) },
+                        None => {
+                            list.list.flush_if_needed();
+                            unsafe { l6.DispatchMesh(count, 1, 1) }
+                        }
                     }
                     drop(_prof);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -4443,7 +4444,7 @@ impl State {
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            unsafe { list.list.raw().IASetVertexBuffers(slot, Some(&[view])) };
         }
         true
     }
@@ -4804,8 +4805,7 @@ impl State {
             list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false));
             #[cfg(feature = "diagnostics")]
             list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
-            // SAFETY: a live buffer.
-            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            let record = args.gpu(arguments);
             list.keep(&args.buffer);
             self.mesh_scissor(list, true);
             let _prof = list.prof_span(|| format!("IN-MS:{}", p.name));
@@ -4957,7 +4957,7 @@ impl State {
                     return false;
                 };
                 // SAFETY: an open list and a live pipeline of the same root signature.
-                unsafe { list.list.SetPipelineState(plain) };
+                unsafe { list.list.raw().SetPipelineState(plain) };
                 self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
                 list.keep(plain);
             }
@@ -5496,24 +5496,24 @@ const QUAD_STRIP: u32 = 20;
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    unsafe { list.list.raw().RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    unsafe { list.list.raw().RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    unsafe { list.list.raw().OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    unsafe { list.list.raw().OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -5522,7 +5522,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
+        && let Ok(l1) = list.list.raw().cast::<ID3D12GraphicsCommandList1>()
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };

@@ -52,7 +52,11 @@ pub(crate) fn on() -> bool {
 /// Barriers held. Their resources are borrowed: the list's states hold the
 /// textures (`HostList::transition`), and the title's barriers name what
 /// the title keeps alive until the list has run.
-struct Held(Vec<D3D12_RESOURCE_BARRIER>);
+struct Held {
+    legacy: Vec<D3D12_RESOURCE_BARRIER>,
+    global: Option<[u32; 4]>,
+    has_uav: bool,
+}
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
@@ -71,11 +75,40 @@ pub(crate) struct Rec {
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
-        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self {
+            list,
+            list7,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held {
+                legacy: Vec::new(),
+                global: None,
+                has_uav: false,
+            }),
+        }
     }
 
-    /// Emits a scoped D3D12 Enhanced Global Barrier via `ID3D12GraphicsCommandList7::Barrier`,
-    /// flushing any held legacy barriers first to preserve exact ordering.
+    /// Raw command list handle WITHOUT flushing pending barriers.
+    /// ONLY use for pure state-setting calls (`SetPipelineState`, `Set*Root*`,
+    /// `IASet*`, `OMSet*`, `RSSet*`, `SetDescriptorHeaps`, `SetMarker`) that do
+    /// not read or write GPU memory. Every GPU execution call (`Draw*`,
+    /// `Dispatch*`, `ExecuteIndirect`, `Copy*`, `Clear*`, `Resolve*`, `Close`)
+    /// MUST go through `Deref` or call [`Rec::flush_if_needed`] first.
+    #[inline]
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
+    /// Flushes any held legacy/enhanced barriers if present (used before direct
+    /// `ID3D12GraphicsCommandList6::DispatchMesh` calls that bypass `Deref`).
+    #[inline]
+    pub(crate) fn flush_if_needed(&self) {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+    }
+
+    /// Emits (or holds and OR-merges when `VICTORY_JOIN_BARRIERS=1`) a scoped
+    /// D3D12 Enhanced Global Barrier via `ID3D12GraphicsCommandList7::Barrier`.
     /// Returns `false` if Enhanced Barriers are unavailable on this device/list.
     ///
     /// # Safety
@@ -93,25 +126,21 @@ impl Rec {
         let Some(list7) = self.list7.as_ref() else {
             return false;
         };
-        if self.any.load(Relaxed) {
-            self.flush();
+        if !on() {
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            // SAFETY: open DIRECT list and valid Enhanced Barrier masks.
+            unsafe { emit_global(list7, [sync_before, sync_after, access_before, access_after]) };
+            return true;
         }
-        let barrier = [D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC(sync_before as i32),
-            SyncAfter: D3D12_BARRIER_SYNC(sync_after as i32),
-            AccessBefore: D3D12_BARRIER_ACCESS(access_before as i32),
-            AccessAfter: D3D12_BARRIER_ACCESS(access_after as i32),
-        }];
-        // SAFETY: open DIRECT list, `barrier` lives through the call.
-        unsafe {
-            list7.Barrier(&[D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pGlobalBarriers: barrier.as_ptr(),
-                },
-            }]);
-        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        STATS[0].fetch_add(1, Relaxed);
+        held.global = Some(match held.global {
+            Some([sb, sa, ab, aa]) => [sb | sync_before, sa | sync_after, ab | access_before, aa | access_after],
+            None => [sync_before, sync_after, access_before, access_after],
+        });
+        self.any.store(true, Relaxed);
         true
     }
 
@@ -133,34 +162,96 @@ impl Rec {
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        // Preserve exact ordering if an Enhanced Global Barrier was queued ahead
+        // of these legacy barriers (flush what came before first).
+        if held.global.is_some() {
+            // SAFETY: as in `flush`.
+            unsafe { self.flush_locked(&mut held) };
+        }
         // A resource whose state changes again: what is held goes first, so
         // that no call holds two changes of one resource.
-        if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
+        if barriers.iter().filter_map(named).any(|r| held.legacy.iter().filter_map(named).any(|h| h == r)) {
             // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.0) };
-            held.0.clear();
+            unsafe { self.list.ResourceBarrier(&held.legacy) };
+            held.legacy.clear();
+            held.has_uav = false;
             STATS[1].fetch_add(1, Relaxed);
         }
-        // SAFETY: a plain copy of the descriptions; nothing is released
-        // through them (their pointers are borrowed, `ManuallyDrop`).
-        held.0.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        for b in barriers {
+            // Deduplicate consecutive global UAV_BARRIER(NULL) entries while held.
+            if is_global_uav(b) {
+                if held.has_uav {
+                    continue;
+                }
+                held.has_uav = true;
+            }
+            // SAFETY: a plain copy of the descriptions; nothing is released
+            // through them (their pointers are borrowed, `ManuallyDrop`).
+            held.legacy.push(unsafe { std::ptr::read(b) });
+        }
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(true, Relaxed);
+        if !held.legacy.is_empty() || held.global.is_some() {
+            self.any.store(true, Relaxed);
+        }
+    }
+
+    /// Flushes `held` while `self.held` is locked.
+    unsafe fn flush_locked(&self, held: &mut Held) {
+        if !held.legacy.is_empty() {
+            // SAFETY: the barriers were asked for on this open list, in order;
+            // their resources are alive (`Held`).
+            unsafe { self.list.ResourceBarrier(&held.legacy) };
+            held.legacy.clear();
+            held.has_uav = false;
+            STATS[1].fetch_add(1, Relaxed);
+        }
+        if let Some(g) = held.global.take()
+            && let Some(list7) = self.list7.as_ref()
+        {
+            // SAFETY: open DIRECT list and valid coalesced Enhanced Barrier masks.
+            unsafe { emit_global(list7, g) };
+            STATS[1].fetch_add(1, Relaxed);
+        }
     }
 
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
-        if held.0.is_empty() {
+        if held.legacy.is_empty() && held.global.is_none() {
             return;
         }
-        // SAFETY: the barriers were asked for on this open list, in order;
-        // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.0) };
-        held.0.clear();
-        STATS[1].fetch_add(1, Relaxed);
+        // SAFETY: open list, live resources.
+        unsafe { self.flush_locked(&mut held) };
     }
+}
+
+unsafe fn emit_global(list7: &ID3D12GraphicsCommandList7, [sb, sa, ab, aa]: [u32; 4]) {
+    let barrier = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+        SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+    }];
+    // SAFETY: open DIRECT list, `barrier` lives through the call.
+    unsafe {
+        list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: barrier.as_ptr(),
+            },
+        }]);
+    }
+}
+
+#[inline]
+fn is_global_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    if b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV {
+        return false;
+    }
+    // SAFETY: `Type == UAV` selects the `UAV` union arm.
+    unsafe { b.Anonymous.UAV.pResource.as_ref().is_none() }
 }
 
 /// The resource a state change or aliasing names (its interface pointer).

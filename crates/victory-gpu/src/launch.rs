@@ -166,9 +166,10 @@ pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
     // SAFETY: an open list with the mesh pipeline and its root signature
     // set; the record and the budget are live buffers the list keeps.
     unsafe {
-        list.list.SetGraphicsRoot32BitConstant(roots[0], direct, 0);
-        list.list.SetGraphicsRootShaderResourceView(roots[1], record);
-        list.list.SetGraphicsRootUnorderedAccessView(roots[2], budget);
+        list.list.raw().SetGraphicsRoot32BitConstant(roots[0], direct, 0);
+        list.list.raw().SetGraphicsRootShaderResourceView(roots[1], record);
+        list.list.raw().SetGraphicsRootUnorderedAccessView(roots[2], budget);
+        list.list.flush_if_needed();
         l6.DispatchMesh(1, 1, 1);
     }
     note_launched(matches!(what, Launch::Direct(_)));
