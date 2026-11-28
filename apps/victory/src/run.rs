@@ -66,7 +66,7 @@ pub fn run(
     }
 
     // Series X 1440p output (with selectable 1440/1080/900/720 scene height) or
-    // Series S custom temporal scene height (1080/900/626/540 -> 1080p output):
+    // Series S temporal scene height (1080/900/720/626/540 -> 1080p via renderer 6):
     // each patched image gets its own cache folder beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let scene_height_env: Option<u32> = std::env::var("VICTORY_SCENE_HEIGHT")
@@ -79,7 +79,6 @@ pub fn run(
             std::env::var("VICTORY_SERIES_S_HEIGHT")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&h| h != 720)
         })
         .flatten();
     let images = if native_1440p {

@@ -318,26 +318,42 @@ $envMap = [ordered]@{
     VICTORY_MOUSE_CAMERA           = $menu.VICTORY_MOUSE_CAMERA
     VICTORY_MOUSE_SENS             = '1.0'
     VICTORY_WINDOW_BUDGET_MB       = '384'
-    VICTORY_WINDOW_CARD_MB         = '0'
-    VICTORY_WINDOW_RAM_ONLY        = '1'
-    VICTORY_CARD_BUFFERS_MB        = '1024'
-    VICTORY_CARD_BUFFERS_MIN_MB    = '4'
-    VICTORY_TEXTURE_POOL           = '1'
-    VICTORY_POOL_GATE              = '1'
-    VICTORY_POOL_MIN_MB            = '2048'
-    VICTORY_POOL_SMALL             = '0'
-    VICTORY_TEXTURE_ROOM_PERCENT   = $menu.VICTORY_TEXTURE_ROOM_PERCENT
-    VICTORY_TEXTURE_SWEEP_VRAM_PCT = '86'
-    VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1024'
-    VICTORY_TEXTURE_AWAY_MS        = '500'
-    VICTORY_TEXTURE_STAGE_MS       = '120'
-    VICTORY_TEXTURE_CATCHUP        = '1'
-    VICTORY_SHOW_AFTER             = '1'
-    VICTORY_SHOW_NEW_LATER         = '1'
-    VICTORY_TEXTURE_NO_WAIT        = '1'
-    VICTORY_SLOT_EVICT             = '1'
+    VICTORY_WINDOW_KB              = '512'
+    VICTORY_WINDOW_TAILS           = '1'
+    VICTORY_KEEP_FREED             = '0'
     VICTORY_ALLOCATOR_TRIM         = '1'
-    VICTORY_ALLOCATOR_TRIM_MS      = '5000'
+    VICTORY_ALLOCATOR_TRIM_S       = '120'
+    VICTORY_BUDGET_PACK            = '1'
+    VICTORY_LIST_POOL_IDLE_S       = '30'
+    VICTORY_MEMORY_CARD_MB         = '3072'
+    VICTORY_CARD_BUFFERS_MIN_KB    = '64'
+    VICTORY_CARD_BUFFERS_MB        = '1024'
+    VICTORY_CARD_ROOM_FOR_TARGETS_MB = '512'
+    VICTORY_TEXTURE_ROOM_PERCENT   = $menu.VICTORY_TEXTURE_ROOM_PERCENT
+    VICTORY_TEXTURE_AWAY_MS        = '500'
+    VICTORY_CARD_HASH_LEN          = '1'
+    VICTORY_WINDOWS_BAR_MB         = '1024'
+    VICTORY_TEXTURE_POOL           = '1'
+    VICTORY_RIPE_BLOCKS            = '6'
+    VICTORY_STAGING_POOL_BLOCKS    = '4'
+    VICTORY_STAGING_POOL           = '1'
+    VICTORY_STAGING_POOL_MB        = '32'
+    VICTORY_UPLOAD_AHEAD           = '1'
+    VICTORY_SHOW_AFTER             = '1'
+    VICTORY_LEVELS_ON_DEMAND       = '0'
+    VICTORY_HELD_LEVELS            = '1'
+    VICTORY_TEXTURE_NO_WAIT        = '0'
+    VICTORY_TEXTURE_STAGE_MB       = '160'
+    VICTORY_TEXTURE_STAGE_MS       = '120'
+    VICTORY_TEXTURE_LOOK_MS        = '150'
+    VICTORY_EARLY_TEXTURES_MS      = '24'
+    VICTORY_TEXTURE_CATCHUP        = '1'
+    VICTORY_TEXTURE_STORE          = (Join-Path $env:LOCALAPPDATA 'victory\cache\textures')
+    VICTORY_TEXTURE_STORE_RAM_MB   = '64'
+    VICTORY_TEXTURE_STORE_MAX_MB   = '24576'
+    VICTORY_GPU_DETILE             = '0'
+    VICTORY_PAGE_WRITES            = '1'
+    VICTORY_PIPELINE_WAIT_MS       = '200'
     VICTORY_PIPELINE_WORKERS       = '4'
     VICTORY_PIPELINE_LOWEST        = '0'
     VICTORY_PIPELINE_LOW_MEMORY    = '1'
@@ -353,10 +369,10 @@ $envMap = [ordered]@{
 # Console + Resolution mapping
 $consoleArg = if ($seriesS) { 'series-s' } else { 'series-x' }
 if ($seriesS) {
-    $sHeight = $menu.VICTORY_MENU_S_RES
-    if ($sHeight -and $sHeight -ne '720') {
-        $envMap['VICTORY_SERIES_S_HEIGHT'] = $sHeight
-    }
+    # Always route Series S through GTA 6's CS_TAA2_Resolve (renderer 6) rather
+    # than Xbox FSR 4 (renderer 7, whose ACO shaders fail 0x80004001 and ghost).
+    $sHeight = if ($menu.VICTORY_MENU_S_RES) { $menu.VICTORY_MENU_S_RES } else { '720' }
+    $envMap['VICTORY_SERIES_S_HEIGHT'] = $sHeight
 } else {
     switch ($menu.VICTORY_MENU_RES) {
         '1440'       { $envMap['VICTORY_NATIVE_1440P'] = '1'; $envMap['VICTORY_SCENE_HEIGHT'] = '1440' }

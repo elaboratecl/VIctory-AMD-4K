@@ -94,10 +94,11 @@ pub(super) fn prepare(image: &mut PreparedImage, scene_height: u32) -> Result<(u
     Ok((render_width, render_height))
 }
 
-/// Patches `image` for custom Series S internal scene heights (`1080`, `900`,
+/// Patches `image` for Series S internal scene heights (`1080`, `900`, `720`,
 /// `626`, or `540` scaled to 1920x1080 SDR): routes Series S through renderer 6
-/// (the title's own `CS_TAA2_Resolve` temporal upscaler, avoiding FidelityFX's
-/// `0xc0000094` divide-by-zero below 720p) and sets `TEMPORAL_SCALE`.
+/// (the title's own `CS_TAA2_Resolve` temporal upscaler, avoiding Xbox FSR 4's
+/// `FFX_FSR4_PASS_*` NewBE fallback ghosting at 720p and its `0xc0000094`
+/// divide-by-zero below 720p) and sets `TEMPORAL_SCALE`.
 pub(super) fn prepare_series_s(image: &mut PreparedImage, scene_height: u32) -> Result<(u32, u32)> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
@@ -106,9 +107,10 @@ pub(super) fn prepare_series_s(image: &mut PreparedImage, scene_height: u32) -> 
     let (render_width, render_height) = match scene_height {
         1080 => (1920, 1080),
         900 => (1600, 900),
+        720 => (1280, 720),
         626 => (1113, 626),
         540 => (960, 540),
-        other => anyhow::bail!("unsupported Series S scene height {other} (expected 1080, 900, 626 or 540; 720 is stock)"),
+        other => anyhow::bail!("unsupported Series S scene height {other} (expected 1080, 900, 720, 626 or 540)"),
     };
     let sel = field::<8>(image, RENDERER_SELECTION)?;
     ensure!(same_hash(&sel[..], STOCK_RENDERER_SELECTION_HASH), "unexpected renderer selection bytes");
@@ -158,7 +160,7 @@ mod tests {
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare(&mut image, h).is_err());
         }
-        for (h, scene) in [(1080, (1920, 1080)), (900, (1600, 900)), (626, (1113, 626)), (540, (960, 540))] {
+        for (h, scene) in [(1080, (1920, 1080)), (900, (1600, 900)), (720, (1280, 720)), (626, (1113, 626)), (540, (960, 540))] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             assert_eq!(prepare_series_s(&mut image, h).unwrap(), scene);
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
