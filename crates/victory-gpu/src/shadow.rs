@@ -545,27 +545,19 @@ impl<T> SparePool<T> {
     fn trim_to(&mut self, limit: u64) -> u64 {
         let mut evicted = 0u64;
         while self.bytes > limit {
-            // Trim proportionally from the bucket holding the most bytes (preferring
-            // buckets with >1 spare so every active size class keeps a warm spare
-            // instead of 64 KiB bursts evicting all 128 KiB-1 MiB buckets).
-            let victim = self
-                .buckets
-                .iter()
-                .filter(|(_, v)| v.len() > 1)
-                .max_by_key(|&(&sz, v)| (sz.saturating_mul(v.len() as u64), sz))
-                .or_else(|| self.buckets.iter().next_back())
-                .map(|(&sz, _)| sz);
-            let Some(victim) = victim else {
+            // Always evict largest buckets first so hot 64 KiB `exact` buffers
+            // (99.84% of all misses) are never trimmed by rare larger allocations.
+            let Some((&largest, _)) = self.buckets.iter().next_back() else {
                 self.bytes = 0;
                 break;
             };
-            if let Some(bucket) = self.buckets.get_mut(&victim) {
+            if let Some(bucket) = self.buckets.get_mut(&largest) {
                 if bucket.pop().is_some() {
-                    self.bytes = self.bytes.saturating_sub(victim);
+                    self.bytes = self.bytes.saturating_sub(largest);
                     evicted += 1;
                 }
                 if bucket.is_empty() {
-                    self.buckets.remove(&victim);
+                    self.buckets.remove(&largest);
                 }
             }
         }
@@ -582,6 +574,10 @@ static POOL_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static POOL_MISS_SIZE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// `SPARE_SHARED` drop/trim lifecycle counters: `[returned, skipped_refcount_gt1, trimmed]`.
 static POOL_DROP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Cap individual buffers parked in `SPARE_SHARED` at 1 MiB so rare multi-MB
+/// windows/shadows never hog pool capacity and evict hot 64 KiB `exact` spares.
+const MAX_SPARE_SHARED_ITEM: u64 = 1 << 20;
 
 #[inline]
 fn note_shared_miss(size: u64) {
@@ -605,11 +601,11 @@ fn shared_pool_limit() -> u64 {
     if !shadow_pool_on() {
         0
     } else if crate::residency::critical_commit() {
-        24 << 20
+        32 << 20
     } else if crate::residency::pressured() {
-        64 << 20
+        96 << 20
     } else if crate::residency::limited_host_ram() {
-        80 << 20
+        96 << 20
     } else {
         128 << 20
     }
@@ -673,7 +669,7 @@ fn take_shared_buffer_exact(
 
 fn give_shared_buffer(size: u64, buffer: ID3D12Resource, data: *mut u8) {
     let limit = shared_pool_limit();
-    if limit == 0 || data.is_null() {
+    if limit == 0 || size > MAX_SPARE_SHARED_ITEM || data.is_null() {
         return;
     }
     POOL_DROP_STATS[0].fetch_add(1, Ordering::Relaxed);
