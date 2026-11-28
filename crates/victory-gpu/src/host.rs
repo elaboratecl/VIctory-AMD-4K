@@ -4662,7 +4662,60 @@ pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod upcheck;
+#[cfg(not(any(test, feature = "diagnostics")))]
+pub(crate) mod upcheck {
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+
+    use super::{Host, HostList};
+    use crate::shadow::Shadow;
+
+    pub(super) struct Looks;
+
+    impl Looks {
+        #[inline(always)]
+        pub(super) fn hold(&self, _shadow: &Shadow) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(super) fn read(self) {}
+    }
+
+    #[inline(always)]
+    pub(crate) fn on() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn note(_copy: u64, _at: usize, _was: &[u8], _new: &[u8]) {}
+
+    #[inline(always)]
+    pub(super) fn record(
+        _host: &Host,
+        _list: &ID3D12GraphicsCommandList,
+        _dirty: &[(Arc<Shadow>, Vec<(usize, usize)>)],
+    ) -> Option<Looks> {
+        None
+    }
+
+    #[inline(always)]
+    pub(super) fn declared(_copy: u64, _from: usize, _to: usize) {}
+
+    #[inline(always)]
+    pub(super) fn fetched(_copy: u64, _at: usize) {}
+
+    #[inline(always)]
+    pub(super) fn reads(_runs: &[&HostList]) {}
+
+    #[inline(always)]
+    pub(super) fn order(_runs: &[&HostList]) {}
+
+    #[inline(always)]
+    pub(super) fn at_rest(_host: &Host) {}
+}
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -9112,23 +9165,6 @@ impl HostList {
         Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
     }
 
-    /// Before the list closes: the scratch buffers of the batched clamps go
-    /// back to the common state (superseded by `close_indirect_and_budget`).
-    #[allow(dead_code)]
-    fn batches_common(&self) {
-        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
-            .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
-            .collect();
-        if !barriers.is_empty() {
-            // SAFETY: an open list and live buffers this recording left in
-            // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
-        }
-    }
-
     /// Moves `scratch` back to the common state if a clamp left it readable
     /// as indirect arguments ([`HostList::indirect_readable`]): where the
     /// list's first clamp expects it. Done before the list closes and before
@@ -11568,14 +11604,6 @@ mod present_status_tests {
 }
 
 impl Host {
-    /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    #[allow(dead_code)]
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
-    }
-
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
     /// over it (Series S two-plane presentation), and returns them to their states.
     pub(crate) fn present_planes(

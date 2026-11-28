@@ -95,7 +95,7 @@ fn has_growth_reserve_for(commit: u64, bake: bool, small_ram: bool) -> bool {
     commit >= floor
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn has_growth_reserve(commit: u64, bake: bool) -> bool {
     has_growth_reserve_for(commit, bake, false)
 }
@@ -158,7 +158,7 @@ fn next_pressure_for(was: bool, total_phys: u64, physical: u64, commit: u64) -> 
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     next_pressure_for(was, 32 * GIB, physical, commit)
 }

@@ -3042,19 +3042,6 @@ impl HostHeap {
         }
     }
 
-    /// Makes slot `index` (a dynamic one) from `view`; a null view if the
-    /// host cannot.
-    #[allow(dead_code)]
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
-        self.put(index);
-        self.twin_made(index, kept.is_some() && twinned(view));
-        self.keep(index, kept.flatten());
-    }
-
     /// Like [`HostHeap::make_at`], holding dynamic-slot resources on `list`.
     pub(crate) fn make_at_for(&self, list: &crate::host::HostList, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
@@ -3352,7 +3339,7 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         self.raw_at_inner(None, index, buffer, offset, len);
     }
