@@ -5954,10 +5954,9 @@ pub(crate) fn buffers_removed() -> u64 {
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
-/// Range-level answers (full 4 MiB loose windows with no overlapping title buffers,
-/// or non-overlapping registered title buffers) so thousands of distinct offsets in
-/// the same buffer/window hit L1 without `BUFFERS.read()`/`LOOSE.read()`/`BTreeMap`.
-const FOUND_RANGES_LEN: usize = 32;
+/// O(1) direct-mapped 4 MiB cell cache for non-overlapping loose windows and
+/// buffers contained in a single cell (zero linear scan on miss).
+const FOUND_CELLS_LEN: usize = 64;
 
 /// An ask (address, bytes, any), the count of changes it was answered at, and the
 /// answer.
@@ -5969,9 +5968,8 @@ thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`] and [`LOOSE`], by a hash of the
     /// ask: the same buffers and windows are asked about draw after draw across recording threads.
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
-    static FOUND_RANGES: std::cell::RefCell<[FoundRange; FOUND_RANGES_LEN]> =
-        const { std::cell::RefCell::new([const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_RANGES_LEN]) };
-    static FOUND_RANGE_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOUND_CELLS: std::cell::RefCell<[FoundRange; FOUND_CELLS_LEN]> =
+        const { std::cell::RefCell::new([const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_CELLS_LEN]) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5982,6 +5980,12 @@ fn quick_find() -> bool {
 fn found_at(address: u64, len: u64, any: bool) -> usize {
     let h = (address ^ len.rotate_left(32) ^ u64::from(any)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     ((h >> 52) as usize) & (FOUND_MOST - 1)
+}
+
+#[inline]
+fn found_cell_at(address: u64) -> usize {
+    let cell = address / WINDOW;
+    ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
 }
 
 #[inline]
@@ -6019,14 +6023,13 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 return None;
             }
             let end = address.checked_add(len.max(1))?;
-            FOUND_RANGES.with(|r| {
+            let idx = found_cell_at(address);
+            FOUND_CELLS.with(|r| {
                 let r = r.borrow();
-                for (start, r_end, at, weak) in r.iter() {
-                    if *at == changed && address >= *start && end <= *r_end {
-                        return weak.upgrade();
-                    }
-                }
-                None
+                let (start, r_end, at, weak) = &r[idx];
+                (*at == changed && address >= *start && end <= *r_end)
+                    .then(|| weak.upgrade())
+                    .flatten()
             })?
         }
     };
@@ -6051,24 +6054,19 @@ fn remember(address: u64, len: u64, any: bool, changed: u64, shadow: &Arc<Shadow
     });
 }
 
-/// Remembers a whole non-overlapping `[start, end)` range (`BUFFERS` entry with no
-/// inner buffers, or a full `WINDOW` cell with no overlapping `BUFFERS` entry).
+/// Remembers a whole non-overlapping `[start, end)` range in O(1) cell cache.
 fn remember_range(start: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
-    FOUND_RANGES.with(|r| {
+    let first_cell = start / WINDOW;
+    let last_cell = end.saturating_sub(1) / WINDOW;
+    if last_cell.saturating_sub(first_cell) >= 8 {
+        return;
+    }
+    FOUND_CELLS.with(|r| {
         let mut r = r.borrow_mut();
-        for slot in r.iter_mut() {
-            if slot.0 == start && slot.1 == end {
-                slot.2 = changed;
-                slot.3 = Arc::downgrade(shadow);
-                return;
-            }
+        for cell in first_cell..=last_cell {
+            let idx = ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
+            r[idx] = (start, end, changed, Arc::downgrade(shadow));
         }
-        let idx = FOUND_RANGE_NEXT.with(|n| {
-            let i = n.get();
-            n.set((i + 1) & (FOUND_RANGES_LEN - 1));
-            i
-        });
-        r[idx] = (start, end, changed, Arc::downgrade(shadow));
     });
 }
 

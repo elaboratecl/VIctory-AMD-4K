@@ -1062,20 +1062,147 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
-    let mut spent = crate::timeline::span("asking: ahead");
+    let spent = crate::timeline::span("asking: ahead");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
+    // Fused single-pass ask_once: merges nearby runs AND asks standalone/split
+    // ranges in ONE `spread_each` dispatch, ONE `note_shared`, and ONE
+    // `journal_mut()` under a single `Asking::hold_all()` guard.
     let _all = Asking::hold_all();
-    ask_ahead_held(ranges, true);
-    spent.next("asking: the rest");
-    ask_rest(ranges, true);
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        spent.end();
+        return;
+    }
+    if pieces.len() > 1 {
+        pieces.sort_unstable();
+    }
+    let do_spread = spread();
+    let max_span = if do_spread { ask_split_pages() } else { AHEAD_MAX };
+    enum AskJob {
+        Run(std::ops::Range<usize>),
+        Single(usize, usize),
+        Chunk(usize, usize, usize),
+    }
+    let mut jobs: Vec<AskJob> = Vec::new();
+    let mut split_singles: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= max_span
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        if k - i >= 2 {
+            jobs.push(AskJob::Run(i..k));
+        } else if do_spread && last - first > max_span {
+            let sidx = split_singles.len();
+            split_singles.push((first, last));
+            let mut at = first;
+            while at < last {
+                let next = (at + max_span).min(last);
+                jobs.push(AskJob::Chunk(sidx, at, next));
+                at = next;
+            }
+        } else {
+            jobs.push(AskJob::Single(first, last));
+        }
+        i = k;
+    }
+    enum AskOut {
+        Run(Vec<(usize, usize)>, Vec<(usize, u16)>),
+        Single(usize, usize, Option<Vec<(usize, u16)>>),
+        Chunk(usize, Option<Vec<(usize, u16)>>),
+    }
+    let answers = spread_each(jobs.len(), |r| match &jobs[r] {
+        AskJob::Run(range) => {
+            let (mut a, mut w) = (Vec::new(), Vec::new());
+            ask_run_all(&pieces[range.clone()], &mut a, &mut w);
+            AskOut::Run(a, w)
+        }
+        &AskJob::Single(first, last) => {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(first, last);
+            #[cfg(feature = "diagnostics")]
+            alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            AskOut::Single(first, last, found)
+        }
+        &AskJob::Chunk(sidx, first, last) => {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(first, last);
+            #[cfg(feature = "diagnostics")]
+            alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            AskOut::Chunk(sidx, found)
+        }
+    });
+    let mut ahead = Vec::new();
+    let mut written = Vec::new();
+    let mut split_ok = vec![true; split_singles.len()];
+    let mut split_pages: Vec<Vec<(usize, u16)>> = vec![Vec::new(); split_singles.len()];
+    for ans in answers {
+        match ans {
+            AskOut::Run(a, w) => {
+                ahead.extend(a);
+                written.extend(w);
+            }
+            AskOut::Single(first, last, Some(pages)) => {
+                ahead.push((first, last));
+                written.extend(pages);
+            }
+            AskOut::Single(_, _, None) => {}
+            AskOut::Chunk(sidx, Some(pages)) => {
+                if split_ok[sidx] {
+                    split_pages[sidx].extend(pages);
+                }
+            }
+            AskOut::Chunk(sidx, None) => {
+                split_ok[sidx] = false;
+            }
+        }
+    }
+    for (sidx, &(first, last)) in split_singles.iter().enumerate() {
+        if split_ok[sidx] {
+            ahead.push((first, last));
+            written.extend(std::mem::take(&mut split_pages[sidx]));
+        }
+    }
+    note_hot(&written);
+    let kept = !ahead.is_empty();
+    if port_journal() {
+        let now = note_shared(&written);
+        let mut j = journal_mut();
+        j.ahead_asked = now;
+        j.kept = kept;
+        ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+        j.ahead.set(ahead);
+        spent.end();
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.notes.note(page, parts, now);
+    }
+    j.kept = kept;
+    ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    j.ahead.set(ahead);
     spent.end();
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
+#[allow(dead_code)]
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let mut ahead = {
@@ -1318,6 +1445,27 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
+}
+
+/// Like [`ask_run`], but also asks any piece that ends up alone after bisection
+/// (used by fused [`ask_once`] so no second `ask_rest` pass is needed).
+fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    if pieces.is_empty() {
+        return;
+    }
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if let Some(pages) = kernel_written(first, last) {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run_all(a, asked, written);
+    ask_run_all(b, asked, written);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if

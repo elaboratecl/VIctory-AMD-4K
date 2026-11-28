@@ -3348,6 +3348,7 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
+    #[allow(dead_code)]
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         self.raw_at_inner(None, index, buffer, offset, len);
     }
@@ -4537,38 +4538,51 @@ fn buffer_srv(
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 8
-                    && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
-                {
-                    tracing::info!(
-                        offset,
-                        len,
-                        stride,
-                        raw,
-                        by,
-                        count,
-                        width,
-                        "unaligned SRV raw twin fell back to null"
-                    );
+        if let Some((twin_first, twin_count, by)) = window {
+            if raw && by == 0 && twin_first == first && twin_count == count && is_cpu_staged_slot(at) {
+                // Main descriptor is already the exact same raw SRV on a CPU-readable
+                // staging slot: copy it directly instead of a second CreateShaderResourceView.
+                // SAFETY: `at` and `twin` are valid CBV_SRV_UAV CPU descriptor handles.
+                unsafe {
+                    host.device
+                        .CopyDescriptorsSimple(1, twin, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 }
-                null_buffer_view(twin);
+            } else {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: twin_first,
+                    NumElements: twin_count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                unsafe {
+                    host.device
+                        .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                };
+                if by > 0 {
+                    // SAFETY: a live buffer; only needed on the rare unaligned raw twin path.
+                    let start = unsafe { shadow.buffer.GetGPUVirtualAddress() } + twin_first * 4;
+                    if !(is_cpu_staged_slot(twin) && move_raw(twin, start, twin_count.saturating_mul(4), by)) {
+                        TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 8
+                            && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+                        {
+                            tracing::info!(
+                                offset,
+                                len,
+                                stride,
+                                raw,
+                                by,
+                                count = twin_count,
+                                width,
+                                "unaligned SRV raw twin fell back to null"
+                            );
+                        }
+                        null_buffer_view(twin);
+                    }
+                }
             }
         } else {
             null_buffer_view(twin);
@@ -6998,7 +7012,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 16384;
+    const SLOTS: u32 = 32768;
 
     fn new() -> Option<ListViews> {
         let host = host()?;

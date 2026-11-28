@@ -1598,6 +1598,12 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic generation bumped on `HostList::reset` so thread-local `KEEP_TLS`
+    /// can skip `self.deferred()` mutex + `kept_seen` hash inserts lock-free.
+    keep_gen: std::sync::atomic::AtomicU64,
+    /// Monotonic generation bumped on `HostList::reset` and `title_written()` so
+    /// thread-local `REFRESH_TLS` can skip `self.deferred()` mutex + `refreshed` inserts.
+    refresh_gen: std::sync::atomic::AtomicU64,
     /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
     /// or dispatch restores graphics state `record_plane_pass` clobbered.
     plane_clobbered: std::sync::atomic::AtomicBool,
@@ -1618,6 +1624,17 @@ pub(crate) struct HostList {
     prof_count: std::sync::atomic::AtomicU32,
     prof_overflow: std::sync::atomic::AtomicU32,
     prof_resolved: std::sync::atomic::AtomicU32,
+}
+
+thread_local! {
+    /// Lock-free 128-slot direct-mapped cache of `(list_ptr, keep_gen, raw_com_ptr)`
+    /// already kept on the current command list recording.
+    static KEEP_TLS: std::cell::RefCell<[(usize, u64, usize); 128]> =
+        const { std::cell::RefCell::new([(0, 0, 0); 128]) };
+    /// Lock-free 64-slot direct-mapped cache of `(list_ptr, refresh_gen, shadow_ptr, addr, len)`
+    /// already queued in `defer_refresh` for the current recording epoch.
+    static REFRESH_TLS: std::cell::RefCell<[(usize, u64, usize, usize, usize); 64]> =
+        const { std::cell::RefCell::new([(0, 0, 0, 0, 0); 64]) };
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -5092,6 +5109,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                keep_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
+                refresh_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_clobbered: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -7932,6 +7951,8 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear_keep_cap();
+        self.keep_gen.fetch_add(1, Ordering::Release);
+        self.refresh_gen.fetch_add(1, Ordering::Release);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8646,6 +8667,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        self.refresh_gen.fetch_add(1, Ordering::Release);
         self.changed_something();
     }
 
@@ -8696,9 +8718,20 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let list_ptr = std::ptr::from_ref(self) as usize;
+        let rgen = self.refresh_gen.load(Ordering::Acquire);
+        let tls_idx = ((list_ptr ^ shadow_ptr ^ address.rotate_left(17) ^ len.rotate_left(33))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            >> 58) as usize;
+        let hit = REFRESH_TLS.with(|c| c.borrow()[tls_idx] == (list_ptr, rgen, shadow_ptr, address, len));
+        if hit {
+            return;
+        }
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let key = (shadow_ptr, address, len);
         if deferred.last_refreshed[0] == key || deferred.last_refreshed[1] == key {
+            REFRESH_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, rgen, shadow_ptr, address, len));
             return;
         }
         let slot = deferred.last_refreshed_cursor & 1;
@@ -8715,6 +8748,7 @@ impl HostList {
                     let hi = prev_end.max(end);
                     *prev_addr = lo;
                     *prev_len = hi - lo;
+                    REFRESH_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, rgen, shadow_ptr, address, len));
                     return;
                 }
             }
@@ -8722,6 +8756,7 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+        REFRESH_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, rgen, shadow_ptr, address, len));
     }
 
     /// Schedules a GPU `CopyBufferRegion` in this list's prelude from a
@@ -9144,19 +9179,29 @@ impl HostList {
         if raw == 0 {
             return;
         }
+        let list_ptr = std::ptr::from_ref(self) as usize;
+        let kgen = self.keep_gen.load(Ordering::Acquire);
+        let tls_idx = ((list_ptr ^ raw).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize;
+        let hit = KEEP_TLS.with(|c| c.borrow()[tls_idx] == (list_ptr, kgen, raw));
+        if hit {
+            return;
+        }
         let mut d = self.deferred();
         if d.kept_recent.contains(&raw) {
+            KEEP_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, kgen, raw));
             return;
         }
         let slot = d.kept_cursor & 3;
         d.kept_recent[slot] = raw;
         d.kept_cursor = d.kept_cursor.wrapping_add(1);
         if !d.kept_seen.insert(raw) {
+            KEEP_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, kgen, raw));
             return;
         }
         if let Ok(unknown) = object.cast::<windows::core::IUnknown>() {
             d.kept.push(unknown);
         }
+        KEEP_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, kgen, raw));
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -9183,6 +9228,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
+        self.refresh_gen.fetch_add(1, Ordering::Release);
         drop(deferred);
         self.changed_something();
     }
