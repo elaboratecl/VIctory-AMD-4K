@@ -3947,12 +3947,19 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            // Capture the first 64 slot headers on the stack so the fill loop
+            // below avoids re-reading title memory a second time.
+            let mut cached_words = [[0u32; 3]; 64];
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    if (k as usize) < cached_words.len() {
+                        cached_words[k as usize] = w;
+                    }
+                    h.add(w);
                 }
                 (table, n, h.0)
             };
@@ -4061,66 +4068,71 @@ impl State {
             }
             let recording = self.recording;
             let mut copy_batch = crate::descriptor::host::DescriptorCopyBatch::new();
+            let by_desc = &group.by_descriptor;
+            let mut desc_cur = 0usize;
+            let mut sel_cur = 0usize;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                while desc_cur < by_desc.len() && by_desc[desc_cur].0 < k {
+                    desc_cur += 1;
+                }
+                let used = (desc_cur < by_desc.len() && by_desc[desc_cur].0 == k)
+                    .then(|| &group.entries[by_desc[desc_cur].1]);
+                while sel_cur < selected.len() && selected[sel_cur] < k {
+                    sel_cur += 1;
+                }
+                let is_selected = sel_cur < selected.len() && selected[sel_cur] == k;
+                let words = if (k as usize) < cached_words.len() {
+                    cached_words[k as usize]
+                } else {
+                    // SAFETY: descriptor slot in title memory.
+                    unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
+                };
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(list, &mut copy_batch, recording, words, index)
-                {
-                    if listed.in_place_cbv {
-                        continue;
-                    }
-                    let kind = group
-                        .entry(k)
-                        .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                    let was = (listed.ready, listed.tabled);
-                    if let Some(kind) = kind {
-                        let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
-                            if listed.ready.2 {
+                if list_views {
+                    let tested = TESTED_DEPTH.get();
+                    if let Some((step, mirror_after)) = host.make_listed_step(
+                        list,
+                        &mut copy_batch,
+                        recording,
+                        words,
+                        index,
+                        used.map(|u| u.kind),
+                        is_selected,
+                        list.epoch(),
+                        tested.0,
+                        title_first.map(|t| t + k),
+                    ) {
+                        match step {
+                            crate::descriptor::host::ListedStep::Done => {}
+                            crate::descriptor::host::ListedStep::ReadyDepth => {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if listed.has_buffer
-                            && let Some(resolved) = crate::descriptor::host::listed_buffer(words)
-                        {
-                            readable_buffer(list, kind, &resolved);
-                            if kind == ResourceType::Srv {
-                                listed.ready = (list.epoch(), tested.0, false);
+                            crate::descriptor::host::ListedStep::ReadBuffer(kind, resolved) => {
+                                readable_buffer(list, kind, &resolved);
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(words) {
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                            crate::descriptor::host::ListedStep::ReadView(kind, view) => {
+                                TESTED_DEPTH.set((tested.0, false));
+                                readable(list, kind, &view);
+                                let depth = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                if kind == ResourceType::Srv {
+                                    crate::descriptor::host::note_listed_ready(
+                                        words,
+                                        (list.epoch(), tested.0, depth),
+                                    );
+                                }
                             }
                         }
-                    }
-                    if let Some(title) = title_first
-                        && listed.texture
-                        && (listed.tabled != Some((title + k, kind.is_some()))
-                            || (crate::descriptor::host::tabled_reread()
-                                && kind.is_some()
-                                && host.texture_slot_queued(title + k)))
-                    {
-                        listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
-                        if kind.is_some() {
+                        if mirror_after && let Some(title) = title_first {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
+                        continue;
                     }
-                    if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(words, listed);
-                    }
-                    continue;
                 }
-                let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
@@ -4156,7 +4168,7 @@ impl State {
                     Some(view) => {
                         host.make_at_for(list, index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                            is_selected.then(|| view_kind(&view)).flatten()
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);

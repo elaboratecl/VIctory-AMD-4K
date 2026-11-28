@@ -35,6 +35,14 @@ impl Slots {
         Slots(bits)
     }
 
+    #[inline]
+    fn has(&self, slot: u32) -> bool {
+        let bit = 1u64 << (slot % 64);
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
     fn put(&self, slot: u32) {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
@@ -186,6 +194,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Compact 1-bit-per-slot mask of non-empty `kept` entries (~32 KiB, L1/L2 resident)
+    /// so `keep(index, None)` on an empty slot skips the 21 MB `kept` mutex array.
+    kept_any: Slots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1881,6 +1892,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_any: Slots::new((count + extra) as usize),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3055,15 +3067,23 @@ impl HostHeap {
     /// from this thread's descriptor cache (kept across lists & frames until a
     /// buffer is actually removed/evicted, `buffers_removed()`, or the cache
     /// fills up), else as [`HostHeap::make_at`] does.
-    pub(crate) fn make_listed(
+    /// Fused `make_listed` + `listed_buffer`/`listed_view` + `note_listed` in ONE
+    /// thread-local `LIST_VIEWS` lookup per table slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_listed_step(
         &self,
         list: &crate::host::HostList,
         batch: &mut DescriptorCopyBatch,
         recording: u64,
         words: [u32; 3],
         index: u32,
-    ) -> Option<Listed> {
-        if self.sampler {
+        used_kind: Option<victory_shader::ResourceType>,
+        is_selected: bool,
+        list_epoch: u64,
+        tested_depth_id: usize,
+        title_slot: Option<u32>,
+    ) -> Option<(ListedStep, bool)> {
+        if self.sampler || words[0] != super::VIEW_TAG {
             return None;
         }
         let frame = crate::frame::current();
@@ -3090,7 +3110,7 @@ impl HostHeap {
             let slot_of = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: base_start + i as usize * base_step,
             };
-            if let Some(made) = views.made.get_mut(&words) {
+            let made = if let Some(made) = views.made.get_mut(&words) {
                 if made.listed.texture && made.made_recording != recording {
                     // Refresh texture views once per command-list recording in
                     // case a mid-frame texture upload changed mip/prefill state.
@@ -3103,72 +3123,54 @@ impl HostHeap {
                 if let Some(cbv_size) = made.in_place_cbv {
                     crate::port_cbv::in_place(cbv_size);
                 }
-                batch.push(self, index, slot_of(made.at));
-                if made.twin && twins {
-                    batch.push(self, self.raw + index, slot_of(made.at + 1));
-                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    self.clear_twin(index);
-                }
-                self.dynamic_keep(list, index, made.kept.as_ref());
-                return Some(made.listed);
-            }
-            let view = super::view_at(words[1], words[2])?;
-            if 2 * views.made.len() as u32 + 2 > ListViews::SLOTS {
-                // Reset once full so fresh views stay cached instead of falling
-                // back to uncached `make_at` for the rest of the 16-frame window.
-                batch.flush();
-                views.frame = frame;
-                views.made.clear();
-            }
-            let at = 2 * views.made.len() as u32;
-            let (twin, kept, in_place_cbv, buffer_info) = match view {
-                View::Constant(address, size) => {
-                    if !crate::port_cbv::in_place_on() {
-                        return None;
-                    }
-                    let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())?;
-                    if !constant_raw_into(
-                        &shadow.buffer,
-                        shadow.gpu(address),
-                        shadow.offset(address),
-                        shadow.width(),
-                        size,
-                        views.slot(at),
-                        views.slot(at + 1),
-                    ) {
-                        return None;
-                    }
-                    crate::port_cbv::in_place(size);
-                    (true, Some(shadow.buffer.clone()), Some(size), None)
-                }
-                _ => {
-                    let twin = twinned(&view);
-                    let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                    let is_tex = is_texture_view(&view);
-                    let buffer_info = if !is_tex { buffer_copy_with_parent(&view) } else { None };
-                    (twin, kept, None, buffer_info)
-                }
-            };
-            let listed = Listed {
-                kind: crate::draw::view_kind(&view),
-                texture: in_place_cbv.is_none() && is_texture_view(&view),
-                in_place_cbv: in_place_cbv.is_some(),
-                has_buffer: buffer_info.is_some(),
-                ready: (0, 0, false),
-                tabled: None,
-            };
-            batch.push(self, index, views.slot(at));
-            if twin && twins {
-                batch.push(self, self.raw + index, views.slot(at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                made
             } else {
-                self.clear_twin(index);
-            }
-            self.dynamic_keep(list, index, kept.as_ref());
-            views.made.insert(
-                words,
-                ListView {
+                let view = super::view_at(words[1], words[2])?;
+                if 2 * views.made.len() as u32 + 2 > ListViews::SLOTS {
+                    // Reset once full so fresh views stay cached instead of falling
+                    // back to uncached `make_at` for the rest of the 16-frame window.
+                    batch.flush();
+                    views.frame = frame;
+                    views.made.clear();
+                }
+                let at = 2 * views.made.len() as u32;
+                let (twin, kept, in_place_cbv, buffer_info) = match view {
+                    View::Constant(address, size) => {
+                        if !crate::port_cbv::in_place_on() {
+                            return None;
+                        }
+                        let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())?;
+                        if !constant_raw_into(
+                            &shadow.buffer,
+                            shadow.gpu(address),
+                            shadow.offset(address),
+                            shadow.width(),
+                            size,
+                            slot_of(at),
+                            slot_of(at + 1),
+                        ) {
+                            return None;
+                        }
+                        crate::port_cbv::in_place(size);
+                        (true, Some(shadow.buffer.clone()), Some(size), None)
+                    }
+                    _ => {
+                        let twin = twinned(&view);
+                        let kept = make_twinned(&view, slot_of(at), Some(slot_of(at + 1)))?;
+                        let is_tex = is_texture_view(&view);
+                        let buffer_info = if !is_tex { buffer_copy_with_parent(&view) } else { None };
+                        (twin, kept, None, buffer_info)
+                    }
+                };
+                let listed = Listed {
+                    kind: crate::draw::view_kind(&view),
+                    texture: in_place_cbv.is_none() && is_texture_view(&view),
+                    in_place_cbv: in_place_cbv.is_some(),
+                    has_buffer: buffer_info.is_some(),
+                    ready: (0, 0, false),
+                    tabled: None,
+                };
+                views.made.entry(words).or_insert(ListView {
                     view,
                     at,
                     twin,
@@ -3177,9 +3179,55 @@ impl HostHeap {
                     made_recording: recording,
                     in_place_cbv,
                     buffer_info,
-                },
-            );
-            Some(listed)
+                })
+            };
+            batch.push(self, index, slot_of(made.at));
+            if made.twin && twins {
+                batch.push(self, self.raw + index, slot_of(made.at + 1));
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin(index);
+            }
+            self.dynamic_keep(list, index, made.kept.as_ref());
+            if made.listed.in_place_cbv {
+                return Some((ListedStep::Done, false));
+            }
+            let kind = used_kind.or_else(|| is_selected.then_some(made.listed.kind).flatten());
+            let mut mirror_after = false;
+            if let Some(title) = title_slot
+                && made.listed.texture
+                && (made.listed.tabled != Some((title, kind.is_some()))
+                    || (tabled_reread() && kind.is_some() && self.texture_slot_queued(title)))
+            {
+                made.listed.tabled = Some((title, kind.is_some()));
+                self.texture_slot_tabled(title, kind.is_some());
+                mirror_after = kind.is_some();
+            }
+            let step = match kind {
+                None => ListedStep::Done,
+                Some(k) => {
+                    if k == victory_shader::ResourceType::Srv
+                        && made.listed.ready.0 == list_epoch
+                        && made.listed.ready.1 == tested_depth_id
+                    {
+                        if made.listed.ready.2 {
+                            ListedStep::ReadyDepth
+                        } else {
+                            ListedStep::Done
+                        }
+                    } else if made.listed.has_buffer
+                        && let Some(resolved) = made.buffer_info.clone()
+                    {
+                        if k == victory_shader::ResourceType::Srv {
+                            made.listed.ready = (list_epoch, tested_depth_id, false);
+                        }
+                        ListedStep::ReadBuffer(k, resolved)
+                    } else {
+                        ListedStep::ReadView(k, made.view.clone())
+                    }
+                }
+            };
+            Some((step, mirror_after))
         })
     }
 
@@ -3237,6 +3285,9 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if resource.is_none() && !self.kept_any.has(index) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3246,6 +3297,11 @@ impl HostHeap {
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
+            }
+            if resource.is_some() {
+                self.kept_any.put(index);
+            } else {
+                self.kept_any.remove(index);
             }
             std::mem::replace(&mut *slot, resource)
         };
@@ -3259,6 +3315,9 @@ impl HostHeap {
     /// Like [`HostHeap::keep`], borrowing `resource` so unchanged slots skip
     /// COM `AddRef`/`Release` completely.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if resource.is_none() && !self.kept_any.has(index) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3267,6 +3326,11 @@ impl HostHeap {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
+            }
+            if resource.is_some() {
+                self.kept_any.put(index);
+            } else {
+                self.kept_any.remove(index);
             }
             std::mem::replace(&mut *slot, resource.cloned())
         };
@@ -6949,6 +7013,26 @@ fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     start != 0 && at.ptr >= start && at.ptr < end
 }
 
+/// Action returned by [`HostHeap::make_listed_step`] so `draw::State::tables`
+/// touches `LIST_VIEWS` once per slot instead of 2-3 times.
+pub(crate) enum ListedStep {
+    Done,
+    ReadyDepth,
+    ReadBuffer(victory_shader::ResourceType, ResolvedBuffer),
+    ReadView(victory_shader::ResourceType, View),
+}
+
+/// Updates only `ready` on a cached `ListView` after `draw::readable` finishes.
+pub(crate) fn note_listed_ready(words: [u32; 3], ready: (u64, usize, bool)) {
+    LIST_VIEWS.with(|views| {
+        if let Some(views) = views.borrow_mut().as_mut()
+            && let Some(made) = views.made.get_mut(&words)
+        {
+            made.listed.ready = ready;
+        }
+    });
+}
+
 /// Cached resolved buffer backing info for `words`, avoiding `View::clone()`,
 /// `placed_texture()`, and `buffer_copy_with_parent()` in `draw::readable`.
 pub(crate) fn listed_buffer(words: [u32; 3]) -> Option<ResolvedBuffer> {
@@ -6957,26 +7041,6 @@ pub(crate) fn listed_buffer(words: [u32; 3]) -> Option<ResolvedBuffer> {
         let views = views.as_ref()?;
         views.made.get(&words)?.buffer_info.clone()
     })
-}
-
-/// The view the record `words` names, as this thread cached it.
-pub(crate) fn listed_view(words: [u32; 3]) -> Option<View> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref()?;
-        views.made.get(&words).map(|m| m.view.clone())
-    })
-}
-
-/// Notes what is known of the record `words` in the current thread-local cache.
-pub(crate) fn note_listed(words: [u32; 3], listed: Listed) {
-    LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut()
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed = listed;
-        }
-    });
 }
 
 /// Stack-allocated batch of 1-descriptor CBV/SRV/UAV copies from thread-local

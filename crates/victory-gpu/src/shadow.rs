@@ -5954,15 +5954,24 @@ pub(crate) fn buffers_removed() -> u64 {
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
+/// Range-level answers (full 4 MiB loose windows with no overlapping title buffers,
+/// or non-overlapping registered title buffers) so thousands of distinct offsets in
+/// the same buffer/window hit L1 without `BUFFERS.read()`/`LOOSE.read()`/`BTreeMap`.
+const FOUND_RANGES_LEN: usize = 32;
 
 /// An ask (address, bytes, any), the count of changes it was answered at, and the
 /// answer.
 type Found = (u64, u64, bool, u64, std::sync::Weak<Shadow>);
+/// A covered `[start, end)` range, the `BUFFERS_CHANGED` generation, and the shadow.
+type FoundRange = (u64, u64, u64, std::sync::Weak<Shadow>);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`] and [`LOOSE`], by a hash of the
     /// ask: the same buffers and windows are asked about draw after draw across recording threads.
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FOUND_RANGES: std::cell::RefCell<[FoundRange; FOUND_RANGES_LEN]> =
+        const { std::cell::RefCell::new([const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_RANGES_LEN]) };
+    static FOUND_RANGE_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5975,20 +5984,8 @@ fn found_at(address: u64, len: u64, any: bool) -> usize {
     ((h >> 52) as usize) & (FOUND_MOST - 1)
 }
 
-/// What this thread remembers of an ask, if nothing changed since.
-fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, kind, at, shadow) = f.get(found_at(address, len, any))?;
-        ((*a, *n, *kind, *at) == (address, len, any, changed)).then(|| shadow.upgrade()).flatten()
-    })?;
-    // Whoever takes a map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
-        return None;
-    }
+#[inline]
+fn note_found_window(shadow: &Shadow, address: u64, len: u64) {
     if shadow.window {
         let now = crate::host::moment();
         if shadow.used.load(Ordering::Relaxed) != now {
@@ -6005,6 +6002,41 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// What this thread remembers of an ask, if nothing changed since.
+fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let exact_hit = FOUND.with(|f| {
+        let f = f.borrow();
+        let (a, n, kind, at, shadow) = f.get(found_at(address, len, any))?;
+        ((*a, *n, *kind, *at) == (address, len, any, changed)).then(|| shadow.upgrade()).flatten()
+    });
+    let shadow = match exact_hit {
+        Some(shadow) => shadow,
+        None => {
+            if any && fine() {
+                return None;
+            }
+            let end = address.checked_add(len.max(1))?;
+            FOUND_RANGES.with(|r| {
+                let r = r.borrow();
+                for (start, r_end, at, weak) in r.iter() {
+                    if *at == changed && address >= *start && end <= *r_end {
+                        return weak.upgrade();
+                    }
+                }
+                None
+            })?
+        }
+    };
+    // `Weak::upgrade` performs an AcqRel atomic RMW (full barrier on x86-64);
+    // re-checking `BUFFERS_CHANGED` with Acquire verifies no eviction raced
+    // with the upgrade without an explicit `mfence`.
+    if BUFFERS_CHANGED.load(Ordering::Acquire) != changed {
+        return None;
+    }
+    note_found_window(&shadow, address, len);
     Some(shadow)
 }
 
@@ -6016,6 +6048,27 @@ fn remember(address: u64, len: u64, any: bool, changed: u64, shadow: &Arc<Shadow
             f.resize_with(FOUND_MOST, || (0, 0, false, 0, std::sync::Weak::new()));
         }
         f[found_at(address, len, any)] = (address, len, any, changed, Arc::downgrade(shadow));
+    });
+}
+
+/// Remembers a whole non-overlapping `[start, end)` range (`BUFFERS` entry with no
+/// inner buffers, or a full `WINDOW` cell with no overlapping `BUFFERS` entry).
+fn remember_range(start: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    FOUND_RANGES.with(|r| {
+        let mut r = r.borrow_mut();
+        for slot in r.iter_mut() {
+            if slot.0 == start && slot.1 == end {
+                slot.2 = changed;
+                slot.3 = Arc::downgrade(shadow);
+                return;
+            }
+        }
+        let idx = FOUND_RANGE_NEXT.with(|n| {
+            let i = n.get();
+            n.set((i + 1) & (FOUND_RANGES_LEN - 1));
+            i
+        });
+        r[idx] = (start, end, changed, Arc::downgrade(shadow));
     });
 }
 
@@ -6155,19 +6208,40 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { end: buf_end, shadow: Some(shadow) })) => {
                 if quick {
+                    let epoch = BUFFERS_CHANGED.load(Ordering::Acquire);
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, any, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, any, epoch, shadow);
+                    // Cache the whole buffer range if no nested buffer starts inside it.
+                    if map
+                        .range((key.0, key.1.saturating_add(1))..(*buf_end, 0))
+                        .next()
+                        .is_none()
+                    {
+                        remember_range(key.0, *buf_end, epoch, shadow);
+                    }
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
+                let cell_clear = quick && !any && !fine() && {
+                    let (cell, cell_len) = window_of(address, end, WINDOW);
+                    cell_len == WINDOW
+                        && map
+                            .range(..(cell + WINDOW, 0))
+                            .rev()
+                            .take(64)
+                            .all(|(_, e)| e.end <= cell)
+                };
                 drop(map);
                 let shadow = loose(address, end, len <= 1, any)?;
                 if quick {
                     remember(address, len, any, changed, &shadow);
+                    if cell_clear && shadow.window && shadow.len == WINDOW {
+                        remember_range(shadow.start, shadow.start + shadow.len, changed, &shadow);
+                    }
                 }
                 return Some(shadow);
             }
@@ -6635,6 +6709,32 @@ static EXACT: std::sync::OnceLock<RwLock<std::collections::HashMap<(u64, u64), (
     std::sync::OnceLock::new();
 static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
 static EXACT_NEXT_PRUNE: AtomicU64 = AtomicU64::new(0);
+static EXACT_PRUNE_GEN: AtomicU64 = AtomicU64::new(1);
+
+const EXACT_TLS_SLOTS: usize = 256;
+
+thread_local! {
+    static EXACT_TLS: std::cell::RefCell<Vec<(u64, u64, u64, std::sync::Weak<Shadow>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static EXACT_TLS_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn exact_tls_slot(address: u64, len: u64) -> usize {
+    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 56) as usize) & (EXACT_TLS_SLOTS - 1)
+}
+
+#[inline]
+fn exact_tls_remember(address: u64, len: u64, prune_gen: u64, shadow: &Arc<Shadow>) {
+    EXACT_TLS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_empty() {
+            c.resize_with(EXACT_TLS_SLOTS, || (0, 0, 0, std::sync::Weak::new()));
+        }
+        c[exact_tls_slot(address, len)] = (address, len, prune_gen, Arc::downgrade(shadow));
+    });
+}
 
 #[allow(clippy::type_complexity)]
 fn exact_map() -> &'static RwLock<std::collections::HashMap<(u64, u64), (Arc<Shadow>, AtomicU64)>> {
@@ -6664,13 +6764,37 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     /// Copies kept before idle ones are pruned, how many askings an idle copy
     /// stays for, and minimum askings between full prunes (avoids O(N^2)
     /// `map.retain` + COM refcount storms under high miss rates).
-    const MANY: usize = 512;
-    const LATELY: u64 = 2048;
-    const PRUNE_INTERVAL: u64 = 2048;
+    const MANY: usize = 4096;
+    const LATELY: u64 = 32768;
+    const PRUNE_INTERVAL: u64 = 16384;
     /// The largest, and no view the title made on purpose: off its elements.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(2) {
         return None;
+    }
+    let prune_gen = EXACT_PRUNE_GEN.load(Ordering::Acquire);
+    let tls_hit = EXACT_TLS.with(|c| {
+        let c = c.borrow();
+        let (a, l, g, weak) = c.get(exact_tls_slot(address, len))?;
+        ((*a, *l, *g) == (address, len, prune_gen)).then(|| weak.upgrade()).flatten()
+    });
+    if let Some(shadow) = tls_hit {
+        if EXACT_PRUNE_GEN.load(Ordering::Acquire) == prune_gen {
+            let now_s = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != now_s {
+                shadow.used.store(now_s, Ordering::Relaxed);
+            }
+            let hits = EXACT_TLS_HITS.with(|h| {
+                let v = h.get().wrapping_add(1);
+                h.set(v);
+                v
+            });
+            if hits & 63 == 0 {
+                EXACT_STATS[0].fetch_add(64, Ordering::Relaxed);
+                EXACT_TICK.fetch_add(64, Ordering::Relaxed);
+            }
+            return Some(shadow);
+        }
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
     let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6680,7 +6804,11 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
         let guard = map.read().unwrap_or_else(|e| e.into_inner());
         if let Some((shadow, used)) = guard.get(&(address, len)) {
             used.store(now, Ordering::Relaxed);
-            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            let now_s = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != now_s {
+                shadow.used.store(now_s, Ordering::Relaxed);
+            }
+            exact_tls_remember(address, len, prune_gen, shadow);
             return Some(shadow.clone());
         }
     }
@@ -6717,9 +6845,11 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
             let next_prune = EXACT_NEXT_PRUNE.load(Ordering::Relaxed);
             if guard.len() >= MANY && now >= next_prune {
                 EXACT_NEXT_PRUNE.store(now.saturating_add(PRUNE_INTERVAL), Ordering::Relaxed);
+                let now_s = crate::host::moment();
                 // Check cheap timestamp & Arc count BEFORE COM AddRef/Release (`references`).
                 guard.retain(|_, (shadow, used)| {
                     let keep = used.load(Ordering::Relaxed).saturating_add(LATELY) > now
+                        || shadow.used.load(Ordering::Relaxed).saturating_add(4) >= now_s
                         || Arc::strong_count(shadow) > 1
                         || crate::host::references(&shadow.buffer) > 1;
                     if !keep {
@@ -6727,6 +6857,9 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
                     }
                     keep
                 });
+                if !evicted.is_empty() {
+                    EXACT_PRUNE_GEN.fetch_add(1, Ordering::SeqCst);
+                }
             }
             guard.insert((address, len), (candidate.clone(), AtomicU64::new(now)));
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -6737,6 +6870,8 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     if !inserted {
         drop(candidate);
     }
+    let final_gen = EXACT_PRUNE_GEN.load(Ordering::Acquire);
+    exact_tls_remember(address, len, final_gen, &winner);
     for old in evicted {
         crate::host::retire(old);
     }
