@@ -1725,6 +1725,50 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// The words of a placed view no host code reads, zeroed: the resource
+/// description's filler (words 1 and 13, see `same_placed_texture`), the
+/// view description's padding (word 3 of a shader view, before its 8-byte
+/// aligned union), the union's words past what its dimension uses, and the
+/// console's trailing words 12-15. The title leaves stack garbage in them,
+/// so the same view came as ever new shapes ([`Views::shape`]): past the
+/// 1,048,576 shapes every view became a table entry that is never let go
+/// (a play session: 8,213 kept at its start, 6,396,576 and 2.6 GB fifty
+/// minutes later, none free). Ported from RAZDA4A-XEN 5e19c4a; the union
+/// lengths follow `D3D12_SHADER_RESOURCE_VIEW_DESC` and
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC`. Words 10 and 11 (the placed
+/// address) are kept.
+fn canonical_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    if unordered {
+        // Format 0, dimension 1, the union from word 2.
+        let end = match desc[1] {
+            1 => 9,     // buffer: first element (2), count, stride, counter offset (2), flags
+            2 => 3,     // 1D: mip slice
+            3 | 8 => 5, // 1D array: mip, first slice, size; 3D: mip, first W slice, W size
+            4 => 4,     // 2D: mip slice, plane slice
+            5 => 6,     // 2D array: mip, first slice, size, plane slice
+            _ => 10,
+        };
+        desc[end..10].fill(0);
+    } else {
+        // Format 0, dimension 1, mapping 2, padding 3, the union from word 4.
+        desc[3] = 0;
+        let end = match desc[1] {
+            1 | 3 | 10 => 9, // buffer; 1D array; cube array
+            2 | 8 | 9 => 7,  // 1D; 3D; cube
+            4 => 8,          // 2D: most detailed mip, levels, plane slice, min LOD clamp
+            5 => 10,         // 2D array: all six words
+            6 => 4,          // 2D multisampled: nothing
+            7 | 11 => 6,     // 2D multisampled array; ray tracing structure
+            _ => 10,
+        };
+        desc[end..10].fill(0);
+    }
+    desc[12..16].fill(0);
+    (resource, desc)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1735,6 +1779,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1746,6 +1791,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2145,13 +2191,16 @@ mod tests {
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // What a view of them is recorded as: its unread words zeroed.
+        let canon = |unordered: bool, desc: &[u32; 16]| canonical_placed(unordered, resource, *desc);
+        let canon_res = canon(false, &desc).0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == canon_res,
             _ => false,
         };
         let entries = || views_lock().read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || views_lock().read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || views_lock().read().unwrap().shapes.iter().filter(|s| s.1 == canon_res).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2159,18 +2208,18 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, canon_res, canon(false, &desc).1)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, canon_res, canon(true, &desc).1)));
         assert_eq!(shapes(), 2);
         // Placed memory past 16 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x1000);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(false, canon_res, canon(false, &desc).1)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
@@ -2182,6 +2231,37 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// Placed views that differ only in words no host code reads (stack
+    /// garbage the title leaves there) are one shape, not one each.
+    #[test]
+    fn placed_views_differing_in_unread_words_share_a_shape() {
+        let resource: [u32; 14] = std::array::from_fn(|k| 0x3c10_0000 + k as u32);
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2]) = (28, 4, 0x1688); // RGBA8, 2D, identity mapping
+        (desc[4], desc[5], desc[6], desc[7]) = (0, 9, 0, 0); // mip 0, 9 levels, plane 0, clamp 0
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
+        let base = canonical_placed(false, resource, desc);
+        for n in 1..64u32 {
+            let (mut r, mut d) = (resource, desc);
+            r[1] = n.wrapping_mul(0x9e37_79b9);
+            r[13] = n;
+            d[3] = n << 8;
+            d[8] = n;
+            d[9] = !n;
+            d[12..16].copy_from_slice(&[n, n + 1, n + 2, n + 3]);
+            assert_eq!(canonical_placed(false, r, d), base, "garbage {n} kept");
+        }
+        // What a 2D view uses is kept.
+        let (_, d) = canonical_placed(false, resource, desc);
+        assert_eq!((d[0], d[1], d[2], d[4], d[5], d[10], d[11]), (28, 4, 0x1688, 0, 9, 0x4940_0000, 0xd));
+        // An unordered 2D array view keeps its four union words.
+        let mut u = desc;
+        (u[1], u[2], u[3], u[4], u[5], u[6]) = (5, 1, 2, 6, 0, 0x55);
+        let (_, u) = canonical_placed(true, resource, u);
+        assert_eq!(&u[..6], &[28, 5, 1, 2, 6, 0]);
+        assert_eq!(u[6], 0);
     }
 
     /// A released resource's views go stale; the same view of a new
