@@ -748,7 +748,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
     retired().push_back((started, Retired::Any(Box::new(object))));
 }
 
-/// [`retire`] for a resource.
+/// [`retire`] for a resource, batched per-thread so thousands of descriptor
+/// slot overwrites per frame do not contend on `RETIRED[part]` / `RETIREMENTS[1]`.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
@@ -757,8 +758,51 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Resource(object)));
+    struct LocalRetired {
+        started: u64,
+        items: Vec<ID3D12Resource>,
+    }
+    impl LocalRetired {
+        fn flush(&mut self) {
+            if self.items.is_empty() {
+                return;
+            }
+            let n = self.items.len() as u64;
+            let s = self.started;
+            let mut q = retired();
+            for obj in self.items.drain(..) {
+                q.push_back((s, Retired::Resource(obj)));
+            }
+            drop(q);
+            RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    impl Drop for LocalRetired {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+    thread_local! {
+        static LOCAL: std::cell::RefCell<LocalRetired> = const {
+            std::cell::RefCell::new(LocalRetired {
+                started: 0,
+                items: Vec::new(),
+            })
+        };
+    }
+    let _ = LOCAL.try_with(|cell| {
+        let mut local = cell.borrow_mut();
+        if !local.items.is_empty() && (local.started != started || local.items.len() >= 64) {
+            local.flush();
+        }
+        if local.items.is_empty() {
+            local.started = started;
+        }
+        local.items.push(object);
+        if local.items.len() >= 64 {
+            local.flush();
+        }
+    });
 }
 
 /// How many submissions later than it could (the last one that may use it

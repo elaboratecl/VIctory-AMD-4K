@@ -4064,6 +4064,9 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    if listed.in_place_cbv {
+                        continue;
+                    }
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -4075,7 +4078,14 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+                        } else if listed.has_buffer
+                            && let Some(resolved) = crate::descriptor::host::listed_buffer(words)
+                        {
+                            readable_buffer(list, kind, &resolved);
+                            if kind == ResourceType::Srv {
+                                listed.ready = (list.epoch(), tested.0, false);
+                            }
+                        } else if let Some(view) = crate::descriptor::host::listed_view(words) {
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
@@ -4099,7 +4109,7 @@ impl State {
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                        crate::descriptor::host::note_listed(words, listed);
                     }
                     continue;
                 }
@@ -4111,7 +4121,14 @@ impl State {
                         if crate::port_cbv::in_place_on() {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                    if host.constant_raw_at(
+                                        index,
+                                        &shadow.buffer,
+                                        shadow.gpu(address),
+                                        shadow.offset(address),
+                                        shadow.width(),
+                                        size,
+                                    ) {
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
@@ -5192,6 +5209,42 @@ impl RecordHash {
     }
 }
 
+/// Fast buffer-only path of [`readable`] when `ListView` already cached
+/// `(shadow, parent, address, len)` — avoids `placed_texture` + `shadow::find` + `view_home`.
+fn readable_buffer(
+    list: &HostList,
+    kind: ResourceType,
+    (shadow, parent, address, len): &crate::descriptor::host::ResolvedBuffer,
+) {
+    let synced = kind == ResourceType::Srv
+        && parent.as_ref().is_some_and(|p| p.gpu_written())
+        && !shadow.gpu_written()
+        && parent.as_ref().is_some_and(|p| {
+            if list.defer_exact_sync(shadow, p) {
+                p.refresh(list, *address, *len);
+                true
+            } else {
+                false
+            }
+        });
+    if !synced {
+        shadow.refresh(list, *address, *len);
+    }
+    if kind == ResourceType::Uav {
+        if STORES.get() || !write_skip() {
+            #[cfg(feature = "diagnostics")]
+            crate::host::wide_write(*address, *len, 0);
+            shadow.gpu_writes(list, *address, *len);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, *len);
+            }
+        }
+    }
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -5202,36 +5255,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // buffer whose backing parent has GPU writes, sync from the parent's GPU
     // buffer in the list prelude so draws see fresh shader output without
     // waiting for CPU readback.
-    if let Some((shadow, parent, address, len)) = crate::descriptor::host::buffer_copy_with_parent(view) {
-        let synced = kind == ResourceType::Srv
-            && parent.as_ref().is_some_and(|p| p.gpu_written())
-            && !shadow.gpu_written()
-            && parent.as_ref().is_some_and(|p| {
-                if list.defer_exact_sync(&shadow, p) {
-                    p.refresh(list, address, len);
-                    true
-                } else {
-                    false
-                }
-            });
-        if !synced {
-            shadow.refresh(list, address, len);
-        }
-        if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
-            // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
-            } else {
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
-                }
-            }
-        }
+    if let Some(resolved) = crate::descriptor::host::buffer_copy_with_parent(view) {
+        readable_buffer(list, kind, &resolved);
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {

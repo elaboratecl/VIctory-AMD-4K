@@ -5932,8 +5932,15 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic generation of buffer/window registrations and evictions
+/// (used to keep thread-local descriptor caches valid across lists of a frame).
+#[inline]
+pub(crate) fn buffers_changed() -> u64 {
+    BUFFERS_CHANGED.load(Ordering::Acquire)
+}
+
 /// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+const FOUND_MOST: usize = 4096;
 
 /// An ask (address, bytes, any), the count of changes it was answered at, and the
 /// answer.
@@ -5952,7 +5959,7 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64, any: bool) -> usize {
     let h = (address ^ len.rotate_left(32) ^ u64::from(any)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    ((h >> 52) as usize) & (FOUND_MOST - 1)
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
