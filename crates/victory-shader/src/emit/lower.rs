@@ -13243,6 +13243,7 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
+        self.s.m.abort_block = Some(a);
         self.abort = Some(a);
         a
     }

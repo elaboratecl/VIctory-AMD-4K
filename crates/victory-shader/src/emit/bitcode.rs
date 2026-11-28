@@ -225,6 +225,8 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
+    /// Optional `LOOP_LIMIT` abort block set by `lower.rs::abort_block()`.
+    pub(crate) abort_block: Option<usize>,
     tags: HashMap<u32, Tag>,
     /// Instructions whose float ops must stay strict IEEE-754 even under `VICTORY_FAST_MATH`.
     precise: std::collections::HashSet<u32>,
