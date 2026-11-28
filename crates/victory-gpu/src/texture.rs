@@ -169,8 +169,8 @@ pub(crate) static BY_MODE: [std::sync::atomic::AtomicU64; 28] = [const { std::sy
 struct Last {
     hash: Option<Digest>,
     asked: u64,
-    /// The frame a partly mapped texture was last read in.
-    partial: Option<u64>,
+    /// For a partly mapped texture: `(last_hash_frame, last_probe_frame, mapped_bytes)`.
+    partial: Option<(u64, u64, u64)>,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -180,8 +180,14 @@ struct Last {
     ahead: Option<u64>,
 }
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
+/// Frames a brand-new guarded texture is hashed at every check to catch
+/// double/triple-buffered textures updated blindly from the start (e.g. boot
+/// logo / loading ring) without burning 64 frames of BLAKE3 on static world
+/// and cutscene textures.
+const INITIAL_HOT_FRAMES: u64 = 8;
+
+/// Frames a guarded texture is hashed at every check after the hash found a
+/// change the write guard did not see.
 const HOT_FRAMES: u64 = 64;
 
 /// Whether a guarded texture whose memory the hash found changed although
@@ -1534,7 +1540,7 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
+            const HASH_EVERY: u64 = 32;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
@@ -1542,10 +1548,11 @@ impl Staging {
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(HASH_EVERY)
                 && last.ahead.is_none_or(|at| frame > at + 1);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
+            // A texture starts hot briefly: one written blindly from its first
+            // frames on is caught within `INITIAL_HOT_FRAMES` and promoted to
+            // `HOT_FRAMES`, while static streamed textures stop re-hashing quickly.
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = frame + INITIAL_HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
@@ -1579,17 +1586,28 @@ impl Staging {
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
-            // there, the usual state while it streams in. Read through the
-            // copy, which stands unmapped pages (zeros), and upload what
-            // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // there, the usual state while it streams in. Probe `mapped_bytes`
+            // (cheap VirtualQuery) every 4 frames: as soon as DirectStorage
+            // maps new high-res mip pages, detile immediately instead of
+            // waiting 30 frames (~2s). If mapped bytes did not change, keep
+            // the 30-frame re-hash throttle.
+            const PARTIAL_PROBE_FRAMES: u64 = 4;
+            const PARTIAL_REHASH_FRAMES: u64 = 30;
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
-                return 0;
-            }
-            last.partial = Some(frame);
+            let mapped_now = if let Some((last_hash, last_probe, prev_mapped)) = last.partial {
+                if frame < last_probe + PARTIAL_PROBE_FRAMES {
+                    return 0;
+                }
+                let now = mapped_bytes(self.memory, size);
+                if now == prev_mapped && frame < last_hash + PARTIAL_REHASH_FRAMES {
+                    last.partial = Some((last_hash, frame, prev_mapped));
+                    return 0;
+                }
+                now
+            } else {
+                mapped_bytes(self.memory, size)
+            };
+            last.partial = Some((frame, frame, mapped_now));
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1614,6 +1632,7 @@ impl Staging {
             }
             return size;
         }
+        last.partial = None;
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
@@ -1741,7 +1760,8 @@ impl Staging {
             }
             got
         });
-        last.partial = Some(crate::frame::current());
+        let now_frame = crate::frame::current();
+        last.partial = Some((now_frame, now_frame, there));
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);

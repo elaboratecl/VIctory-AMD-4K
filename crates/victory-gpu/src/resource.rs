@@ -2124,7 +2124,8 @@ pub(crate) fn let_go_idle() {
     if let Some(vram_pct_gate) = crate::livecfg::get_u64(crate::livecfg::Key::TextureSweepVramPct)
         && let Some([budget, used, ..]) = memory
         && budget > 0
-        && (u128::from(used) * 100) / u128::from(budget) < u128::from(vram_pct_gate)
+        && (u128::from(used.saturating_sub(crate::pool::texture_room())) * 100) / u128::from(budget)
+            < u128::from(vram_pct_gate)
     {
         return;
     }
@@ -2140,6 +2141,20 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    if most == 0 {
+        return;
+    }
+    // Cap each synchronous sweep on the submitting thread so evictions never
+    // stall frame submission for hundreds of milliseconds; remaining work
+    // finishes cleanly on the next 1-second sweep.
+    const MAX_SWEEP_US: u64 = 4_000;
+    const MAX_SWEEP_EMERGENCY_US: u64 = 16_000;
+    let emergency = matches!(
+        memory,
+        Some([budget, used, ..]) if budget > 0 && (u128::from(used) * 100) / u128::from(budget) >= 92
+    );
+    let max_sweep_us = if emergency { MAX_SWEEP_EMERGENCY_US } else { MAX_SWEEP_US };
+    let began = std::time::Instant::now();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2173,9 +2188,11 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
+            break;
+        }
+        if (looked & 255) == 0 && looked > 0 && began.elapsed().as_micros() as u64 >= max_sweep_us {
             break;
         }
         looked += 1;
@@ -2191,7 +2208,9 @@ pub(crate) fn let_go_idle() {
             continue;
         }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut made) = r.host.made.try_lock() else {
+                continue;
+            };
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2217,11 +2236,15 @@ pub(crate) fn let_go_idle() {
                 first = Some(at);
             }
             crate::host::retire(host);
+            if began.elapsed().as_micros() as u64 >= max_sweep_us {
+                break;
+            }
         }
     }
+    let elapsed_us = began.elapsed().as_micros() as u64;
     SWEPT_US[0].fetch_add(1, Relaxed);
-    SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-    SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    SWEPT_US[1].fetch_add(elapsed_us, Relaxed);
+    SWEPT_US[2].fetch_max(elapsed_us, Relaxed);
     if went > 0 {
         crate::host::trail(|| {
             format!(

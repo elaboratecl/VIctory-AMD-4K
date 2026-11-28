@@ -79,11 +79,25 @@ fn has_upload_reserve(commit: u64, bake: bool) -> bool {
     commit >= if bake { 256 * MIB } else { 512 * MIB }
 }
 
-fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+fn has_growth_reserve_for(commit: u64, bake: bool, small_ram: bool) -> bool {
     // Growing a fresh 64 MiB upload block for speculative bindless prefetch
     // requires more headroom than reusing slices already committed inside the
-    // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    // staging pool. On 16 GiB RAM hosts, allow growth down to 768 MiB commit
+    // so cutscene bursts do not stall face/character uploads while commit dips
+    // to ~850-1000 MiB.
+    let floor = if bake {
+        256 * MIB
+    } else if small_ram {
+        768 * MIB
+    } else {
+        1024 * MIB
+    };
+    commit >= floor
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+    has_growth_reserve_for(commit, bake, false)
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -110,7 +124,12 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve_for(sample_commit(now), bake, small_host_ram())
+}
+
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys > 0 && s.ullTotalPhys <= 18 * GIB))
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -121,12 +140,27 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+fn next_pressure_for(was: bool, total_phys: u64, physical: u64, commit: u64) -> bool {
+    if total_phys > 0 && total_phys <= 18 * GIB {
+        // 16 GiB RAM hosts routinely sit at 0.8-2.0 GiB free physical RAM and
+        // 1.2-2.0 GiB available commit during heavy cutscenes; keep the hard
+        // critical_commit() shield intact while avoiding permanent PRESSURED
+        // throttling that zeroes texstore RAM cache and caps prefetch.
+        if was {
+            physical < 1024 * MIB || commit < 1536 * MIB
+        } else {
+            physical <= 512 * MIB || commit <= 1024 * MIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_for(was, 32 * GIB, physical, commit)
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -138,7 +172,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, status.ullTotalPhys, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -146,6 +180,7 @@ pub(crate) fn refresh() {
             crate::texture::trim_linear_spares();
             crate::host::trim_send_spares();
             crate::shadow::trim_shadow_pools();
+            crate::shadow::trim_snapshot_pool();
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),
@@ -172,14 +207,16 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 1.5 GiB, or < 768 MiB on
+/// 16 GiB RAM hosts) or an allocation just failed with `E_OUTOFMEMORY`,
+/// requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     if !on() {
         return false;
     }
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    let floor = if small_host_ram() { 768 * MIB } else { 1536 * MIB };
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < floor
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -221,6 +258,23 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn host_16gib_uses_tighter_pressure_thresholds() {
+        let total = 16 * GIB;
+        // Normal 16 GiB cutscene operating point (~900 MiB phys, ~1.5 GiB commit): NOT pressured.
+        assert!(!next_pressure_for(false, total, 900 * MIB, 1536 * MIB));
+        // Enters pressure at <= 512 MiB phys or <= 1 GiB commit.
+        assert!(next_pressure_for(false, total, 512 * MIB, 2 * GIB));
+        assert!(next_pressure_for(false, total, 1536 * MIB, 1024 * MIB));
+        // Stays pressured until >= 1024 MiB phys AND >= 1536 MiB commit.
+        assert!(next_pressure_for(true, total, 768 * MIB, 2 * GIB));
+        assert!(next_pressure_for(true, total, 1536 * MIB, 1280 * MIB));
+        assert!(!next_pressure_for(true, total, 1024 * MIB, 1536 * MIB));
+        // Staging growth on 16 GiB allows 768 MiB commit floor.
+        assert!(!has_growth_reserve_for(512 * MIB, false, true));
+        assert!(has_growth_reserve_for(768 * MIB, false, true));
     }
 
     #[test]

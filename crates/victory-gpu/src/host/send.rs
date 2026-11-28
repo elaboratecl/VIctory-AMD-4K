@@ -119,12 +119,13 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
-/// Scaled down on `<= 32 GiB` hosts (`limited_host_ram`) and under active host
-/// memory pressure (192-256 MiB keeps ~16-20 per-frame submission upload buffers
-/// warm without re-allocating every submit, while saving >500 MiB vs 768 MiB).
+/// Scaled down on `<= 18 GiB` (`small_host_ram`) and `<= 32 GiB` (`limited_host_ram`)
+/// hosts and under active host memory pressure.
 fn kept() -> u64 {
     if on_card() {
         256 << 20
+    } else if crate::residency::small_host_ram() {
+        if crate::residency::pressured() { 64 << 20 } else { 128 << 20 }
     } else if crate::residency::pressured() {
         192 << 20
     } else if crate::residency::limited_host_ram() {
@@ -132,6 +133,13 @@ fn kept() -> u64 {
     } else {
         768 << 20
     }
+}
+
+pub(super) fn spare_bytes() -> u64 {
+    SPARE
+        .lock()
+        .map(|s| s.iter().map(|m| m.size).sum())
+        .unwrap_or(0)
 }
 
 /// Immediately drops excess spare upload buffers when host RAM pressure rises.

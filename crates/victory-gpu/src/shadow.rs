@@ -1585,6 +1585,48 @@ mod relay_tests {
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Total capacity currently held idle inside [`POOL`], for live memory telemetry.
+static SNAPSHOT_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum idle bytes kept in the snapshot pool, scaled down on 16-32 GiB RAM
+/// hosts so up to 512 MiB of idle `Vec<u8>` buffers do not inflate commit.
+fn snapshot_pool_limit() -> usize {
+    if crate::residency::pressured() {
+        32 << 20
+    } else if crate::residency::small_host_ram() {
+        128 << 20
+    } else if crate::residency::limited_host_ram() {
+        256 << 20
+    } else {
+        512 << 20
+    }
+}
+
+/// Immediately trims idle snapshot `Vec<u8>` buffers down to the active pressure cap.
+pub(crate) fn trim_snapshot_pool() {
+    let limit = snapshot_pool_limit();
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        let (mut kept, mut total) = (0usize, 0usize);
+        for v in pool.iter().take(snapshots_kept()) {
+            let cap = v.capacity();
+            if total.saturating_add(cap) > limit {
+                break;
+            }
+            total = total.saturating_add(cap);
+            kept += 1;
+        }
+        let gone = pool.split_off(kept);
+        SNAPSHOT_POOL_BYTES.store(total as u64, Ordering::Relaxed);
+        gone
+    };
+    drop(gone);
+}
+
+pub(crate) fn snapshot_pool_bytes() -> u64 {
+    SNAPSHOT_POOL_BYTES.load(Ordering::Relaxed)
+}
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
@@ -1600,7 +1642,11 @@ fn pooled(n: usize) -> Vec<u8> {
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
     let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
+        Some(i) => {
+            let v = pool.swap_remove(i);
+            SNAPSHOT_POOL_BYTES.fetch_sub(v.capacity() as u64, Ordering::Relaxed);
+            v
+        }
         None => Vec::with_capacity(n),
     };
     v.clear();
@@ -1622,23 +1668,25 @@ fn snapshots_kept() -> usize {
 }
 
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those the largest one and the next ones up to
+/// [`snapshot_pool_limit`] bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let limit = snapshot_pool_limit();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        let cap = v.capacity();
+        if kept > 0 && total.saturating_add(cap) > limit {
             break;
         }
+        total = total.saturating_add(cap);
         kept += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
+    SNAPSHOT_POOL_BYTES.store(total as u64, Ordering::Relaxed);
     drop(pool);
     drop(gone);
 }
