@@ -1565,7 +1565,7 @@ fn with_source<R>(request: &Request, f: impl FnOnce(&[u8]) -> Result<R, HRESULT>
         return f(bytes);
     }
     with_scratch(&SRC_SCRATCH, size, SRC_KEEP, |bytes| {
-        read_into(request, bytes).map_err(|hr| {
+        read_into(request, bytes).inspect_err(|&hr| {
             tracing::warn!(
                 options = format_args!("{:#x}", request.options),
                 offset = request.offset,
@@ -1574,7 +1574,6 @@ fn with_source<R>(request: &Request, f: impl FnOnce(&[u8]) -> Result<R, HRESULT>
                 hr = format_args!("{:#010x}", hr as u32),
                 "dstorage: request failed: reading the source"
             );
-            hr
         })?;
         f(bytes)
     })

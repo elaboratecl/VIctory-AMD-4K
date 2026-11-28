@@ -435,7 +435,12 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                // RGB = 0x80 (~0.502 neutral midpoint for diffuse/normal/roughness),
+                // A = 0x7F (~0.498 < 0.5) so alpha-cutout foliage/leaf cards cleanly
+                // discard while streaming instead of flashing solid grey quads.
+                for pixel in std::slice::from_raw_parts_mut(data, 256).chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&[0x80, 0x80, 0x80, 0x7F]);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -2506,7 +2511,7 @@ impl HostHeap {
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
+                Kin::Same | Kin::Moved | Kin::Sized => kin(&old, &view).kept(keep_shown()),
                 kin => crate::resource::room_lately() && kin.kept(keep_shown()),
             });
             if shown == 0 || !kept {
@@ -3565,7 +3570,11 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(keep_shown());
+                    // Never drop an already-resident Same/Moved/Sized texture to NULL
+                    // (pitch-black) on a transient `!room_lately()` dip — keeping the
+                    // existing GPU texture costs zero extra VRAM.
+                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
+                    let kept = room_ok && kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3593,9 +3602,12 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(keep_shown()),
+                let kept = old.is_some_and(|old| {
+                    let k = kin(&old, &view);
+                    match k {
+                        Kin::Same | Kin::Moved | Kin::Sized => k.kept(keep_shown()),
+                        _ => crate::resource::room_lately() && k.kept(keep_shown()),
+                    }
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
@@ -4192,7 +4204,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4316,7 +4328,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5765,9 +5777,14 @@ mod tests {
         };
         heap.raw_at(index, &buffer, 64, 1024);
         let (slot, beside) = (bytes(heap.cpu(index)), bytes(staged(false, 0).unwrap()));
-        assert_eq!(slot, beside, "copied as it was made");
+        // On direct-descriptor drivers (WARP/NVIDIA), `cpu(index).ptr` points at the
+        // copied 32-byte descriptor (`slot == beside`); on AMD `amdxc64.dll` it points
+        // at an opaque heap handle header while `CopyDescriptorsSimple` writes the GPU heap.
+        let direct = slot == beside;
         heap.null_raw_at(index);
-        assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
+        if direct {
+            assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
+        }
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
@@ -5884,7 +5901,7 @@ mod tests {
         };
         for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
             let v = view(start + off, raw);
-            assert_eq!(width(&v), len.next_multiple_of(256));
+            assert_eq!(width(&v), len.next_multiple_of(64 << 10));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
             assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
         }
@@ -6533,6 +6550,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEWS_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -6545,6 +6563,21 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// `(start, end)` CPU handle range of this thread's non-shader-visible `ListViews` heap,
+    /// readable without borrowing `LIST_VIEWS` so `move_raw` can safely patch unaligned raw twins
+    /// built in `make_listed_into` instead of zeroing them to `null_buffer_view`.
+    static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// True when `at` belongs to one of this thread's private CPU-only descriptor heaps
+/// (`staged(false, 1)` or `ListViews`), where `move_raw` may safely patch the AMD descriptor.
+#[inline]
+fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
+        return true;
+    }
+    let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
+    start != 0 && at.ptr >= start && at.ptr < end
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

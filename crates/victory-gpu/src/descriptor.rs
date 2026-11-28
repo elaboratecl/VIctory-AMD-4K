@@ -1118,9 +1118,11 @@ const PLACED: u32 = 2;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
-/// Bits of a placed view's address in its record: placed memory is title
-/// memory, which lies below 1 TiB. The 22 bits above them number its shape.
-const PLACED_ADDRESS_BITS: u32 = 40;
+/// Bits of a placed view's 4-byte-aligned address stored in its record:
+/// 42 stored bits shifted by `PLACED_ADDR_SHIFT = 2` cover 44 bits (16 TiB)
+/// while leaving 20 bits (1,048,576 distinct shapes) inline.
+const PLACED_ADDR_SHIFT: u32 = 2;
+const PLACED_ADDRESS_BITS: u32 = 42;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
@@ -1191,7 +1193,7 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | (address >> PLACED_ADDR_SHIFT))
 }
 
 impl Views {
@@ -1213,7 +1215,7 @@ impl Views {
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+        let address = (payload & ((1 << PLACED_ADDRESS_BITS) - 1)) << PLACED_ADDR_SHIFT;
         let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
@@ -1269,7 +1271,9 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
+                if (address & ((1 << PLACED_ADDR_SHIFT) - 1)) == 0
+                    && (address >> (PLACED_ADDRESS_BITS + PLACED_ADDR_SHIFT)) == 0
+                {
                     // Nearly every placed view has a shape seen before.
                     let known = views_read().shape_index.get(&shape).copied();
                     let shape = known.or_else(|| views_write().shape(shape));
@@ -2017,8 +2021,8 @@ mod tests {
         create_placed_uav(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
         assert_eq!(shapes(), 2);
-        // Placed memory past 1 TiB (not title memory) is a table entry.
-        (desc[10], desc[11]) = (0, 0x100);
+        // Placed memory past 16 TiB (not title memory) is a table entry.
+        (desc[10], desc[11]) = (0, 0x1000);
         create_placed_srv(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
         assert_eq!(entries(), 1);

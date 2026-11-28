@@ -2464,7 +2464,7 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
         let sync_ind = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
         let acc_ind = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
         if (sa & sync_ind) != 0 || (aa & acc_ind) != 0 {
-            sa |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+            sa |= (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32;
             aa |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
         }
         // Under VICTORY_MESH_LAUNCH=1, vertex shaders run as Amplification/Mesh
@@ -2933,7 +2933,8 @@ mod tests {
             sync_after,
             (D3D12_BARRIER_SYNC_ALL_SHADING.0
                 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
-                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0) as u32
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32
         );
         assert_eq!(access_before, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
         assert_eq!(access_after, (D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0) as u32);

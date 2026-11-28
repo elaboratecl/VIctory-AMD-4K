@@ -2121,6 +2121,20 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    // Do not evict live 3D world textures while the user is sitting in the pause
+    // menu (~250 draws/frame) unless VRAM is near critical (>= 95%), otherwise
+    // returning from pause hits `!room` and leaves characters/ground pitch-black.
+    if crate::host::world_paused() {
+        let critical_vram = matches!(
+            memory,
+            Some([budget, used, ..])
+                if budget > 0
+                    && (u128::from(used.saturating_sub(crate::pool::texture_room())) * 100) / u128::from(budget) >= 95
+        );
+        if !critical_vram {
+            return;
+        }
+    }
     if let Some(vram_pct_gate) = crate::livecfg::get_u64(crate::livecfg::Key::TextureSweepVramPct)
         && let Some([budget, used, ..]) = memory
         && budget > 0

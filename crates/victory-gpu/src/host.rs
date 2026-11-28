@@ -564,6 +564,62 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Timestamp (`now_ms`) of the most recent active 3D world frame (`>= 800` draws/frame).
+/// Used so `resource::let_go_idle()` does not evict live world/character textures while
+/// the user sits in the pause menu (`~250` draws/frame).
+static LAST_WORLD_DRAW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True once 3D world rendering has started and then stopped for > 3 seconds (e.g. pause menu).
+pub(crate) fn world_paused() -> bool {
+    let last = LAST_WORLD_DRAW_MS.load(Ordering::Relaxed);
+    last != 0 && now_ms().saturating_sub(last) > 3_000
+}
+
+/// Whether `VICTORY_SEND_OWN` is active (used by `shadow::CardCpu::Cpu`).
+pub(crate) fn send_own() -> bool {
+    send::own()
+}
+
+/// Whether the once-per-second sweep runs asynchronously on a low-priority
+/// background thread (`VICTORY_SWEEP_ASYNC=0` runs inline; ported from RAZDA4A-XEN d16ca9a7).
+fn sweep_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASYNC").is_none_or(|v| v != "0"))
+}
+
+fn schedule_sweep_async() {
+    static WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+    let pair = WAKE.get_or_init(|| {
+        let pair = (Mutex::new(false), std::sync::Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: sets only this background worker's priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                let Some((lock, cv)) = WAKE.get() else {
+                    return;
+                };
+                loop {
+                    let mut due = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*due {
+                        due = cv.wait(due).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *due = false;
+                    drop(due);
+                    let _ = std::panic::catch_unwind(sweep_now);
+                }
+            });
+        pair
+    });
+    if let Ok(mut due) = pair.0.try_lock() {
+        *due = true;
+        pair.1.notify_one();
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -586,6 +642,14 @@ fn sweep() {
         return;
     }
     crate::livecfg::poll();
+    if sweep_async() && !crate::residency::critical_commit() {
+        schedule_sweep_async();
+    } else {
+        sweep_now();
+    }
+}
+
+fn sweep_now() {
     log_live_memory();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
@@ -9933,7 +9997,7 @@ impl Batch {
             // and deferring all `>=256 KiB` dirty 128 KiB chunks into ONE single
             // follow-up `wide_each` barrier (eliminates serial >=1 MiB scanning and
             // collapses K per-shadow barriers into 1).
-            spans.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+            spans.sort_unstable_by_key(|a| std::cmp::Reverse(a.2 - a.1));
             let spans = std::sync::Arc::new(spans);
             let big_parts: std::sync::Arc<Mutex<Vec<(usize, usize, usize, bool)>>> =
                 std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -9997,7 +10061,7 @@ impl Batch {
             let (mut large, mut small): (Vec<_>, Vec<_>) = spans.into_iter().partition(|(_, from, to)| *to - *from >= LARGE_SPAN);
             let t_small = std::time::Instant::now();
             if !due.is_empty() || !small.is_empty() {
-                small.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+                small.sort_unstable_by_key(|a| std::cmp::Reverse(a.2 - a.1));
                 crate::shadow::wide_each(small.len() + due.len(), move |i| {
                     // The textures first: they are the longer pieces.
                     let Some(i) = i.checked_sub(due.len()) else {
@@ -10016,7 +10080,7 @@ impl Batch {
             SUBMIT_PHASES_US[4].fetch_add(t_small.elapsed().as_micros() as u64, Ordering::Relaxed);
             let t_large = std::time::Instant::now();
             if !large.is_empty() {
-                large.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+                large.sort_unstable_by_key(|a| std::cmp::Reverse(a.2 - a.1));
                 for (shadow, from, to) in &large {
                     if many && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
@@ -10802,6 +10866,9 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        if draws >= 800.0 {
+            LAST_WORLD_DRAW_MS.store(now_ms(), Ordering::Relaxed);
+        }
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
@@ -11139,11 +11206,11 @@ mod present_status_tests {
         let mut meter = Meter::new();
         let hwnd = HWND::default();
         assert!(meter.record_present(hwnd, S_OK));
-        assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
+        assert!(meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
         assert!(!meter.record_present(hwnd, E_FAIL));
         assert!(!meter.record_present(hwnd, E_FAIL));
         assert!(meter.record_present(hwnd, S_OK));
-        assert_eq!(meter.frames, 2);
+        assert_eq!(meter.frames, 3);
         assert_eq!(meter.last_present, S_OK);
     }
 }

@@ -226,6 +226,7 @@ pub(crate) enum Timed {
     /// Ours in front of the lists, the steps done on the card.
     Steps,
     /// The compare of copies in the card's memory, behind the lists.
+    #[allow(dead_code)]
     Compare,
     /// Another of ours (the timeline's stamps).
     Other,

@@ -566,6 +566,23 @@ pub(crate) fn pipeline(
         )
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
+    if store_later() {
+        if let Ok(_stores) = library.saving.try_read() {
+            let _all = one_call();
+            let _call = call("store", name);
+            storing.next("pipeline: store a PSO in the driver library");
+            // SAFETY: a live pipeline; a name already stored is refused harmlessly.
+            if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+                library.added.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            PENDING_STORES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((wide.clone(), pso.clone()));
+        }
+        return Ok(pso);
+    }
     let _all = one_call();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
@@ -576,6 +593,31 @@ pub(crate) fn pipeline(
         library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)
+}
+
+/// Whether newly built pipelines hand themselves out immediately when a library
+/// save is in progress, deferring `StorePipeline` until the save lock releases
+/// (`VICTORY_LIBRARY_STORE_LATER=1`, ported from cool_fox 4a028f31).
+fn store_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_STORE_LATER").is_ok_and(|v| v.trim() == "1"))
+}
+
+static PENDING_STORES: Mutex<Vec<(HSTRING, ID3D12PipelineState)>> = Mutex::new(Vec::new());
+
+fn drain_pending_stores(library: &Library) {
+    let pending = std::mem::take(&mut *PENDING_STORES.lock().unwrap_or_else(|e| e.into_inner()));
+    if pending.is_empty() {
+        return;
+    }
+    let _all = one_call();
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    for (wide, pso) in pending {
+        // SAFETY: live pipeline and null-terminated UTF-16 name.
+        if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -626,6 +668,7 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
+    drain_pending_stores(library);
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();

@@ -152,6 +152,7 @@ static STAMPED: Mutex<(u64, u64, u64, Vec<usize>)> = Mutex::new((0, 0, 0, Vec::n
 
 /// The title's GPU timestamp at `at` was given the value `now` (ticks of 10
 /// ns).
+#[allow(dead_code)]
 pub(crate) fn stamped(at: usize, now: u64) {
     if !on() {
         return;
@@ -168,6 +169,7 @@ pub(crate) fn stamped(at: usize, now: u64) {
 
 /// The viewports' sizes seen (each said once): whether the title draws its
 /// scene at sizes of its choice.
+#[allow(dead_code)]
 pub(crate) fn viewport(width: u32, height: u32) {
     if !on() || width < 1024 || height < 576 {
         return;

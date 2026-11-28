@@ -265,16 +265,20 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     let hmax = high_max_bytes();
-    if high_on() && len >= high_min_bytes() && (hmax == 0 || len <= hmax) {
-        if let Some(placed) = place_high(start, len) {
-            return Some(placed);
-        }
+    if high_on()
+        && len >= high_min_bytes()
+        && (hmax == 0 || len <= hmax)
+        && let Some(placed) = place_high(start, len)
+    {
+        return Some(placed);
     }
     let pmax = private_max_bytes();
-    if private_on() && len >= private_min_bytes() && (pmax == 0 || len <= pmax) {
-        if let Some(placed) = place_private(start, len) {
-            return Some(placed);
-        }
+    if private_on()
+        && len >= private_min_bytes()
+        && (pmax == 0 || len <= pmax)
+        && let Some(placed) = place_private(start, len)
+    {
+        return Some(placed);
     }
     None
 }
@@ -346,7 +350,7 @@ pub(crate) fn place_high_in(device: &ID3D12Device, start: u64, len: u64) -> Resu
                 return Err(None);
             }
             let offset = stretch_offset + (at - first);
-            if offset % K64 != 0 {
+            if !offset.is_multiple_of(K64) {
                 return Err(Some(format!("unaligned section offset {offset:#x}")));
             }
             // SAFETY: the section of a view the title has; the runtime keeps

@@ -82,4 +82,8 @@ Thumbs.db
 /HANDOFF.md
 victory_live*.log
 victory_gpu_profile.log
+*.log
+profile_stage*.txt
+timeline_stage*.json
+/record_bench.cmd
 top_shaders*/
