@@ -544,16 +544,26 @@ impl<T> SparePool<T> {
 
     fn trim_to(&mut self, limit: u64) {
         while self.bytes > limit {
-            let Some((&largest, _)) = self.buckets.iter().next_back() else {
+            // Trim proportionally from the bucket holding the most bytes (preferring
+            // buckets with >1 spare so every active size class keeps a warm spare
+            // instead of 64 KiB bursts evicting all 128 KiB-1 MiB buckets).
+            let victim = self
+                .buckets
+                .iter()
+                .filter(|(_, v)| v.len() > 1)
+                .max_by_key(|&(&sz, v)| (sz.saturating_mul(v.len() as u64), sz))
+                .or_else(|| self.buckets.iter().next_back())
+                .map(|(&sz, _)| sz);
+            let Some(victim) = victim else {
                 self.bytes = 0;
                 break;
             };
-            if let Some(bucket) = self.buckets.get_mut(&largest) {
+            if let Some(bucket) = self.buckets.get_mut(&victim) {
                 if bucket.pop().is_some() {
-                    self.bytes = self.bytes.saturating_sub(largest);
+                    self.bytes = self.bytes.saturating_sub(victim);
                 }
                 if bucket.is_empty() {
-                    self.buckets.remove(&largest);
+                    self.buckets.remove(&victim);
                 }
             }
         }
@@ -570,13 +580,13 @@ fn shared_pool_limit() -> u64 {
     if !shadow_pool_on() {
         0
     } else if crate::residency::critical_commit() {
-        16 << 20
+        24 << 20
     } else if crate::residency::pressured() {
-        48 << 20
-    } else if crate::residency::limited_host_ram() {
         64 << 20
+    } else if crate::residency::limited_host_ram() {
+        80 << 20
     } else {
-        96 << 20
+        128 << 20
     }
 }
 
@@ -6727,8 +6737,8 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     /// back into `SPARE_SHARED` instead of starving it and triggering WDDM
     /// `CreateCommittedResource` / `dxgmms2.sys` paging stalls.
     const MANY: usize = 512;
-    const LATELY: u64 = 2048;
-    const PRUNE_INTERVAL: u64 = 2048;
+    const LATELY: u64 = 1024;
+    const PRUNE_INTERVAL: u64 = 512;
     /// The largest, and no view the title made on purpose: off its elements.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(2) {
@@ -6749,10 +6759,15 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
             return Some(shadow.clone());
         }
     }
-    // Allocate/recycle a 64 KiB-aligned shared buffer completely outside `EXACT.write()`.
-    // D3D12 committed buffers already allocate in 64 KiB physical units; rounding to 64 KiB
-    // costs zero extra RAM and lets misaligned ring views hit the recycled `SPARE_SHARED` pool.
-    let alloc = len.next_multiple_of(64 << 10);
+    // Allocate/recycle a power-of-two (<= 1 MiB) or 256 KiB-aligned shared buffer
+    // outside `EXACT.write()`, collapsing fragmented 64 KiB step buckets into a few
+    // hot size classes so `SPARE_SHARED` absorbs transient ring views without
+    // triggering `CreateCommittedResource + MakeResident + mapped()` stalls.
+    let alloc = if len <= (1 << 20) {
+        len.next_multiple_of(64 << 10).next_power_of_two()
+    } else {
+        len.next_multiple_of(256 << 10)
+    };
     let (buffer, data, actual_alloc) = take_shared_buffer_exact(host()?, alloc, len)?;
     // Immediately seed `[0..len]` from title memory so newly created bindless
     // descriptors in lists #2..#N (after the frame's once-per-frame heap buffer

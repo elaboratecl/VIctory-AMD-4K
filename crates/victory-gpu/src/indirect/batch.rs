@@ -257,10 +257,47 @@ impl Table {
     }
 }
 
+/// Records the pass over the table at `jobs` via [`crate::host::rec::Rec`],
+/// coalescing opening/closing barriers with surrounding list barriers.
+pub(super) fn record_rec(
+    c: &Clamp,
+    rec: &crate::host::rec::Rec,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+) {
+    let after = transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    );
+    // SAFETY: an open list; our root signature and pipeline; live buffers:
+    // the sources and the table are read in the common state (promoted).
+    unsafe {
+        rec.barriers(&[
+            uav_barrier(),
+            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        let raw = rec.raw();
+        raw.SetComputeRootSignature(&c.root);
+        raw.SetPipelineState(&c.pso);
+        for (i, source) in sources.into_iter().enumerate() {
+            raw.SetComputeRootShaderResourceView(i as u32, source);
+        }
+        raw.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+        raw.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+        raw.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        rec.Dispatch(JOBS.div_ceil(64), 1, 1);
+        rec.barriers(&[after]);
+    }
+}
+
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
