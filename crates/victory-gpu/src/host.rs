@@ -1404,6 +1404,19 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// Out-of-memory retries of a prelude back off from 5 ms, doubling, and
+    /// stop after the eighth attempt.
+    #[test]
+    fn prelude_retries_back_off_then_stop() {
+        let delays: Vec<Option<u64>> = (1..=8).map(super::prelude_retry_delay_ms).collect();
+        assert_eq!(
+            delays,
+            [Some(5), Some(10), Some(20), Some(40), Some(80), Some(160), Some(320), None]
+        );
+        assert_eq!(super::prelude_retry_delay_ms(0), None);
+        assert_eq!(super::prelude_retry_delay_ms(9), None);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -1635,6 +1648,13 @@ thread_local! {
     /// already queued in `defer_refresh` for the current recording epoch.
     static REFRESH_TLS: std::cell::RefCell<[(usize, u64, usize, usize, usize); 64]> =
         const { std::cell::RefCell::new([(0, 0, 0, 0, 0); 64]) };
+}
+
+/// How long to wait before attempt `attempt + 1` of making a prelude, after
+/// attempt `attempt` (counted from 1) ran out of memory; `None` once the 8
+/// attempts are used up. About 635 ms in all.
+fn prelude_retry_delay_ms(attempt: u32) -> Option<u64> {
+    (1..8).contains(&attempt).then(|| 5u64 << (attempt - 1))
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -5074,29 +5094,47 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
+    /// An allocator and a closed list for a prelude. Running out of memory is
+    /// often a short spike, so that error alone is retried after a pause
+    /// ([`prelude_retry_delay_ms`]); any other error fails at once.
     fn make_prelude(&self) -> Option<Prelude> {
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                list.Close()?;
-                Ok((allocator, list))
-            })()
-        };
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        match made {
-            Ok(prelude) => {
-                PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
-                Some(prelude)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "no host list for a prelude");
-                None
+        let mut attempt = 1u32;
+        loop {
+            // SAFETY: plain object creation.
+            let made: windows::core::Result<Prelude> = unsafe {
+                (|| {
+                    let allocator: ID3D12CommandAllocator =
+                        self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList =
+                        self.device
+                            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    list.Close()?;
+                    Ok((allocator, list))
+                })()
+            };
+            match made {
+                Ok(prelude) => {
+                    if attempt > 1 {
+                        tracing::info!(attempt, "a prelude was made after retrying");
+                    }
+                    PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
+                    return Some(prelude);
+                }
+                Err(e) => {
+                    let delay = if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                        prelude_retry_delay_ms(attempt)
+                    } else {
+                        None
+                    };
+                    let Some(delay) = delay else {
+                        tracing::warn!(error = %e, attempts = attempt, "no host list for a prelude");
+                        return None;
+                    };
+                    crate::residency::allocation_error(&e);
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    attempt += 1;
+                }
             }
         }
     }
