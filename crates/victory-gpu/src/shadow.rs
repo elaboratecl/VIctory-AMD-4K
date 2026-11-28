@@ -6514,9 +6514,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
+/// bytes), each with the asking tick that last took it.
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+static EXACT: std::sync::OnceLock<RwLock<std::collections::HashMap<(u64, u64), (Arc<Shadow>, AtomicU64)>>> =
+    std::sync::OnceLock::new();
+static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
+static EXACT_NEXT_PRUNE: AtomicU64 = AtomicU64::new(0);
+
+#[allow(clippy::type_complexity)]
+fn exact_map() -> &'static RwLock<std::collections::HashMap<(u64, u64), (Arc<Shadow>, AtomicU64)>> {
+    EXACT.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
+}
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -6535,63 +6543,80 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The copy is brought up to date and written back like any other (a list
 /// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
-/// those not asked for lately go once there are many (ring positions
-/// change every frame).
+/// those not asked for lately go periodically once there are many (ring
+/// positions change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
+    /// Copies kept before idle ones are pruned, how many askings an idle copy
+    /// stays for, and minimum askings between full prunes (avoids O(N^2)
+    /// `map.retain` + COM refcount storms under high miss rates).
+    const MANY: usize = 1024;
+    const LATELY: u64 = 8192;
+    const PRUNE_INTERVAL: u64 = 8192;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut evicted: Vec<Arc<Shadow>> = Vec::new();
-    let shadow = {
-        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-        let (tick, map) = &mut *guard;
-        *tick += 1;
-        let now = *tick;
-        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-            *used = now;
+    let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    let map = exact_map();
+    // Fast read-only hit path: zero exclusive lock contention across recording threads.
+    {
+        let guard = map.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((shadow, used)) = guard.get(&(address, len)) {
+            used.store(now, Ordering::Relaxed);
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
             return Some(shadow.clone());
         }
-        if map.len() >= MANY {
-            // Held by the map alone (no list), its buffer by the copy alone (no
-            // slot shows it), and not asked for lately.
-            map.retain(|_, (shadow, used)| {
-                let keep = Arc::strong_count(shadow) > 1
-                    || crate::host::references(&shadow.buffer) > 1
-                    || *used + LATELY > now;
-                if !keep {
-                    evicted.push(shadow.clone());
-                }
-                keep
-            });
+    }
+    // Allocate/recycle the 64 KiB-aligned shared buffer completely outside `EXACT.write()`.
+    // D3D12 committed buffers already allocate in 64 KiB physical units; rounding to 64 KiB
+    // costs zero extra RAM and lets misaligned ring views hit the recycled `SPARE_SHARED` bucket.
+    let alloc = len.next_multiple_of(64 << 10);
+    let (buffer, data) = take_shared_buffer(host()?, alloc)?;
+    #[cfg(feature = "diagnostics")]
+    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut candidate = Shadow::new(buffer, data, gpu, address, len);
+    candidate.alloc_size = alloc;
+    let candidate = Arc::new(candidate);
+
+    let mut evicted: Vec<Arc<Shadow>> = Vec::new();
+    let (winner, inserted) = {
+        let mut guard = map.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((existing, used)) = guard.get(&(address, len)) {
+            used.store(now, Ordering::Relaxed);
+            existing.used.store(crate::host::moment(), Ordering::Relaxed);
+            (existing.clone(), false)
+        } else {
+            let next_prune = EXACT_NEXT_PRUNE.load(Ordering::Relaxed);
+            if guard.len() >= MANY && now >= next_prune {
+                EXACT_NEXT_PRUNE.store(now.saturating_add(PRUNE_INTERVAL), Ordering::Relaxed);
+                // Check cheap timestamp & Arc count BEFORE COM AddRef/Release (`references`).
+                guard.retain(|_, (shadow, used)| {
+                    let keep = used.load(Ordering::Relaxed).saturating_add(LATELY) > now
+                        || Arc::strong_count(shadow) > 1
+                        || crate::host::references(&shadow.buffer) > 1;
+                    if !keep {
+                        evicted.push(shadow.clone());
+                    }
+                    keep
+                });
+            }
+            guard.insert((address, len), (candidate.clone(), AtomicU64::new(now)));
+            EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            OWN_MADE.fetch_add(1, Ordering::Relaxed);
+            (candidate.clone(), true)
         }
-        // D3D12 committed buffers already allocate in 64 KiB physical units;
-        // rounding to 64 KiB costs zero extra RAM and lets virtually all
-        // misaligned ring views hit the same recycled `SPARE_SHARED` bucket.
-        let alloc = len.next_multiple_of(64 << 10);
-        let (buffer, data) = take_shared_buffer(host()?, alloc)?;
-        crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, data, gpu, address, len);
-        shadow.alloc_size = alloc;
-        let shadow = Arc::new(shadow);
-        map.insert((address, len), (shadow.clone(), now));
-        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-        OWN_MADE.fetch_add(1, Ordering::Relaxed);
-        shadow
     };
+    if !inserted {
+        drop(candidate);
+    }
     for old in evicted {
         crate::host::retire(old);
     }
-    Some(shadow)
+    Some(winner)
 }
 
 /// Copies of single views' bytes made since the start.
@@ -6606,7 +6631,7 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let kept = exact_map().read().unwrap_or_else(|e| e.into_inner()).len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
