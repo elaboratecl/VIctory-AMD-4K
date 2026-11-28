@@ -5997,19 +5997,32 @@ type Found = (u64, u64, bool, u64, std::sync::Weak<Shadow>);
 /// A covered `[start, end)` range, the `BUFFERS_CHANGED` generation, and the shadow.
 type FoundRange = (u64, u64, u64, std::sync::Weak<Shadow>);
 
-thread_local! {
-    /// The last answers of [`lookup`] out of [`BUFFERS`] and [`LOOSE`], by a hash of the
-    /// ask: the same buffers and windows are asked about draw after draw across recording threads.
-    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
-    static FOUND_CELLS: std::cell::RefCell<[FoundRange; FOUND_CELLS_LEN]> =
-        const { std::cell::RefCell::new([const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_CELLS_LEN]) };
+struct FoundCache {
+    exact: Vec<Found>,
+    cells: [FoundRange; FOUND_CELLS_LEN],
 }
 
-/// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
+impl FoundCache {
+    const fn new() -> Self {
+        Self {
+            exact: Vec::new(),
+            cells: [const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_CELLS_LEN],
+        }
+    }
+}
+
+thread_local! {
+    /// Combined per-thread answer + 4 MiB cell range cache for [`lookup`]:
+    /// single TLS lookup and `RefCell::borrow()` covers both exact and cell hits.
+    static FOUND_CACHE: std::cell::RefCell<FoundCache> = const { std::cell::RefCell::new(FoundCache::new()) };
+}
+
+/// Whether [`FOUND_CACHE`] is kept (`VICTORY_QUICK_FIND=0`: not).
 fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
+#[inline]
 fn found_at(address: u64, len: u64, any: bool) -> usize {
     let h = (address ^ len.rotate_left(32) ^ u64::from(any)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     ((h >> 52) as usize) & (FOUND_MOST - 1)
@@ -6042,30 +6055,26 @@ fn note_found_window(shadow: &Shadow, address: u64, len: u64) {
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
+#[inline]
 fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
-    let exact_hit = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, kind, at, shadow) = f.get(found_at(address, len, any))?;
-        ((*a, *n, *kind, *at) == (address, len, any, changed)).then(|| shadow.upgrade()).flatten()
-    });
-    let shadow = match exact_hit {
-        Some(shadow) => shadow,
-        None => {
-            if any && fine() {
-                return None;
-            }
-            let end = address.checked_add(len.max(1))?;
-            let idx = found_cell_at(address);
-            FOUND_CELLS.with(|r| {
-                let r = r.borrow();
-                let (start, r_end, at, weak) = &r[idx];
-                (*at == changed && address >= *start && end <= *r_end)
-                    .then(|| weak.upgrade())
-                    .flatten()
-            })?
+    let shadow = FOUND_CACHE.with(|c| {
+        let c = c.borrow();
+        if let Some((a, n, kind, at, shadow)) = c.exact.get(found_at(address, len, any))
+            && (*a, *n, *kind, *at) == (address, len, any, changed)
+            && let Some(shadow) = shadow.upgrade()
+        {
+            return Some(shadow);
         }
-    };
+        if any && fine() {
+            return None;
+        }
+        let end = address.checked_add(len.max(1))?;
+        let (start, r_end, at, weak) = &c.cells[found_cell_at(address)];
+        (*at == changed && address >= *start && end <= *r_end)
+            .then(|| weak.upgrade())
+            .flatten()
+    })?;
     // `Weak::upgrade` performs an AcqRel atomic RMW (full barrier on x86-64);
     // re-checking `BUFFERS_CHANGED` with Acquire verifies no eviction raced
     // with the upgrade without an explicit `mfence`.
@@ -6078,12 +6087,12 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 
 /// Remembers an answer given while `changed` was the count.
 fn remember(address: u64, len: u64, any: bool, changed: u64, shadow: &Arc<Shadow>) {
-    FOUND.with(|f| {
-        let mut f = f.borrow_mut();
-        if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, false, 0, std::sync::Weak::new()));
+    FOUND_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.exact.is_empty() {
+            c.exact.resize_with(FOUND_MOST, || (0, 0, false, 0, std::sync::Weak::new()));
         }
-        f[found_at(address, len, any)] = (address, len, any, changed, Arc::downgrade(shadow));
+        c.exact[found_at(address, len, any)] = (address, len, any, changed, Arc::downgrade(shadow));
     });
 }
 
@@ -6094,11 +6103,11 @@ fn remember_range(start: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
     if last_cell.saturating_sub(first_cell) >= 8 {
         return;
     }
-    FOUND_CELLS.with(|r| {
-        let mut r = r.borrow_mut();
+    FOUND_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
         for cell in first_cell..=last_cell {
             let idx = ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
-            r[idx] = (start, end, changed, Arc::downgrade(shadow));
+            c.cells[idx] = (start, end, changed, Arc::downgrade(shadow));
         }
     });
 }

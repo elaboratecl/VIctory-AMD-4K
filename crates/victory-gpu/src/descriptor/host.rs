@@ -3058,11 +3058,14 @@ impl HostHeap {
     /// from this thread's descriptor cache (kept across lists & frames until a
     /// buffer is actually removed/evicted, `buffers_removed()`, or the cache
     /// fills up), else as [`HostHeap::make_at`] does.
-    /// Fused `make_listed` + `listed_buffer`/`listed_view` + `note_listed` in ONE
-    /// thread-local `LIST_VIEWS` lookup per table slot.
+    /// Fused `make_listed` + `listed_buffer`/`listed_view` + `note_listed` using a
+    /// table-hoisted `&mut ListViews` borrow (zero per-slot TLS lookup, zero `Arc<Shadow>`
+    /// or `View` clone on `ReadBuffer` / `ReadView` hits).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn make_listed_step(
+    pub(crate) fn make_listed_step_in<'a>(
         &self,
+        views: &'a mut ListViews,
+        frame: u64,
         list: &crate::host::HostList,
         batch: &mut DescriptorCopyBatch,
         recording: u64,
@@ -3073,153 +3076,134 @@ impl HostHeap {
         list_epoch: u64,
         tested_depth_id: usize,
         title_slot: Option<u32>,
-    ) -> Option<(ListedStep, bool)> {
+    ) -> Option<(ListedStep<'a>, bool)> {
         if self.sampler || words[0] != super::VIEW_TAG {
             return None;
         }
-        let frame = crate::frame::current();
-        let buffers_gen = crate::shadow::buffers_removed();
-        let heap_id = self.id;
-        LIST_VIEWS.with(|views| {
-            let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
+        let twins = self.twins.get(index as usize).is_some();
+        let (base_start, base_step) = (views.start, views.step);
+        let slot_of = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base_start + i as usize * base_step,
+        };
+        let made = if views.made.contains_key(&words) {
+            let made = views.made.get_mut(&words).unwrap();
+            if made.listed.texture && made.made_recording != recording {
+                // Refresh texture views once per command-list recording in
+                // case a mid-frame texture upload changed mip/prefill state.
+                batch.flush();
+                let kept = make_twinned(&made.view, slot_of(made.at), Some(slot_of(made.at + 1)))?;
+                made.kept = kept;
+                made.made_recording = recording;
+                made.listed.tabled = None;
             }
-            let views = views.as_mut()?;
-            if views.buffers_gen != buffers_gen
-                || views.heap_id != heap_id
-                || frame.saturating_sub(views.frame) >= 16
-            {
+            if let Some(cbv_size) = made.in_place_cbv {
+                crate::port_cbv::in_place(cbv_size);
+            }
+            made
+        } else {
+            let view = super::view_at(words[1], words[2])?;
+            if 2 * views.made.len() as u32 + 2 > ListViews::SLOTS {
+                // Reset once full so fresh views stay cached instead of falling
+                // back to uncached `make_at` for the rest of the 16-frame window.
                 batch.flush();
                 views.frame = frame;
-                views.buffers_gen = buffers_gen;
-                views.heap_id = heap_id;
                 views.made.clear();
             }
-            let twins = self.twins.get(index as usize).is_some();
-            let (base_start, base_step) = (views.start, views.step);
-            let slot_of = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: base_start + i as usize * base_step,
-            };
-            let made = if let Some(made) = views.made.get_mut(&words) {
-                if made.listed.texture && made.made_recording != recording {
-                    // Refresh texture views once per command-list recording in
-                    // case a mid-frame texture upload changed mip/prefill state.
-                    batch.flush();
-                    let kept = make_twinned(&made.view, slot_of(made.at), Some(slot_of(made.at + 1)))?;
-                    made.kept = kept;
-                    made.made_recording = recording;
-                    made.listed.tabled = None;
-                }
-                if let Some(cbv_size) = made.in_place_cbv {
-                    crate::port_cbv::in_place(cbv_size);
-                }
-                made
-            } else {
-                let view = super::view_at(words[1], words[2])?;
-                if 2 * views.made.len() as u32 + 2 > ListViews::SLOTS {
-                    // Reset once full so fresh views stay cached instead of falling
-                    // back to uncached `make_at` for the rest of the 16-frame window.
-                    batch.flush();
-                    views.frame = frame;
-                    views.made.clear();
-                }
-                let at = 2 * views.made.len() as u32;
-                let (twin, kept, in_place_cbv, buffer_info) = match view {
-                    View::Constant(address, size) => {
-                        if !crate::port_cbv::in_place_on() {
-                            return None;
-                        }
-                        let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())?;
-                        if !constant_raw_into(
-                            &shadow.buffer,
-                            shadow.gpu(address),
-                            shadow.offset(address),
-                            shadow.width(),
-                            size,
-                            slot_of(at),
-                            slot_of(at + 1),
-                        ) {
-                            return None;
-                        }
-                        crate::port_cbv::in_place(size);
-                        (true, Some(shadow.buffer.clone()), Some(size), None)
+            let at = 2 * views.made.len() as u32;
+            let (twin, kept, in_place_cbv, buffer_info) = match view {
+                View::Constant(address, size) => {
+                    if !crate::port_cbv::in_place_on() {
+                        return None;
                     }
-                    _ => {
-                        let twin = twinned(&view);
-                        let kept = make_twinned(&view, slot_of(at), Some(slot_of(at + 1)))?;
-                        let is_tex = is_texture_view(&view);
-                        let buffer_info = if !is_tex { buffer_copy_with_parent(&view) } else { None };
-                        (twin, kept, None, buffer_info)
+                    let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())?;
+                    if !constant_raw_into(
+                        &shadow.buffer,
+                        shadow.gpu(address),
+                        shadow.offset(address),
+                        shadow.width(),
+                        size,
+                        slot_of(at),
+                        slot_of(at + 1),
+                    ) {
+                        return None;
                     }
-                };
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: in_place_cbv.is_none() && is_texture_view(&view),
-                    in_place_cbv: in_place_cbv.is_some(),
-                    has_buffer: buffer_info.is_some(),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.entry(words).or_insert(ListView {
-                    view,
-                    at,
-                    twin,
-                    kept,
-                    listed,
-                    made_recording: recording,
-                    in_place_cbv,
-                    buffer_info,
-                })
+                    crate::port_cbv::in_place(size);
+                    (true, Some(shadow.buffer.clone()), Some(size), None)
+                }
+                _ => {
+                    let twin = twinned(&view);
+                    let kept = make_twinned(&view, slot_of(at), Some(slot_of(at + 1)))?;
+                    let is_tex = is_texture_view(&view);
+                    let buffer_info = if !is_tex { buffer_copy_with_parent(&view) } else { None };
+                    (twin, kept, None, buffer_info)
+                }
             };
-            batch.push(self, index, slot_of(made.at));
-            if made.twin && twins {
-                batch.push(self, self.raw + index, slot_of(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                self.clear_twin(index);
-            }
-            self.dynamic_keep(list, index, made.kept.as_ref());
-            if made.listed.in_place_cbv {
-                return Some((ListedStep::Done, false));
-            }
-            let kind = used_kind.or_else(|| is_selected.then_some(made.listed.kind).flatten());
-            let mut mirror_after = false;
-            if let Some(title) = title_slot
-                && made.listed.texture
-                && (made.listed.tabled != Some((title, kind.is_some()))
-                    || (tabled_reread() && kind.is_some() && self.texture_slot_queued(title)))
-            {
-                made.listed.tabled = Some((title, kind.is_some()));
-                self.texture_slot_tabled(title, kind.is_some());
-                mirror_after = kind.is_some();
-            }
-            let step = match kind {
-                None => ListedStep::Done,
-                Some(k) => {
-                    if k == victory_shader::ResourceType::Srv
-                        && made.listed.ready.0 == list_epoch
-                        && made.listed.ready.1 == tested_depth_id
-                    {
-                        if made.listed.ready.2 {
-                            ListedStep::ReadyDepth
-                        } else {
-                            ListedStep::Done
-                        }
-                    } else if made.listed.has_buffer
-                        && let Some(resolved) = made.buffer_info.clone()
-                    {
-                        if k == victory_shader::ResourceType::Srv {
-                            made.listed.ready = (list_epoch, tested_depth_id, false);
-                        }
-                        ListedStep::ReadBuffer(k, resolved)
+            let listed = Listed {
+                kind: crate::draw::view_kind(&view),
+                texture: in_place_cbv.is_none() && is_texture_view(&view),
+                in_place_cbv: in_place_cbv.is_some(),
+                has_buffer: buffer_info.is_some(),
+                ready: (0, 0, false),
+                tabled: None,
+            };
+            views.made.entry(words).or_insert(ListView {
+                view,
+                at,
+                twin,
+                kept,
+                listed,
+                made_recording: recording,
+                in_place_cbv,
+                buffer_info,
+            })
+        };
+        batch.push(self, index, slot_of(made.at));
+        if made.twin && twins {
+            batch.push(self, self.raw + index, slot_of(made.at + 1));
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.clear_twin(index);
+        }
+        self.dynamic_keep(list, index, made.kept.as_ref());
+        if made.listed.in_place_cbv {
+            return Some((ListedStep::Done, false));
+        }
+        let kind = used_kind.or_else(|| is_selected.then_some(made.listed.kind).flatten());
+        let mut mirror_after = false;
+        if let Some(title) = title_slot
+            && made.listed.texture
+            && (made.listed.tabled != Some((title, kind.is_some()))
+                || (tabled_reread() && kind.is_some() && self.texture_slot_queued(title)))
+        {
+            made.listed.tabled = Some((title, kind.is_some()));
+            self.texture_slot_tabled(title, kind.is_some());
+            mirror_after = kind.is_some();
+        }
+        let step = match kind {
+            None => ListedStep::Done,
+            Some(k) => {
+                if k == victory_shader::ResourceType::Srv
+                    && made.listed.ready.0 == list_epoch
+                    && made.listed.ready.1 == tested_depth_id
+                {
+                    if made.listed.ready.2 {
+                        ListedStep::ReadyDepth
                     } else {
-                        ListedStep::ReadView(k, made.view.clone())
+                        ListedStep::Done
                     }
+                } else if made.listed.has_buffer
+                    && let Some(resolved) = made.buffer_info.as_ref()
+                {
+                    if k == victory_shader::ResourceType::Srv {
+                        made.listed.ready = (list_epoch, tested_depth_id, false);
+                    }
+                    ListedStep::ReadBuffer(k, resolved)
+                } else {
+                    ListedStep::ReadView(k, &made.view)
                 }
-            };
-            Some((step, mirror_after))
-        })
+            }
+        };
+        Some((step, mirror_after))
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6992,7 +6976,7 @@ struct ListView {
     buffer_info: Option<ResolvedBuffer>,
 }
 
-struct ListViews {
+pub(crate) struct ListViews {
     frame: u64,
     buffers_gen: u64,
     heap_id: u64,
@@ -7031,6 +7015,33 @@ impl ListViews {
             })
         }
     }
+
+    #[inline]
+    pub(crate) fn is_stale(&self, heap_id: u64, frame: u64, buffers_gen: u64) -> bool {
+        self.buffers_gen != buffers_gen
+            || self.heap_id != heap_id
+            || frame.saturating_sub(self.frame) >= 16
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self, heap_id: u64, frame: u64, buffers_gen: u64) {
+        self.frame = frame;
+        self.buffers_gen = buffers_gen;
+        self.heap_id = heap_id;
+        self.made.clear();
+    }
+
+    #[inline]
+    pub(crate) fn buffer(&self, words: [u32; 3]) -> Option<&ResolvedBuffer> {
+        self.made.get(&words)?.buffer_info.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn set_ready(&mut self, words: [u32; 3], ready: (u64, usize, bool)) {
+        if let Some(made) = self.made.get_mut(&words) {
+            made.listed.ready = ready;
+        }
+    }
 }
 
 thread_local! {
@@ -7052,33 +7063,36 @@ fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     start != 0 && at.ptr >= start && at.ptr < end
 }
 
-/// Action returned by [`HostHeap::make_listed_step`] so `draw::State::tables`
-/// touches `LIST_VIEWS` once per slot instead of 2-3 times.
-pub(crate) enum ListedStep {
+/// Action returned by [`HostHeap::make_listed_step_in`] borrowing cached buffer/view
+/// metadata directly out of `ListViews` (zero `Arc<Shadow>` or `View` clone).
+pub(crate) enum ListedStep<'a> {
     Done,
     ReadyDepth,
-    ReadBuffer(victory_shader::ResourceType, ResolvedBuffer),
-    ReadView(victory_shader::ResourceType, View),
+    ReadBuffer(victory_shader::ResourceType, &'a ResolvedBuffer),
+    ReadView(victory_shader::ResourceType, &'a View),
 }
 
-/// Updates only `ready` on a cached `ListView` after `draw::readable` finishes.
-pub(crate) fn note_listed_ready(words: [u32; 3], ready: (u64, usize, bool)) {
+/// Borrows this thread's `ListViews` mutably ONCE per descriptor table (when `enabled`).
+#[inline]
+pub(crate) fn with_list_views_mut<R>(enabled: bool, f: impl FnOnce(Option<&mut ListViews>) -> R) -> R {
+    if !enabled {
+        return f(None);
+    }
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut()
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed.ready = ready;
+        let mut views = views.borrow_mut();
+        if views.is_none() {
+            *views = ListViews::new();
         }
-    });
+        f(views.as_mut())
+    })
 }
 
-/// Cached resolved buffer backing info for `words`, avoiding `View::clone()`,
-/// `placed_texture()`, and `buffer_copy_with_parent()` in `draw::readable`.
-pub(crate) fn listed_buffer(words: [u32; 3]) -> Option<ResolvedBuffer> {
+/// Borrows this thread's `ListViews` immutably ONCE per fresh descriptor table.
+#[inline]
+pub(crate) fn with_list_views_ref<R>(f: impl FnOnce(Option<&ListViews>) -> R) -> R {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
-        let views = views.as_ref()?;
-        views.made.get(&words)?.buffer_info.clone()
+        f(views.as_ref())
     })
 }
 
