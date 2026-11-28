@@ -221,7 +221,7 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
-const BAKE_PIXEL_SHADERS: [&str; 4] =
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
 /// Since the start: early runs of the texture pass, and those of them
@@ -496,9 +496,13 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// `list.epoch()` at which `self.targets` were all confirmed in `RENDER_TARGET`.
+    targets_ready_epoch: u64,
+    /// `(depth_resource, state, list.epoch())` last confirmed on `self.depth`.
+    depth_ready: (usize, u32, u64),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// True after a global `UAV_BARRIER(NULL)` with no intervening GPU work
@@ -1289,6 +1293,8 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        self.targets_ready_epoch = 0;
+        self.depth_ready = (0, 0, 0);
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -1423,6 +1429,8 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
+        self.targets_ready_epoch = 0;
+        self.depth_ready = (0, 0, 0);
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
             self.set_targets(list, &handles, self.depth_handle);
@@ -1619,6 +1627,8 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
+        self.targets_ready_epoch = 0;
+        self.depth_ready = (0, 0, 0);
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
             self.set_targets(list, &handles, self.depth_handle);
@@ -1657,31 +1667,35 @@ impl State {
             return false;
         }
         let l = &list.list;
-        // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
+        // Vertex buffers the input layout reads (skipped completely for mesh
+        // pipelines where `p.slots == 0` — avoids 768 B stack zero + 32 iters).
+        if p.slots != 0 {
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut count = 0;
+            let mut bits = p.slots;
+            while bits != 0 {
+                let slot = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                count = slot + 1;
+                let v = self.vertex[slot];
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
             }
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
-            }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
-        }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
+                if count > 0 {
+                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                }
             }
         }
         if indexed {
@@ -1699,8 +1713,14 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        if !self.targets.is_empty() {
+            let ep = list.epoch();
+            if self.targets_ready_epoch != ep {
+                for &t in &self.targets {
+                    crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                }
+                self.targets_ready_epoch = list.epoch();
+            }
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
@@ -1726,7 +1746,11 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            let ep = list.epoch();
+            if self.depth_ready != (self.depth, state, ep) {
+                crate::list::ensure_state(list, self.depth as This, state);
+                self.depth_ready = (self.depth, state, list.epoch());
+            }
         }
         true
     }
@@ -1767,8 +1791,8 @@ impl State {
         // With `VICTORY_TABLE_STAGES=1` (fxceless 5d659e0): stages of one draw
         // share fresh descriptor tables they both need instead of allocating
         // two separate dynamic ranges when their read depths differ.
-        let spans = if table_stages() { stage_spans(p) } else { Vec::new() };
-        let mut staged: Vec<(u64, u32)> = Vec::new();
+        let spans: &[(u8, u32, u32)] = if table_stages() { &p.stage_spans } else { &[] };
+        let mut staged: Few<(u64, u32), 8> = Few::default();
         let mut stage_tables_inline: [Option<Few<(u8, u32), 16>>; 6] = [const { None }; 6];
         let mut stage_tables_overflow: Vec<Few<(u8, u32), 16>> = Vec::new();
         for (idx, stage) in p.stages.iter().enumerate() {
@@ -1777,7 +1801,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute, &spans, &mut staged);
+            let made = self.tables(list, &t.tables, compute, spans, &mut staged);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2370,14 +2394,19 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let bake = bake_ms > 0
-            && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let bake = bake_ms > 0 && p.is_bake;
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // Fast read-only path: 99.98% of draws are neither the first of the
+        // frame nor a bake draw — avoid an unconditional `lock xchg` bounce
+        // across all recording cores on every draw call.
+        if !bake && FRAME.load(Ordering::Relaxed) == frame {
+            return;
+        }
+        let first = FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -3673,8 +3702,8 @@ impl State {
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            && match list.list6.as_ref() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
@@ -3714,7 +3743,7 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
+                None => false,
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3838,7 +3867,7 @@ impl State {
         plan: &TablePlan,
         compute: bool,
         spans: &[(u8, u32, u32)],
-        staged: &mut Vec<(u64, u32)>,
+        staged: &mut Few<(u64, u32), 8>,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -3881,10 +3910,9 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
+            let mut selected: Few<u32, 8> = Few::default();
+            if !group.indexed.is_empty() {
+                for index in &group.indexed {
                     let constant = self.user_value(
                         compute,
                         index.constant_slot,
@@ -3892,11 +3920,12 @@ impl State {
                         index.constant_dword,
                     );
                     // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+                    selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                }
+                if selected.len() > 1 {
+                    selected.sort_unstable();
+                }
+            }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             // With `VICTORY_TABLE_STAGES=1` (fxceless 5d659e0): ask for the max
             // depth across stages of this draw that snapshot this root table so
@@ -3963,7 +3992,12 @@ impl State {
                         }
                     }
                 }
-                for k in selected {
+                let mut prev_sel = u32::MAX;
+                for &k in selected.iter() {
+                    if k == prev_sel {
+                        continue;
+                    }
+                    prev_sel = k;
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4705,19 +4739,13 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
-        };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
         // One mesh record of a pipeline with the launch stage: the draw
-        // reads it itself (`crate::launch`), no clamp of ours before it.
+        // reads it itself (`crate::launch`), no clamp of ours before it, and
+        // no `host_signature` needed (~4,100 mesh launches/frame skip the lock).
         if kind == MESH
             && max == 1
             && count.is_none()
@@ -4756,6 +4784,13 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature(kind, stride))
+            .flatten()
+        else {
+            why("no host signature");
+            return false;
+        };
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before
         // their execution, after a wait for every earlier shader write.
@@ -4991,9 +5026,17 @@ mod thread_tests {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    static MADE: std::sync::RwLock<Vec<((u32, u32), ID3D12CommandSignature)>> =
+        std::sync::RwLock::new(Vec::new());
+    if let Some((_, s)) = MADE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == (kind, stride))
+    {
+        return Some(s.clone());
+    }
+    let mut made = MADE.write().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         return Some(s.clone());
     }
@@ -5130,31 +5173,7 @@ fn table_stages() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_STAGES").is_some_and(|v| v == "1"))
 }
 
-/// Per root table the stages of `p` read, the slot count up to the last entry
-/// read by a stage that also reads a constant view in it (0 if none), and up
-/// to the last entry any stage reads: `(root_param, with_constants, all)`.
-fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
-    let mut spans: Vec<(u8, u32, u32)> = Vec::new();
-    for stage in &p.stages {
-        let t = stage.translated();
-        let mut constant = [false; 256];
-        for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
-            constant[usize::from(u.slot)] = true;
-        }
-        for u in t.used.iter().filter(|u| u.root == RootType::Table) {
-            let n = u.table_offset_dwords / 8 + 1;
-            let with = if constant[usize::from(u.slot)] { n } else { 0 };
-            match spans.iter_mut().find(|s| s.0 == u.slot) {
-                Some(s) => {
-                    s.1 = s.1.max(with);
-                    s.2 = s.2.max(n);
-                }
-                None => spans.push((u.slot, with, n)),
-            }
-        }
-    }
-    spans
-}
+
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)

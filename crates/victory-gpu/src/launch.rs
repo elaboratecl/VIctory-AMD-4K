@@ -148,10 +148,8 @@ static LAUNCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// address on the card (the card reads it), or the group count the CPU
 /// knows. False if the list has no budget for a record.
 pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
-    use windows::core::Interface;
-    let l6 = match list.list.cast::<ID3D12GraphicsCommandList6>() {
-        Ok(l6) => l6,
-        Err(_) => return false,
+    let Some(l6) = list.list6.as_ref() else {
+        return false;
     };
     let budget = list.budget();
     let (direct, record, budget) = match what {
@@ -173,9 +171,32 @@ pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
         list.list.SetGraphicsRootUnorderedAccessView(roots[2], budget);
         l6.DispatchMesh(1, 1, 1);
     }
-    LAUNCHED[usize::from(matches!(what, Launch::Direct(_)))].fetch_add(1, Ordering::Relaxed);
-    each_second();
+    note_launched(matches!(what, Launch::Direct(_)));
     true
+}
+
+/// Thread-local batching for launch counters + 1-second log timer: avoids 4,550+
+/// cross-core atomic RMWs and `QueryPerformanceCounter` calls per frame.
+fn note_launched(is_direct: bool) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0, 0]) };
+    }
+    LOCAL.with(|cell| {
+        let mut c = cell.get();
+        c[usize::from(is_direct)] += 1;
+        if c[0] + c[1] >= 256 {
+            if c[0] > 0 {
+                LAUNCHED[0].fetch_add(c[0], Ordering::Relaxed);
+            }
+            if c[1] > 0 {
+                LAUNCHED[1].fetch_add(c[1], Ordering::Relaxed);
+            }
+            cell.set([0, 0]);
+            each_second();
+        } else {
+            cell.set(c);
+        }
+    });
 }
 
 /// What one launch reads.

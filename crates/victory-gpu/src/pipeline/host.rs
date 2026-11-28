@@ -400,6 +400,43 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
     /// A mesh pipeline with the amplification stage of `crate::launch`.
     pub(crate) launch: Option<Launch>,
+    /// True if any stage is one of the title's decoration bake pixel shaders
+    /// (`crate::draw::BAKE_PIXEL_SHADERS`); precomputed once at pipeline creation.
+    pub(crate) is_bake: bool,
+    /// Precomputed per-root-table slot counts `(root_param, with_constants, all)`
+    /// across this pipeline's stages (for `VICTORY_TABLE_STAGES=1`), avoiding a
+    /// heap allocation and nested scan on every draw call.
+    pub(crate) stage_spans: Vec<(u8, u32, u32)>,
+}
+
+fn precompute_is_bake(stages: &[Stage]) -> bool {
+    stages
+        .iter()
+        .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()))
+}
+
+fn precompute_stage_spans(stages: &[Stage]) -> Vec<(u8, u32, u32)> {
+    use victory_shader::{ResourceType, RootType};
+    let mut spans: Vec<(u8, u32, u32)> = Vec::new();
+    for stage in stages {
+        let t = stage.translated();
+        let mut constant = [false; 256];
+        for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
+            constant[usize::from(u.slot)] = true;
+        }
+        for u in t.used.iter().filter(|u| u.root == RootType::Table) {
+            let n = u.table_offset_dwords / 8 + 1;
+            let with = if constant[usize::from(u.slot)] { n } else { 0 };
+            match spans.iter_mut().find(|s| s.0 == u.slot) {
+                Some(s) => {
+                    s.1 = s.1.max(with);
+                    s.2 = s.2.max(n);
+                }
+                None => spans.push((u.slot, with, n)),
+            }
+        }
+    }
+    spans
 }
 
 /// What a mesh pipeline with the amplification stage of `crate::launch`
@@ -751,6 +788,8 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let is_bake = precompute_is_bake(&bound);
+            let stage_spans = precompute_stage_spans(&bound);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -763,6 +802,8 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 launch: None,
+                is_bake,
+                stage_spans,
             });
         }
         let Some(g) = g else {
@@ -843,6 +884,8 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, launched = launch.is_some(), "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let is_bake = precompute_is_bake(&bound);
+            let stage_spans = precompute_stage_spans(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -855,6 +898,8 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 launch,
+                is_bake,
+                stage_spans,
             });
         }
 
@@ -960,6 +1005,8 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let is_bake = precompute_is_bake(&bound);
+        let stage_spans = precompute_stage_spans(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -971,6 +1018,8 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             launch: None,
+            is_bake,
+            stage_spans,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

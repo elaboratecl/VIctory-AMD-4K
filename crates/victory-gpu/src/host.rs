@@ -1498,6 +1498,9 @@ pub(crate) struct HostList {
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
+    /// Cached `ID3D12GraphicsCommandList6` interface (for `DispatchMesh`),
+    /// queried once at list creation instead of COM `QueryInterface` per draw.
+    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1512,7 +1515,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// Host textures transitioned into a writable state during this list, by
     /// `Arc::as_ptr(&copy) as usize` (for prelude-hoisted alias deduplication).
-    written: Mutex<std::collections::HashSet<usize>>,
+    written: Mutex<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>>,
     /// Alias copies hoisted to `prelude` when neither `source` nor `placed` had
     /// been used yet in this list.
     aliases: Mutex<Vec<DeferredAlias>>,
@@ -1765,6 +1768,7 @@ type Note = (String, Option<(u64, u64)>);
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -2922,6 +2926,11 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Recent raw COM pointers already pushed to `kept` during this recording,
+    /// avoiding thousands of redundant `QueryInterface`/`AddRef`/`Release` pairs
+    /// when consecutive draws reuse the same indirect-argument or heap objects.
+    kept_recent: [usize; 4],
+    kept_cursor: usize,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -2935,9 +2944,9 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Last GPU source copied into each aliased host texture in this list.
-    texture_aliases: std::collections::HashMap<usize, usize>,
+    texture_aliases: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title textures whose upload the list copies from what the card detiles
     /// in its prelude (`crate::gpudetile`), in recorded order.
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -2985,6 +2994,41 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+
+    /// Releases every held resource/step while preserving moderate container
+    /// capacities across `HostList::reset` (avoids ~1,000 malloc/free calls/frame).
+    fn clear_keep_cap(&mut self) {
+        give_chunks(std::mem::take(&mut self.plane_uploads));
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        self.copies.clear();
+        if self.copies.capacity() > 4096 {
+            self.copies.shrink_to(1024);
+        }
+        self.uploads.clear();
+        self.kept.clear();
+        if self.kept.capacity() > 1024 {
+            self.kept.shrink_to(256);
+        }
+        self.kept_recent = [0; 4];
+        self.kept_cursor = 0;
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.texture_aliases.clear();
+        self.detiles.clear();
+        self.exact_syncs.clear();
+        self.exact_synced.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
     }
 }
 
@@ -4972,9 +5016,11 @@ impl Host {
                     ),
                 );
             }
+            let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
+                list6,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -7830,7 +7876,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear_keep_cap();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9033,8 +9079,19 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
-        if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
+        let raw = object.as_raw() as usize;
+        if raw == 0 {
+            return;
+        }
+        let mut d = self.deferred();
+        if d.kept_recent.contains(&raw) {
+            return;
+        }
+        if let Ok(unknown) = object.cast::<windows::core::IUnknown>() {
+            let slot = d.kept_cursor & 3;
+            d.kept_recent[slot] = raw;
+            d.kept_cursor = d.kept_cursor.wrapping_add(1);
+            d.kept.push(unknown);
         }
     }
 
@@ -10193,16 +10250,21 @@ impl Batch {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
+                    #[cfg(feature = "diagnostics")]
                     let t0 = std::time::Instant::now();
                     let _one = crate::timeline::span("a copy's refresh");
                     let mut lp = Vec::new();
                     let mut lr = Vec::new();
                     let copied = shadow.update_or_defer(*from, *to - *from, &mut lp, &mut lr);
-                    let us = t0.elapsed().as_micros() as u64;
                     #[cfg(feature = "diagnostics")]
-                    crate::copystat::range(*from, *to - *from, us, 0);
-                    PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                    PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                    {
+                        let us = t0.elapsed().as_micros() as u64;
+                        crate::copystat::range(*from, *to - *from, us, 0);
+                        PREPARING[0].fetch_add(us, Ordering::Relaxed);
+                    }
+                    if copied > 0 {
+                        PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                    }
                     if !lp.is_empty() {
                         big_w.lock().unwrap_or_else(|e| e.into_inner()).extend(lp);
                     }

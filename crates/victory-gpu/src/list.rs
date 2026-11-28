@@ -1984,7 +1984,18 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    thread_local! {
+        static LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    LOCAL.with(|c| {
+        let n = c.get() + 1;
+        if n >= 64 {
+            DRAWS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            c.set(0);
+        } else {
+            c.set(n);
+        }
+    });
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2042,10 +2053,27 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sig_addr = signature as usize;
+    static SEEN_FAST: [std::sync::atomic::AtomicUsize; 8] =
+        [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
+    if sig_addr != 0
+        && SEEN_FAST
+            .iter()
+            .any(|s| s.load(std::sync::atomic::Ordering::Relaxed) == sig_addr)
+    {
+        return;
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if !seen.contains(&sig_addr) {
+        if sig_addr != 0
+            && let Some(slot) = SEEN_FAST
+                .iter()
+                .find(|s| s.load(std::sync::atomic::Ordering::Relaxed) == 0)
+        {
+            slot.store(sig_addr, std::sync::atomic::Ordering::Relaxed);
+        }
+        seen.push(sig_addr);
         tracing::info!(
             stride,
             ?args,
