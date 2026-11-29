@@ -54,9 +54,18 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// 1 MiB sub-block granularity (`16 * 64 KiB`) for O(1) clean-range skipping
+/// in [`Notes::each_since`] without walking historical `BTreeMap` entries.
+const BLOCK_MAX_SHIFT: u32 = 4;
+
 impl Shard {
     const fn new() -> Shard {
-        Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
+        Shard {
+            written: BTreeMap::new(),
+            max_write: 0,
+            block_max: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
     }
 
     /// Page `page` was found written by asking `now`: the parts in `parts`
@@ -67,8 +76,27 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.get(&page).copied().unwrap_or(0);
-        self.written.insert(page, before.max(now));
+        let before = match self.written.entry(page) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let prev = *e.get();
+                if now > prev {
+                    *e.get_mut() = now;
+                }
+                prev
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(now);
+                0
+            }
+        };
+        if now > self.max_write {
+            self.max_write = now;
+        }
+        let blk = page >> BLOCK_MAX_SHIFT;
+        let bm = self.block_max.entry(blk).or_insert(0);
+        if now > *bm {
+            *bm = now;
+        }
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -133,6 +161,11 @@ struct Notes([RwLock<Shard>; SHARDS]);
 struct Shard {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Highest asking number ever noted in this shard (O(1) skip for clean buffers).
+    max_write: u64,
+    /// Per-1-MiB (`page >> BLOCK_MAX_SHIFT`) highest asking number in this shard,
+    /// so static buffers near hot ring buffers still skip `BTreeMap::range` in O(1).
+    block_max: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -173,7 +206,19 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time, zero heap
     /// allocation when spanning fewer than `SHARDS` chunks.
-    fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
+    fn each(&self, first: usize, last: usize, each: impl FnMut(usize, u64) -> bool) -> bool {
+        self.each_since(first, last, 0, each)
+    }
+
+    /// Like [`Notes::each`], but may skip any page whose write stamp is `<= min_taken`
+    /// in O(1) via shard `max_write` and 1 MiB `block_max` high-water marks.
+    fn each_since(
+        &self,
+        first: usize,
+        last: usize,
+        min_taken: u64,
+        mut each: impl FnMut(usize, u64) -> bool,
+    ) -> bool {
         if first >= last {
             return true;
         }
@@ -185,7 +230,32 @@ impl Notes {
                 let next = ((cur >> SHARD_SHIFT) + 1) << SHARD_SHIFT;
                 let to = next.min(last);
                 let s = self.read(shard_of(cur));
-                if !s.written.range(cur..to).all(|(&p, &w)| each(p, w)) {
+                if min_taken != 0 {
+                    if s.max_write <= min_taken {
+                        cur = to;
+                        continue;
+                    }
+                    let first_blk = cur >> BLOCK_MAX_SHIFT;
+                    let last_blk = (to - 1) >> BLOCK_MAX_SHIFT;
+                    let mut run_start: Option<usize> = None;
+                    for blk in first_blk..=last_blk {
+                        let dirty = s.block_max.get(&blk).is_some_and(|&m| m > min_taken);
+                        if dirty {
+                            let b_start = (blk << BLOCK_MAX_SHIFT).max(cur);
+                            run_start.get_or_insert(b_start);
+                        } else if let Some(rs) = run_start.take() {
+                            let re = (blk << BLOCK_MAX_SHIFT).min(to);
+                            if !s.written.range(rs..re).all(|(&p, &w)| w <= min_taken || each(p, w)) {
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(rs) = run_start
+                        && !s.written.range(rs..to).all(|(&p, &w)| w <= min_taken || each(p, w))
+                    {
+                        return false;
+                    }
+                } else if !s.written.range(cur..to).all(|(&p, &w)| each(p, w)) {
                     return false;
                 }
                 cur = to;
@@ -194,7 +264,16 @@ impl Notes {
         }
         let mut all: Vec<(usize, u64)> = Vec::new();
         for shard in 0..SHARDS {
-            all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
+            let s = self.read(shard);
+            if min_taken != 0 && s.max_write <= min_taken {
+                continue;
+            }
+            all.extend(
+                s.written
+                    .range(first..last)
+                    .filter(|&(_, &w)| w > min_taken)
+                    .map(|(&p, &w)| (p, w)),
+            );
         }
         all.sort_unstable();
         all.into_iter().all(|(p, w)| each(p, w))
@@ -830,8 +909,20 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
+/// range). Overridable via `VICTORY_ASK_GAP_MB` (default 32 MiB inside a
+/// single private write-watched reservation).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_ASK_GAP_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(1, 256);
+        (mb << 20) / PAGE
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Asks the kernel about many ranges `(start, end)` at once, before the
@@ -1340,7 +1431,7 @@ fn cached_reservation_of(
 /// over `max_span` in all.
 fn joins_in(first: usize, last: usize, next: (usize, usize), max_span: usize) -> bool {
     last.max(next.1) - first <= max_span
-        && next.0.saturating_sub(last) <= AHEAD_GAP.max((last - first).min(next.1 - next.0))
+        && next.0.saturating_sub(last) <= ahead_gap().max((last - first).min(next.1 - next.0))
 }
 
 /// [`ask_once`] grouped per private write-watched reservation so no
@@ -1959,8 +2050,17 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    let min_taken = if ranged != 0 {
+        ranged
+    } else {
+        taken.iter().copied().min().unwrap_or(0)
+    };
+    if min_taken == 0 {
+        return false;
+    }
+    j.notes.each_since(first, last, min_taken, |page, write| {
+        write <= taken[page - first].max(ranged)
+    })
 }
 
 /// Outcome of fused [`writes_if_needed`] check (replaces separate `nothing_new` + `writes`).
@@ -1971,7 +2071,8 @@ pub(crate) enum WritesCheck {
 }
 
 /// Fused `nothing_new` + `writes` fast-path under ONE `journal()` read-lock and
-/// ONE `Notes::each` BTreeMap traversal (allocates zero `Vec` when unchanged).
+/// ONE `Notes::each_since` traversal (skips clean 64 MiB shards and 1 MiB blocks
+/// in O(1), allocating zero `Vec` when unchanged).
 pub(crate) fn writes_if_needed(
     start: usize,
     end: usize,
@@ -1993,10 +2094,14 @@ pub(crate) fn writes_if_needed(
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return WritesCheck::AskKernel;
     };
-    let all_copied = ranged != 0 || taken.iter().all(|&at| at != 0);
-    let mut dirty = !all_copied;
+    let min_taken = if ranged != 0 {
+        ranged
+    } else {
+        taken.iter().copied().min().unwrap_or(0)
+    };
+    let mut dirty = min_taken == 0;
     let mut out = Vec::new();
-    j.notes.each(first, last, |page, write| {
+    j.notes.each_since(first, last, min_taken, |page, write| {
         let page_dirty = write > taken[page - first].max(ranged);
         if page_dirty {
             dirty = true;

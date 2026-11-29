@@ -6109,6 +6109,10 @@ type FoundRange = (u64, u64, u64, std::sync::Weak<Shadow>);
 struct FoundCache {
     exact: Vec<Found>,
     cells: [FoundRange; FOUND_CELLS_LEN],
+    /// 512-byte L1D range cache for large non-overlapping registered title
+    /// buffers (`>= 32 MiB`, e.g. 64–512 MiB GPU heaps) that exceed `cells`' 8-cell limit.
+    big: [FoundRange; 16],
+    big_next: usize,
 }
 
 impl FoundCache {
@@ -6116,6 +6120,8 @@ impl FoundCache {
         Self {
             exact: Vec::new(),
             cells: [const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_CELLS_LEN],
+            big: [const { (0, 0, 0, std::sync::Weak::new()) }; 16],
+            big_next: 0,
         }
     }
 }
@@ -6177,12 +6183,22 @@ fn found(address: u64, len: u64, any: bool, touch_used: bool) -> Option<Arc<Shad
     let end = address.checked_add(len.max(1))?;
     let shadow = FOUND_CACHE.with(|c| {
         let c = c.borrow();
-        // Check L1-resident 512-entry 4 MiB cell cache first (avoids touching the 160 KiB exact Vec).
+        // Check L1-resident 512-entry 4 MiB cell cache first, then 16-entry big-buffer cache.
         if !(any && fine()) {
             let (start, r_end, at, weak) = &c.cells[found_cell_at(address)];
             if *at == changed && address >= *start && end <= *r_end {
                 if let Some(shadow) = weak.upgrade() {
                     return Some(shadow);
+                }
+            }
+            for (start, r_end, at, weak) in &c.big {
+                if *at == 0 {
+                    break;
+                }
+                if *at == changed && address >= *start && end <= *r_end {
+                    if let Some(shadow) = weak.upgrade() {
+                        return Some(shadow);
+                    }
                 }
             }
         }
@@ -6214,11 +6230,29 @@ fn remember(address: u64, len: u64, any: bool, changed: u64, shadow: &Arc<Shadow
     });
 }
 
-/// Remembers a whole non-overlapping `[start, end)` range in O(1) cell cache.
+/// Remembers a whole non-overlapping `[start, end)` range in O(1) cell cache
+/// (or in `big` when `>= 32 MiB`).
 fn remember_range(start: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
     let first_cell = start / WINDOW;
     let last_cell = end.saturating_sub(1) / WINDOW;
     if last_cell.saturating_sub(first_cell) >= 8 {
+        FOUND_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            for entry in &mut c.big {
+                if entry.0 == start && entry.1 == end {
+                    entry.2 = changed;
+                    entry.3 = Arc::downgrade(shadow);
+                    return;
+                }
+                if entry.2 == 0 {
+                    *entry = (start, end, changed, Arc::downgrade(shadow));
+                    return;
+                }
+            }
+            let idx = c.big_next & 15;
+            c.big_next = c.big_next.wrapping_add(1);
+            c.big[idx] = (start, end, changed, Arc::downgrade(shadow));
+        });
         return;
     }
     FOUND_CACHE.with(|c| {
