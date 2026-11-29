@@ -9,6 +9,12 @@ use victory_gpu::object::{HRESULT, Iid, Object};
 
 use crate::{HleExport, HleModule};
 
+/// Initializes the shared host GPU before the title is mapped.
+#[cfg(windows)]
+pub fn init_host() -> Result<(), String> {
+    victory_gpu::init_host()
+}
+
 /// Device creation; first hands the device the title's general allocator
 /// (`XMemAlloc`, which honours the title's hooks) for resource memory.
 extern "system" fn create_device(

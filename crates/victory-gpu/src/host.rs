@@ -1243,25 +1243,32 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
-static HOST: OnceLock<Option<Host>> = OnceLock::new();
+static HOST: OnceLock<windows::core::Result<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
-    HOST.get()?.as_ref()
+    HOST.get()?.as_ref().ok()
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
+    shared_host().as_ref().ok()
+}
+
+fn shared_host() -> &'static windows::core::Result<Host> {
+    HOST.get_or_init(|| {
+        let result = create();
+        if let Err(e) = &result {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
-            None
         }
+        result
     })
-    .as_ref()
+}
+
+pub(crate) fn init_host() -> Result<(), String> {
+    shared_host().as_ref().map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn create() -> windows::core::Result<Host> {
