@@ -9910,8 +9910,7 @@ const WIDE_PLAN_STEPS: usize = 1024;
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
 struct ListFront {
-    copies: Vec<(usize, usize, usize, bool)>,
-    shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    copies: Vec<(usize, Option<std::sync::Arc<crate::shadow::Shadow>>, usize, usize, bool)>,
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
 
@@ -9936,8 +9935,8 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
     const NONE: u32 = u32::MAX;
     const UNSET: u32 = u32::MAX - 1;
     let est = (steps.len() / 4).clamp(16, 2048);
-    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::with_capacity(est);
-    let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::with_capacity(est);
+    let mut copies: Vec<(usize, Option<std::sync::Arc<crate::shadow::Shadow>>, usize, usize, bool)> =
+        Vec::with_capacity(est);
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut seen: ByCopy<Seen> = ByCopy::with_capacity_and_hasher(est, Default::default());
     let mut ask_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(est);
@@ -9959,8 +9958,7 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                 } else {
                     let e = *seen.entry(key).or_insert_with(|| {
                         let copy_idx = copies.len() as u32;
-                        copies.push((key, usize::MAX, 0, false));
-                        shadows.push((key, shadow.clone()));
+                        copies.push((key, Some(shadow.clone()), usize::MAX, 0, false));
                         let ask_idx = if shadow.asked_ahead() {
                             let idx = ask_spans.len() as u32;
                             ask_spans.push((key, *from, end));
@@ -10008,8 +10006,8 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                     last_seen = entry;
                 }
                 let c = &mut copies[entry.copy_idx as usize];
-                if !c.3 {
-                    (c.1, c.2) = (c.1.min(*from), c.2.max(end));
+                if !c.4 {
+                    (c.2, c.3) = (c.2.min(*from), c.3.max(end));
                 }
                 if entry.ask_idx != NONE {
                     let s = &mut ask_spans[entry.ask_idx as usize];
@@ -10028,7 +10026,7 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                 } else {
                     let e = *seen.entry(key).or_insert_with(|| {
                         let copy_idx = copies.len() as u32;
-                        copies.push((key, usize::MAX, 0, true));
+                        copies.push((key, None, usize::MAX, 0, true));
                         Seen {
                             copy_idx,
                             ask_idx: UNSET,
@@ -10039,7 +10037,7 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                     last_seen = e;
                     e
                 };
-                copies[entry.copy_idx as usize].3 = true;
+                copies[entry.copy_idx as usize].4 = true;
             }
             Step::Texture(staging) => {
                 has_non_refresh = true;
@@ -10055,7 +10053,6 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
     ListScan {
         front: ListFront {
             copies,
-            shadows,
             textures: staged,
         },
         ask_spans,
@@ -10065,28 +10062,54 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
 }
 
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
-    let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
+    let est = (steps.len() / 4).clamp(16, 2048);
+    let mut copies: Vec<(usize, Option<std::sync::Arc<crate::shadow::Shadow>>, usize, usize, bool)> =
+        Vec::with_capacity(est);
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(est, Default::default());
+    let mut last = usize::MAX;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, from, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let end = *from + *len;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        copies.push((key, Some(shadow.clone()), usize::MAX, 0, false));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                let c = &mut copies[i];
+                if !c.4 {
+                    (c.2, c.3) = (c.2.min(*from), c.3.max(end));
+                }
             }
-            Some(Touch::Refresh(key, *from, *from + *len))
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        copies.push((key, None, usize::MAX, 0, true));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                copies[i].4 = true;
+            }
+            Step::Texture(staging) if textures => {
+                staged.push(staging.clone());
+            }
+            _ => {}
         }
-        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(staging) if textures => {
-            staged.push(staging.clone());
-            None
-        }
-        _ => None,
-    });
-    let copies = fold_touches(touches);
-    ListFront { copies, shadows, textures: staged }
+    }
+    ListFront { copies, textures: staged }
 }
 
+#[cfg(test)]
 fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize, bool)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
@@ -10116,6 +10139,7 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
     copies
 }
 
+#[cfg(test)]
 fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>, parts: &[usize]) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -10143,16 +10167,47 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
     spans
 }
 
-fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-    for front in fronts {
-        for (key, shadow) in &front.shadows {
-            shadows.entry(*key).or_insert_with(|| shadow.clone());
+fn join_fronts(mut fronts: Vec<ListFront>, parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    if fronts.len() == 1 {
+        let front = fronts.pop().unwrap();
+        let mut out = Vec::with_capacity(front.copies.len());
+        for (_, shadow, from, to, _) in front.copies {
+            if from < to
+                && let Some(shadow) = shadow
+            {
+                out.push((shadow, from, to));
+            }
+        }
+        return out;
+    }
+    let est = fronts.iter().map(|f| f.copies.len()).max().unwrap_or(0).clamp(16, 4096);
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(est, Default::default());
+    let mut spans: Vec<(Option<std::sync::Arc<crate::shadow::Shadow>>, usize, usize, u32)> = Vec::with_capacity(est);
+    let mut part = 1u32;
+    for (n, front) in fronts.into_iter().enumerate() {
+        if parts.contains(&n) {
+            part += 1;
+        }
+        for (key, shadow, from, to, written) in front.copies {
+            let i = *at.entry(key).or_insert_with(|| {
+                spans.push((None, usize::MAX, 0, 0));
+                spans.len() - 1
+            });
+            let s = &mut spans[i];
+            if s.0.is_none() && shadow.is_some() {
+                s.0 = shadow;
+            }
+            if s.3 != part && from < to {
+                (s.1, s.2) = (s.1.min(from), s.2.max(to));
+            }
+            if written {
+                s.3 = part;
+            }
         }
     }
-    join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts)
+    spans
         .into_iter()
-        .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
+        .filter_map(|(shadow, from, to, _)| (from < to).then_some((shadow?, from, to)))
         .collect()
 }
 
@@ -10414,7 +10469,7 @@ impl Batch {
                     }
                 }
             }
-            let spans = join_fronts(&fronts, parts);
+            let spans = join_fronts(fronts, parts);
             self.refresh_spans(spans, due, planning, plan_began);
             return;
         }
@@ -10452,7 +10507,7 @@ impl Batch {
                     }
                 }
             }
-            let spans = join_fronts(&fronts, parts);
+            let spans = join_fronts(fronts, parts);
             self.refresh_spans(spans, due, planning, plan_began);
             return;
         }
@@ -10503,6 +10558,7 @@ impl Batch {
         planning.end();
         SUBMIT_PHASES_US[3].fetch_add(plan_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.front = true;
+        self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }

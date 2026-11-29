@@ -2236,47 +2236,47 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
-                    return false;
-                };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                match &shadow {
-                    Some((a, s)) => {
-                        let offset = s.offset(*a);
-                        if biased {
-                            // From the 16 bytes below; the shader adds the
-                            // rest (`victory_shader::emit::USER_VIEW_BIAS`).
-                            let bias = offset & 15;
-                            host.raw_at_for(list, index, &s.buffer, offset - bias, s.left(*a) + bias);
-                        } else if offset.is_multiple_of(16) {
-                            host.raw_at_for(list, index, &s.buffer, offset, s.left(*a));
-                        } else {
-                            // Raw views start on 16 bytes; one from the
-                            // aligned start would shift every read.
-                            once!(
-                                address = format_args!("{a:#x}"),
-                                "a root SRV not on 16 bytes reads zeros"
-                            );
-                            host.null_raw_at_for(list, index);
-                        }
-                    }
-                    None => host.null_raw_at_for(list, index),
-                }
-                (index, shadow)
+        let index = if let Some((index, shadow)) = self.root_srv_slots.get(&key) {
+            if let (Some(a), Some(s)) = (address, shadow.as_ref()) {
+                s.refresh(list, a, s.left(a));
             }
+            *index
+        } else {
+            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            let Some(index) = host.dynamic(1) else {
+                return false;
+            };
+            self.dynamic.push((key.0, host.id(), index, 1));
+            self.root_srv_slots
+                .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+            match &shadow {
+                Some((a, s)) => {
+                    let offset = s.offset(*a);
+                    if biased {
+                        // From the 16 bytes below; the shader adds the
+                        // rest (`victory_shader::emit::USER_VIEW_BIAS`).
+                        let bias = offset & 15;
+                        host.raw_at_for(list, index, &s.buffer, offset - bias, s.left(*a) + bias);
+                    } else if offset.is_multiple_of(16) {
+                        host.raw_at_for(list, index, &s.buffer, offset, s.left(*a));
+                    } else {
+                        // Raw views start on 16 bytes; one from the
+                        // aligned start would shift every read.
+                        once!(
+                            address = format_args!("{a:#x}"),
+                            "a root SRV not on 16 bytes reads zeros"
+                        );
+                        host.null_raw_at_for(list, index);
+                    }
+                    // As for root descriptors (`root_view`): all that is left of the
+                    // buffer is brought up to date. The first 1 MiB only left what lay
+                    // past it stale (most mesh vertex streams reach further).
+                    s.refresh(list, *a, s.left(*a));
+                }
+                None => host.null_raw_at_for(list, index),
+            }
+            index
         };
-        // As for root descriptors (`root_view`): all that is left of the
-        // buffer is brought up to date. The first 1 MiB only left what lay
-        // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
@@ -4026,7 +4026,7 @@ impl State {
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
+                    && let Some((_, depth)) = known.ready[..known.ready_len as usize].iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
@@ -4086,10 +4086,12 @@ impl State {
                     let epoch = list.epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
-                        known.ready.clear();
+                        known.ready_len = 0;
                     }
-                    if known.ready.len() < 16 {
-                        known.ready.push((reader, depth));
+                    let n_ready = known.ready_len as usize;
+                    if n_ready < known.ready.len() {
+                        known.ready[n_ready] = (reader, depth);
+                        known.ready_len = (n_ready + 1) as u8;
                     }
                 }
                 made.push((slot, first * 32));
@@ -4101,7 +4103,15 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    epoch: 0,
+                    ready_len: 0,
+                    ready: [((0, 0, false, 0), false); 8],
+                },
+            );
             if !spans.is_empty() {
                 staged.push((table, n));
             }
@@ -5254,6 +5264,8 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
+/// Inline fixed-size `ready` avoids per-entry heap `Vec` alloc/free on `State::bind`
+/// and `fresh_tables.clear()` (`needs_drop::<FreshTable>() == false`).
 struct FreshTable {
     first: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
@@ -5261,7 +5273,8 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready_len: u8,
+    ready: [((usize, usize, bool, usize), bool); 8],
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

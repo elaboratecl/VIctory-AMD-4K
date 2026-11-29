@@ -3113,14 +3113,15 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture(index, texture, seen, crate::frame::current());
+        let frame = crate::frame::current();
+        self.queue_texture(index, texture, seen, frame);
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
         // slot shaders pick by index says what it says.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+                if resource[0] != 1 && !self.tabled_lately(index, frame) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -3282,7 +3283,8 @@ impl HostHeap {
         let slot_of = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: base_start + i as usize * base_step,
         };
-        let made = if let Some(&slot_idx) = views.index.get(&words) {
+        let key = ListViews::key(words);
+        let made = if let Some(slot_idx) = views.lookup(key) {
             let made = &mut views.entries[slot_idx as usize];
             if made.listed.texture && made.made_recording != recording {
                 // Only rebuild the cached texture SRV/UAV when a texture's
@@ -3306,15 +3308,9 @@ impl HostHeap {
         } else {
             let view = super::view_at(words[1], words[2])?;
             if 2 * views.entries.len() as u32 + 2 > ListViews::SLOTS {
-                // Reset once full so fresh views stay cached instead of falling
-                // back to uncached `make_at` for the rest of the 16-frame window.
+                // Reset once full while keeping `views.entries` allocation warm.
                 batch.flush();
-                views.frame = frame;
-                views.index.clear();
-                let old = std::mem::take(&mut views.entries);
-                if !old.is_empty() {
-                    crate::host::retire(old);
-                }
+                views.clear_preserving_capacity(frame);
             }
             let cur_tex_epoch = TEXTURE_VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let entry_idx = views.entries.len() as u32;
@@ -3394,7 +3390,7 @@ impl HostHeap {
                 in_place_cbv,
                 buffer_info,
             });
-            views.index.insert(words, entry_idx);
+            views.insert(key, entry_idx);
             &mut views.entries[entry_idx as usize]
         };
         batch.push(self, index, slot_of(made.at));
@@ -7508,9 +7504,12 @@ pub(crate) struct ListViews {
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    /// Compact 16-byte/entry lookup table (`[u32; 3] -> index into entries`)
-    /// so hash probes stay hot in L2 cache with zero double-hash on hits.
-    index: std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// 4 KiB L1D direct-mapped front cache (`(u64 key, entry_idx)`) in front of
+    /// `index`, catching repeated descriptors in ~2 cycles without L2/L3 misses.
+    fast: [(u64, u32); 256],
+    /// Compact 8-byte key lookup table (`u64 -> index into entries`; `words[0]`
+    /// is always `VIEW_TAG`, so `AddressHash` hashes the 8-byte key in 1 step).
+    index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     entries: Vec<ListView>,
     /// Single-slot transient buffer metadata for non-cached `shadow::exact` views.
     scratch_exact: Option<ResolvedBuffer>,
@@ -7518,6 +7517,44 @@ pub(crate) struct ListViews {
 
 impl ListViews {
     const SLOTS: u32 = 65536;
+
+    #[inline]
+    fn key(words: [u32; 3]) -> u64 {
+        u64::from(words[1]) | (u64::from(words[2]) << 32)
+    }
+
+    #[inline]
+    fn fast_slot(key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+    }
+
+    #[inline]
+    fn lookup(&mut self, key: u64) -> Option<u32> {
+        let s = Self::fast_slot(key);
+        let (fk, fi) = self.fast[s];
+        if fi != u32::MAX && fk == key {
+            return Some(fi);
+        }
+        let &idx = self.index.get(&key)?;
+        self.fast[s] = (key, idx);
+        Some(idx)
+    }
+
+    #[inline]
+    fn lookup_ref(&self, key: u64) -> Option<u32> {
+        let s = Self::fast_slot(key);
+        let (fk, fi) = self.fast[s];
+        if fi != u32::MAX && fk == key {
+            return Some(fi);
+        }
+        self.index.get(&key).copied()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, idx: u32) {
+        self.index.insert(key, idx);
+        self.fast[Self::fast_slot(key)] = (key, idx);
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7540,6 +7577,7 @@ impl ListViews {
                 _heap: heap,
                 step,
                 start,
+                fast: [(0, u32::MAX); 256],
                 index: Default::default(),
                 entries: Vec::new(),
                 scratch_exact: None,
@@ -7552,27 +7590,47 @@ impl ListViews {
         self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 8
     }
 
-    #[inline]
-    pub(crate) fn reset(&mut self, frame: u64, buffers_gen: u64) {
+    fn clear_preserving_capacity(&mut self, frame: u64) {
         self.frame = frame;
-        self.buffers_gen = buffers_gen;
+        self.fast.fill((0, u32::MAX));
         self.index.clear();
         self.scratch_exact = None;
-        let old = std::mem::take(&mut self.entries);
-        if !old.is_empty() {
-            crate::host::retire(old);
+        if !self.entries.is_empty() {
+            // Drain only COM/Arc refs onto `victory-bury` while keeping the large
+            // `Vec<ListView>` backing allocation warm (avoids repeated 8 MB realloc+memcpy).
+            let mut trash: Vec<(Kept, Option<ResolvedBuffer>)> = Vec::with_capacity(self.entries.len());
+            for e in self.entries.drain(..) {
+                if e.kept.is_some() || e.buffer_info.is_some() {
+                    trash.push((e.kept, e.buffer_info));
+                }
+            }
+            if !trash.is_empty() {
+                crate::host::retire(trash);
+            }
         }
     }
 
     #[inline]
+    pub(crate) fn reset(&mut self, frame: u64, buffers_gen: u64) {
+        self.buffers_gen = buffers_gen;
+        self.clear_preserving_capacity(frame);
+    }
+
+    #[inline]
     pub(crate) fn buffer(&self, words: [u32; 3]) -> Option<&ResolvedBuffer> {
-        let &idx = self.index.get(&words)?;
+        if words[0] != super::VIEW_TAG {
+            return None;
+        }
+        let idx = self.lookup_ref(Self::key(words))?;
         self.entries[idx as usize].buffer_info.as_ref()
     }
 
     #[inline]
     pub(crate) fn set_ready(&mut self, words: [u32; 3], ready: (u64, usize, bool)) {
-        if let Some(&idx) = self.index.get(&words) {
+        if words[0] != super::VIEW_TAG {
+            return;
+        }
+        if let Some(idx) = self.lookup(Self::key(words)) {
             self.entries[idx as usize].listed.ready = ready;
         }
     }
