@@ -521,6 +521,15 @@ pub(crate) struct State {
     /// `(gen, handle, rec_key, list_epoch, tested_depth, kind, depth_hit)`.
     direct_ready: Option<Box<[(u64, u64, u64, u64, usize, u8, bool); 256]>>,
     direct_ready_gen: u64,
+    /// Per-pipeline-type cached `Set*Root32BitConstants` slots (`(param+1, dwords, values)`),
+    /// cleared whenever `host_roots[c]` changes.
+    host_root_ud: [[(u8, u8, [u32; 32]); 4]; 2],
+    /// Per-pipeline-type cached root parameter bindings (`(kind, val)` for `param < 16`:
+    /// `1=SRV, 2=CBV, 3=UAV, 4=Table`), cleared whenever `host_roots[c]` changes.
+    host_root_val: [[(u8, u64); 16]; 2],
+    /// Cached `heap_buffers(list)` result for `(list_ptr, title_heap_ptr) -> strides_gpu`,
+    /// avoiding per-draw `list.first_use` mutex lock on `SLOT_STRIDES`.
+    heap_strides_ready: (usize, usize, u64),
 }
 
 impl Drop for State {
@@ -671,7 +680,7 @@ pub(crate) fn bind_phase_line(frames: f64) {
         BIND_PHASE_NS[i].swap(0, Ordering::Relaxed) as f64 * 16.0 / 1e6 / f
     });
     let ms: [f64; 4] = std::array::from_fn(|i| {
-        MISS_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 * 16.0 / 1e6 / f
+        MISS_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 * 64.0 / 1e6 / f
     });
     let lv = crate::descriptor::host::take_list_views_stats();
     let lv_f: [f64; 8] = std::array::from_fn(|i| lv[i] as f64 / f);
@@ -1335,6 +1344,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_strides_ready = (0, 0, 0);
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -1881,7 +1891,9 @@ impl State {
         if exp_draws == 1 {
             return false;
         }
-        let sample = (BIND_CALLS.fetch_add(1, Ordering::Relaxed) & 15) == 0;
+        let bind_idx = BIND_CALLS.fetch_add(1, Ordering::Relaxed);
+        let sample = (bind_idx & 15) == 0;
+        let sample_sub = (bind_idx & 63) == 1;
         let mut bt = sample.then(std::time::Instant::now);
         // Pure state-setting calls (`SetDescriptorHeaps`, `Set*Root*`, `SetPipelineState`)
         // do not read or write GPU memory; calling via `list.list.raw()` avoids ~48k
@@ -1936,7 +1948,7 @@ impl State {
                 if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                     crate::picked::runs_in(list);
                 }
-                let made = self.tables(list, &t.tables, compute, spans, &mut staged, copy_batch, sample);
+                let made = self.tables(list, &t.tables, compute, spans, &mut staged, copy_batch, sample, sample_sub);
                 STORES.set(true);
                 if made.iter().any(|m| m.1 == u32::MAX) {
                     once!("a draw whose descriptor table found no free slots is dropped");
@@ -2014,7 +2026,8 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        let root_c = usize::from(compute);
+        if self.host_roots[root_c] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2023,7 +2036,9 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[root_c] = root;
+            self.host_root_ud[root_c] = [(0, 0, [0; 32]); 4];
+            self.host_root_val[root_c] = [(0, 0); 16];
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2038,6 +2053,8 @@ impl State {
             BIND_PHASE_NS[4].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             *t0 = std::time::Instant::now();
         }
+        let pipeline_quarantined = crate::pipeline::builder_quarantined(self.pipeline as This);
+        let pipeline_is_builder = crate::pipeline::is_builder(self.pipeline as This);
         for (idx, stage) in p.stages.iter().enumerate() {
             let made = if idx < stage_tables_inline.len() {
                 stage_tables_inline[idx].as_ref().unwrap()
@@ -2050,13 +2067,12 @@ impl State {
                 .unwrap_or_else(|| stage.translated());
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = (t.stores || !write_skip())
-                && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            let writes = (t.stores || !write_skip()) && !pipeline_quarantined;
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
-                let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                let use_ = if pipeline_is_builder || writes && t.stores_by_address {
                     crate::memory::Use::Builds { back: writes }
                 } else {
                     crate::memory::Use::Reads
@@ -2101,12 +2117,32 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                let mut skip_ud = false;
+                if param < 255 && dwords <= 32 {
+                    let tag = (param + 1) as u8;
+                    let len = dwords as usize;
+                    let cache = &mut self.host_root_ud[root_c];
+                    if let Some(entry) = cache.iter_mut().find(|e| e.0 == tag) {
+                        if entry.1 as usize == len && entry.2[..len] == values[..len] {
+                            skip_ud = true;
+                        } else {
+                            entry.1 = len as u8;
+                            entry.2[..len].copy_from_slice(&values[..len]);
+                        }
+                    } else if let Some(entry) = cache.iter_mut().find(|e| e.0 == 0) {
+                        entry.0 = tag;
+                        entry.1 = len as u8;
+                        entry.2[..len].copy_from_slice(&values[..len]);
+                    }
+                }
+                if !skip_ud {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -2120,13 +2156,20 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
+                            let hit = (param as usize) < 16
+                                && self.host_root_val[root_c][param as usize] == (1, m.directory);
+                            if !hit {
+                                if (param as usize) < 16 {
+                                    self.host_root_val[root_c][param as usize] = (1, m.directory);
+                                }
+                                // SAFETY: an open list; the directory lives as
+                                // long as the process and the list holds it.
+                                unsafe {
+                                    if compute {
+                                        l.SetComputeRootShaderResourceView(param, m.directory);
+                                    } else {
+                                        l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                    }
                                 }
                             }
                         }
@@ -2136,15 +2179,24 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                let hit = (param as usize) < 16
+                                    && self.host_root_val[root_c][param as usize] == (1, gpu);
+                                if !hit {
+                                    if (param as usize) < 16 {
+                                        self.host_root_val[root_c][param as usize] = (1, gpu);
+                                    }
+                                    // SAFETY: an open list; the table lives as long
+                                    // as the heap the list holds.
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -2184,13 +2236,21 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                    let kind = if srv { 1 } else { 2 };
+                    let hit = (param as usize) < 16
+                        && self.host_root_val[root_c][param as usize] == (kind, gpu);
+                    if !hit {
+                        if (param as usize) < 16 {
+                            self.host_root_val[root_c][param as usize] = (kind, gpu);
+                        }
+                        // SAFETY: an open list; the address is in live memory.
+                        unsafe {
+                            match (compute, srv) {
+                                (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                                (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                                (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                                (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                            }
                         }
                     }
                 }
@@ -2199,13 +2259,20 @@ impl State {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                        let hit = (param as usize) < 16
+                            && self.host_root_val[root_c][param as usize] == (3, m.faults);
+                        if !hit {
+                            if (param as usize) < 16 {
+                                self.host_root_val[root_c][param as usize] = (3, m.faults);
+                            }
+                            // SAFETY: an open list; the buffer lives as long as
+                            // the process and the list holds it.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootUnorderedAccessView(param, m.faults);
+                                } else {
+                                    l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                                }
                             }
                         }
                     }
@@ -2287,12 +2354,19 @@ impl State {
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
             let gpu = s.gpu(a) & !15;
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.raw().SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.raw().SetGraphicsRootUnorderedAccessView(param, gpu);
+            let root_c = usize::from(compute);
+            let hit = (param as usize) < 16 && self.host_root_val[root_c][param as usize] == (3, gpu);
+            if !hit {
+                if (param as usize) < 16 {
+                    self.host_root_val[root_c][param as usize] = (3, gpu);
+                }
+                // SAFETY: an open list; the address is in a live buffer.
+                unsafe {
+                    if compute {
+                        list.list.raw().SetComputeRootUnorderedAccessView(param, gpu);
+                    } else {
+                        list.list.raw().SetGraphicsRootUnorderedAccessView(param, gpu);
+                    }
                 }
             }
             return true;
@@ -2335,12 +2409,19 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.raw().SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
+        let root_c = usize::from(compute);
+        let hit = (param as usize) < 16 && self.host_root_val[root_c][param as usize] == (4, handle.ptr);
+        if !hit {
+            if (param as usize) < 16 {
+                self.host_root_val[root_c][param as usize] = (4, handle.ptr);
+            }
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.raw().SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -2415,12 +2496,19 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.raw().SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
+        let root_c = usize::from(compute);
+        let hit = (param as usize) < 16 && self.host_root_val[root_c][param as usize] == (4, handle.ptr);
+        if !hit {
+            if (param as usize) < 16 {
+                self.host_root_val[root_c][param as usize] = (4, handle.ptr);
+            }
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.raw().SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -2437,7 +2525,16 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        let view_heap = self.heaps[0];
+        if view_heap != 0
+            && self.heap_strides_ready.0 == list_ptr
+            && self.heap_strides_ready.1 == view_heap
+            && self.heap_strides_ready.2 != 0
+        {
+            return Some(self.heap_strides_ready.2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -2453,7 +2550,13 @@ impl State {
         const ONCE: usize = usize::MAX - 0x5e;
         let per_heap = sweep_per_heap();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
+            if view_heap != 0 {
+                self.heap_strides_ready = (list_ptr, view_heap, gpu);
+            }
             return Some(gpu);
+        }
+        if view_heap != 0 {
+            self.heap_strides_ready = (list_ptr, view_heap, gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
@@ -4104,6 +4207,7 @@ impl State {
         staged: &mut Few<(u64, u32), 8>,
         copy_batch: &mut crate::descriptor::host::DescriptorCopyBatch,
         sample: bool,
+        sample_sub: bool,
     ) -> Few<(u8, u32), 16> {
         let mut tt = sample.then(std::time::Instant::now);
         let mut fresh = [0u64; 4];
@@ -4341,6 +4445,10 @@ impl State {
             let mut desc_cur = 0usize;
             let mut sel_cur = 0usize;
             let mut list_epoch = list.epoch();
+            let mut ns_lv = 0u64;
+            let mut ns_rd = 0u64;
+            let mut ns_null = 0u64;
+            let mut ns_fb = 0u64;
             // Hoist thread-local `LIST_VIEWS` borrow + freshness check ONCE per table
             // instead of per slot `k`, eliminating per-slot TLS/RefCell and `Arc` clones.
             crate::descriptor::host::with_list_views_mut(list_views, |mut views| {
@@ -4373,14 +4481,14 @@ impl State {
                     // Fast-path empty/unwritten slots directly without calling
                     // `make_listed_step_in` or re-reading title memory via `descriptor::view`.
                     if words[0] != crate::descriptor::VIEW_TAG {
-                        let nt = sample.then(std::time::Instant::now);
+                        let nt = sample_sub.then(std::time::Instant::now);
                         MISS_NULL_SLOTS.fetch_add(1, Ordering::Relaxed);
                         host.make_null_for_batched(list, index, copy_batch);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                         if let Some(t0) = nt {
-                            MISS_SUB_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            ns_null += t0.elapsed().as_nanos() as u64;
                         }
                         continue;
                     }
@@ -4388,7 +4496,7 @@ impl State {
                     // and nothing more if nothing changed in the list since.
                     if let Some(v) = views.as_deref_mut() {
                         let tested = TESTED_DEPTH.get();
-                        let lt = sample.then(std::time::Instant::now);
+                        let lt = sample_sub.then(std::time::Instant::now);
                         let listed_res = host.make_listed_step_in(
                             v,
                             frame,
@@ -4404,10 +4512,10 @@ impl State {
                             title_first.map(|t| t + k),
                         );
                         if let Some(t0) = lt {
-                            MISS_SUB_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            ns_lv += t0.elapsed().as_nanos() as u64;
                         }
                         if let Some((step, mirror_after)) = listed_res {
-                            let rt = sample.then(std::time::Instant::now);
+                            let rt = sample_sub.then(std::time::Instant::now);
                             match step {
                                 crate::descriptor::host::ListedStep::Done => {}
                                 crate::descriptor::host::ListedStep::ReadyDepth => {
@@ -4416,9 +4524,9 @@ impl State {
                                 crate::descriptor::host::ListedStep::ReadBuffer(kind, resolved) => {
                                     readable_buffer(list, kind, resolved);
                                 }
-                                crate::descriptor::host::ListedStep::ReadView(kind, view) => {
+                                crate::descriptor::host::ListedStep::ReadView(kind, view, is_tex) => {
                                     TESTED_DEPTH.set((tested.0, false));
-                                    readable(list, kind, view);
+                                    readable_inner(list, kind, view, !is_tex);
                                     let depth = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                     list_epoch = list.epoch();
@@ -4426,17 +4534,29 @@ impl State {
                                         v.set_ready(words, (list_epoch, tested.0, depth));
                                     }
                                 }
+                                crate::descriptor::host::ListedStep::CopyConstant(address, size, not_in_place) => {
+                                    if crate::port_cbv::in_place_on() {
+                                        crate::port_cbv::copied(not_in_place);
+                                    }
+                                    if let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) {
+                                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                                        list.defer_constants(to, address as *const u8, size as usize, slot);
+                                        host.constant_at_for(list, index, &buffer, gpu, size);
+                                    } else {
+                                        host.make_null_for_batched(list, index, copy_batch);
+                                    }
+                                }
                             }
                             if mirror_after && let Some(title) = title_first {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                             if let Some(t0) = rt {
-                                MISS_SUB_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                ns_rd += t0.elapsed().as_nanos() as u64;
                             }
                             continue;
                         }
                     }
-                    let fbt = sample.then(std::time::Instant::now);
+                    let fbt = sample_sub.then(std::time::Instant::now);
                     MISS_FALLBACK_SLOTS.fetch_add(1, Ordering::Relaxed);
                     match crate::descriptor::view(table + u64::from(k) * 32) {
                         Some(View::Constant(address, size)) => {
@@ -4455,6 +4575,9 @@ impl State {
                                             size,
                                         ) {
                                             crate::port_cbv::in_place(size);
+                                            if let Some(t0) = fbt {
+                                                ns_fb += t0.elapsed().as_nanos() as u64;
+                                            }
                                             continue;
                                         }
                                         crate::port_cbv::copied(false);
@@ -4463,7 +4586,10 @@ impl State {
                                 }
                             }
                             let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                                host.make_null_for(list, index);
+                                host.make_null_for_batched(list, index, copy_batch);
+                                if let Some(t0) = fbt {
+                                    ns_fb += t0.elapsed().as_nanos() as u64;
+                                }
                                 continue;
                             };
                             let slot = (std::ptr::from_ref(heap) as usize, index);
@@ -4500,10 +4626,24 @@ impl State {
                         }
                     }
                     if let Some(t0) = fbt {
-                        MISS_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        ns_fb += t0.elapsed().as_nanos() as u64;
                     }
                 }
             });
+            if sample_sub {
+                if ns_lv != 0 {
+                    MISS_SUB_NS[0].fetch_add(ns_lv, Ordering::Relaxed);
+                }
+                if ns_rd != 0 {
+                    MISS_SUB_NS[1].fetch_add(ns_rd, Ordering::Relaxed);
+                }
+                if ns_null != 0 {
+                    MISS_SUB_NS[2].fetch_add(ns_null, Ordering::Relaxed);
+                }
+                if ns_fb != 0 {
+                    MISS_SUB_NS[3].fetch_add(ns_fb, Ordering::Relaxed);
+                }
+            }
             made.push((slot, first * 32));
             if let Some(t0) = tt {
                 BIND_PHASE_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5582,6 +5722,10 @@ fn readable_buffer(
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_inner(list, kind, view, true);
+}
+
+fn readable_inner(list: &HostList, kind: ResourceType, view: &View, check_buffer: bool) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -5591,7 +5735,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // buffer whose backing parent has GPU writes, sync from the parent's GPU
     // buffer in the list prelude so draws see fresh shader output without
     // waiting for CPU readback.
-    if let Some(resolved) = crate::descriptor::host::buffer_copy_with_parent(view) {
+    if check_buffer && let Some(resolved) = crate::descriptor::host::buffer_copy_with_parent(view) {
         readable_buffer(list, kind, &resolved);
     }
     match (view, kind) {

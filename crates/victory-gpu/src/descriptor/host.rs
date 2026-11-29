@@ -3423,9 +3423,11 @@ impl HostHeap {
                 View::Constant(address, size) => {
                     LV_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if !crate::port_cbv::in_place_on() {
-                        return None;
+                        return Some((ListedStep::CopyConstant(address, size, false), false));
                     }
-                    let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())?;
+                    let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) else {
+                        return Some((ListedStep::CopyConstant(address, size, true), false));
+                    };
                     if !constant_raw_into(
                         &shadow.buffer,
                         shadow.gpu(address),
@@ -3435,18 +3437,46 @@ impl HostHeap {
                         slot_of(at),
                         slot_of(at + 1),
                     ) {
-                        return None;
+                        return Some((ListedStep::CopyConstant(address, size, false), false));
                     }
                     crate::port_cbv::in_place(size);
                     (true, Some(shadow.buffer.clone()), Some(size), None)
                 }
                 _ => {
                     let twin = twinned(&view);
-                    LAST_MAKE_EXACT.with(|c| c.set(false));
-                    let kept = make_twinned(&view, slot_of(at), Some(slot_of(at + 1)))?;
-                    let is_exact = LAST_MAKE_EXACT.with(std::cell::Cell::get);
-                    let is_tex = is_texture_view(&view);
-                    let buffer_info = if !is_tex { buffer_copy_with_parent(&view) } else { None };
+                    let Some((kept, resolved, is_tex, is_exact)) =
+                        make_twinned_resolved(&view, slot_of(at), Some(slot_of(at + 1)))
+                    else {
+                        // Failed (e.g. unuploaded texture or refused view): write batched
+                        // null directly without re-running `make_twinned` in fallback.
+                        self.put_null_for_batched(list, index, &view, batch);
+                        let is_tex = is_texture_view(&view);
+                        let kind = used_kind.or_else(|| is_selected.then_some(crate::draw::view_kind(&view)).flatten());
+                        let mut mirror_after = false;
+                        if let Some(title) = title_slot
+                            && is_tex
+                        {
+                            self.texture_slot_tabled(title, kind.is_some());
+                            mirror_after = kind.is_some();
+                        }
+                        let step = match kind {
+                            None => ListedStep::Done,
+                            Some(k) => {
+                                views.scratch_view = Some(view);
+                                ListedStep::ReadView(k, views.scratch_view.as_ref().unwrap(), is_tex)
+                            }
+                        };
+                        return Some((step, mirror_after));
+                    };
+                    let buffer_info = if !is_tex {
+                        if view_extent() {
+                            resolved
+                        } else {
+                            buffer_copy_with_parent(&view)
+                        }
+                    } else {
+                        None
+                    };
                     if is_exact {
                         LV_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // Copy directly from `slot_of(at)` without flushing the
@@ -3551,7 +3581,7 @@ impl HostHeap {
                     }
                     ListedStep::ReadBuffer(k, resolved)
                 } else {
-                    ListedStep::ReadView(k, &made.view)
+                    ListedStep::ReadView(k, &made.view, made.listed.texture)
                 }
             }
         };
@@ -3598,6 +3628,29 @@ impl HostHeap {
             batch.push(self, index, null_2d);
         } else {
             null_view(self.at(index));
+            self.put(index);
+        }
+        self.clear_twin_batched(index, batch);
+        self.dynamic_keep(list, index, None);
+    }
+
+    /// Batched null view for a specific failed `view` (uses pre-made `null_made(0..=12)`
+    /// via `batch` whenever possible instead of unbatched `CopyDescriptorsSimple(1)`).
+    fn put_null_for_batched(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        view: &View,
+        batch: &mut DescriptorCopyBatch,
+    ) {
+        if self.sampler {
+            self.null_sampler(index);
+        } else if let Some(which) = null_for_which(view)
+            && let Some(from) = null_made(which)
+        {
+            batch.push(self, index, from);
+        } else {
+            null_for(view, self.at(index));
             self.put(index);
         }
         self.clear_twin_batched(index, batch);
@@ -3991,7 +4044,12 @@ impl HostHeap {
 
     #[inline]
     fn set_null_kind(&self, index: u32, tag: u8) {
-        if let Some(k) = self.null_kind.get(index as usize) {
+        if index >= self.count {
+            return;
+        }
+        if let Some(k) = self.null_kind.get(index as usize)
+            && k.load(std::sync::atomic::Ordering::Relaxed) != tag
+        {
             k.store(tag, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -4962,22 +5020,29 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
-fn buffer_srv(
+fn buffer_srv_resolved(
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+) -> Option<(Kept, Option<ResolvedBuffer>)> {
+    let parent = crate::shadow::find(address, len)?;
+    let mut shadow = parent.clone();
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
+    let view_len = u64::from(own.NumElements) * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
-    if !std::sync::Arc::ptr_eq(&home, &shadow) {
+    let home = view_home(parent.clone(), start, view_len, kind);
+    let redirected = !std::sync::Arc::ptr_eq(&home, &parent);
+    let resolved = (view_len > 0).then(|| {
+        let redirected_from = redirected.then_some(parent);
+        (home.clone(), redirected_from, start, view_len)
+    });
+    if redirected {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
         own.FirstElement = 0;
@@ -5089,7 +5154,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some((Some(shadow.buffer.clone()), resolved))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -5097,14 +5162,15 @@ fn buffer_srv(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
-fn buffer_uav(
+fn buffer_uav_resolved(
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+) -> Option<(Kept, Option<ResolvedBuffer>)> {
+    let parent = crate::shadow::find(address, len)?;
+    let mut shadow = parent.clone();
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -5119,10 +5185,16 @@ fn buffer_uav(
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
+    let view_len = u64::from(own.NumElements) * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(parent.clone(), start, view_len, kind);
+    let redirected = !std::sync::Arc::ptr_eq(&home, &parent);
+    let resolved = (view_len > 0).then(|| {
+        let redirected_from = redirected.then_some(parent);
+        (home.clone(), redirected_from, start, view_len)
+    });
     let mut address = address;
-    if !std::sync::Arc::ptr_eq(&home, &shadow) {
+    if redirected {
         // Its own bytes: it begins where they do.
         (shadow, address) = (home, start);
         own.FirstElement = 0;
@@ -5187,45 +5259,58 @@ fn buffer_uav(
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 8
-                    && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
-                {
-                    tracing::info!(
-                        offset,
-                        len,
-                        stride,
-                        raw,
-                        by,
-                        count,
-                        width,
-                        "unaligned UAV raw twin fell back to null"
-                    );
+        if let Some((twin_first, twin_count, by)) = window {
+            if raw && by == 0 && twin_first == first && twin_count == count && is_cpu_staged_slot(at) {
+                // Main descriptor is already the exact same raw UAV on a CPU-readable
+                // staging slot: copy directly instead of a second CreateUnorderedAccessView.
+                // SAFETY: `at` and `twin` are valid CBV_SRV_UAV CPU descriptor handles.
+                unsafe {
+                    host.device
+                        .CopyDescriptorsSimple(1, twin, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 }
-                null_buffer_view(twin);
+            } else {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                    FirstElement: twin_first,
+                    NumElements: twin_count,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                unsafe {
+                    host.device
+                        .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                };
+                if by > 0 {
+                    // SAFETY: a live buffer; only needed on the rare unaligned raw twin path.
+                    let start = unsafe { shadow.buffer.GetGPUVirtualAddress() } + twin_first * 4;
+                    if !(is_cpu_staged_slot(twin) && move_raw(twin, start, twin_count.saturating_mul(4), by)) {
+                        TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 8
+                            && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+                        {
+                            tracing::info!(
+                                offset,
+                                len,
+                                stride,
+                                raw,
+                                by,
+                                count = twin_count,
+                                width,
+                                "unaligned UAV raw twin fell back to null"
+                            );
+                        }
+                        null_buffer_view(twin);
+                    }
+                }
             }
         } else {
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some((Some(shadow.buffer.clone()), resolved))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -5437,6 +5522,18 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_twinned_resolved(view, at, twin).map(|(kept, ..)| kept)
+}
+
+/// Fused [`make_twinned`] + [`buffer_copy_with_parent`] + `is_texture_view` + `is_exact`:
+/// returns `(kept, resolved_buffer, is_texture, is_exact)` in one pass without
+/// re-locking `resource::buffer_bytes` or `shadow::find` for buffer views.
+fn make_twinned_resolved(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, Option<ResolvedBuffer>, bool, bool)> {
+    LAST_MAKE_EXACT.with(|c| c.set(false));
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5445,7 +5542,7 @@ fn make_twinned(
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin)
-                    .then(|| Some(shadow.buffer.clone()));
+                    .then(|| (Some(shadow.buffer.clone()), None, false, false));
             }
             if gpu % 256 != 0 {
                 once!(
@@ -5465,7 +5562,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some((Some(shadow.buffer.clone()), None, false, false))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -5545,11 +5642,12 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some((Some(texture.clone()), None, true, false))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                let (kept, resolved) = buffer_srv_resolved(data as u64, len, srv_desc(desc), at, twin)?;
+                Some((kept, resolved, false, LAST_MAKE_EXACT.with(std::cell::Cell::get)))
             } else {
                 None
             }
@@ -5559,7 +5657,8 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        let (kept, resolved) = buffer_uav_resolved(data as u64, len, uav_desc(desc), at, twin)?;
+                        Some((kept, resolved, false, LAST_MAKE_EXACT.with(std::cell::Cell::get)))
                     }
                     _ => None,
                 };
@@ -5607,7 +5706,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some((Some(texture.clone()), None, true, false))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -5618,17 +5717,17 @@ fn make_twinned(
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, None, false, false))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, None, false, false))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make(&view, at).map(|kept| (kept, None, true, false));
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5662,11 +5761,12 @@ fn make_twinned(
             if len == 0 {
                 return None;
             }
-            if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+            let (kept, resolved) = if *unordered {
+                buffer_uav_resolved(address, len, uav_desc(words), at, twin)?
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
-            }
+                buffer_srv_resolved(address, len, srv_desc(words), at, twin)?
+            };
+            Some((kept, resolved, false, LAST_MAKE_EXACT.with(std::cell::Cell::get)))
         }
     }
 }
@@ -6035,6 +6135,51 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+}
+
+/// Maps a failed `view` to its pre-made [`null_made`] slot (`0..=12`), or `None`
+/// for rare non-2D texture UAV dimensions that require `null_for`.
+fn null_for_which(view: &View) -> Option<usize> {
+    let srv_dim = |d: u32| -> usize {
+        match d {
+            2 => 5,
+            3 => 6,
+            5 => 7,
+            6 => 8,
+            7 => 9,
+            8 => 10,
+            9 => 11,
+            10 => 12,
+            _ => 0,
+        }
+    };
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Unordered(r, _, desc) => {
+            if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) {
+                Some(3)
+            } else if desc.is_none() || desc.is_some_and(|d| d[1] == 4 || d[1] == 0) {
+                Some(4)
+            } else {
+                None
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            if resource[0] == 1 {
+                Some(3)
+            } else if desc[1] == 4 || desc[1] == 0 {
+                Some(4)
+            } else {
+                None
+            }
+        }
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => Some(1),
+        View::Placed(false, resource, _) if resource[0] == 1 => Some(1),
+        View::Shader(_, Some(desc)) => Some(srv_dim(desc[1])),
+        View::Placed(false, _, desc) => Some(srv_dim(desc[1])),
+        View::Constant(..) => Some(2),
+        _ => Some(0),
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -7679,6 +7824,8 @@ pub(crate) struct ListViews {
     entries: Vec<ListView>,
     /// Single-slot transient buffer metadata for non-cached `shadow::exact` views.
     scratch_exact: Option<ResolvedBuffer>,
+    /// Single-slot transient view for failed/null views that still need `readable`.
+    scratch_view: Option<View>,
 }
 
 impl ListViews {
@@ -7749,6 +7896,7 @@ impl ListViews {
                 index: Default::default(),
                 entries: Vec::new(),
                 scratch_exact: None,
+                scratch_view: None,
             })
         }
     }
@@ -7763,6 +7911,7 @@ impl ListViews {
         self.fast.fill((0, u32::MAX));
         self.index.clear();
         self.scratch_exact = None;
+        self.scratch_view = None;
         if !self.entries.is_empty() {
             // Drain only COM/Arc refs onto `victory-bury` while keeping the large
             // `Vec<ListView>` backing allocation warm (avoids repeated 8 MB realloc+memcpy).
@@ -7841,7 +7990,8 @@ pub(crate) enum ListedStep<'a> {
     Done,
     ReadyDepth,
     ReadBuffer(victory_shader::ResourceType, &'a ResolvedBuffer),
-    ReadView(victory_shader::ResourceType, &'a View),
+    ReadView(victory_shader::ResourceType, &'a View, bool),
+    CopyConstant(u64, u32, bool),
 }
 
 /// Borrows this thread's `ListViews` mutably ONCE per descriptor table (when `enabled`).

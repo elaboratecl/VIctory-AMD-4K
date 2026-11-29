@@ -1629,6 +1629,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// True once any depth twin in this list has `u.writing = true` pending `twins_written()`.
+    twins_writing: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one: taken from
     /// [`PRELUDES`] when a submission of the list first needs one, given back
     /// when the list is reset (every submission of it has run).
@@ -5272,6 +5274,7 @@ impl Host {
                 written: Mutex::default(),
                 aliases: Mutex::default(),
                 twins: Mutex::default(),
+                twins_writing: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -8385,6 +8388,7 @@ impl HostList {
             self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.twins_writing.store(false, Ordering::Relaxed);
             // Try resetting onto a brand-new allocator (old allocator cannot Reset while
             // a failed-Close list is still bound to it). Never call `fail(...)` — if
             // D3D12Core permanently bricked this COM list, mark it poisoned so submit()
@@ -8508,6 +8512,7 @@ impl HostList {
         self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins_writing.store(false, Ordering::Relaxed);
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8740,7 +8745,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twins_writing.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -8896,6 +8904,9 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if !self.twins_writing.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
