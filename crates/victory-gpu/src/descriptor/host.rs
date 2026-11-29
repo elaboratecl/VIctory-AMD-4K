@@ -3136,6 +3136,18 @@ impl HostHeap {
         }
     }
 
+    /// Marks title slot `index` with `now | TABLED_READ` so `queue_texture` in
+    /// `note_buffer` sees `read_now = true` and skips queueing draw-read textures.
+    #[inline]
+    fn mark_tabled_read(&self, index: u32, frame: u64) {
+        if let Some(stamp) = self.tabled.get(index as usize) {
+            let want = ((frame as u32).wrapping_add(1) & !TABLED_READ) | TABLED_READ;
+            if stamp.load(std::sync::atomic::Ordering::Relaxed) != want {
+                stamp.store(want, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Title slot `index` lies in a table a draw reads or had made afresh:
     /// what it holds is the draw's to make ([`HostHeap::copied_tabled`]).
     pub(crate) fn slot_tabled(&self, index: u32) {
@@ -4119,6 +4131,45 @@ impl HostHeap {
         }
     }
 
+    /// Copies both the main slot (`index`) and its raw twin (`self.raw + index`)
+    /// from non-shader-visible CPU slots in ONE `CopyDescriptors(2)` COM call
+    /// instead of two separate `CopyDescriptorsSimple(1)` calls.
+    #[inline]
+    fn put_pair_direct(
+        &self,
+        index: u32,
+        from_main: D3D12_CPU_DESCRIPTOR_HANDLE,
+        from_twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        self.set_null_kind(index, u8::MAX);
+        self.set_null_kind(self.raw + index, u8::MAX);
+        let Some(host) = host() else { return };
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = crate::host::coarse_ms() as u32;
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(written) = self.written.get((self.raw + index) as usize) {
+                written.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let dst = [self.cpu(index), self.cpu(self.raw + index)];
+        let src = [from_main, from_twin];
+        // SAFETY: `src` are non-shader-visible CPU descriptor slots and `dst` are ours.
+        unsafe {
+            host.device.CopyDescriptors(
+                2,
+                dst.as_ptr(),
+                None,
+                2,
+                src.as_ptr(),
+                None,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+
     fn copy_to(&self, to: u32, which: u32) {
         self.set_null_kind(to, u8::MAX);
         #[cfg(feature = "diagnostics")]
@@ -4260,6 +4311,26 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw).map(|(view, ..)| view)
+    }
+
+    /// Draw-time [`HostHeap::mirror`] returning `(view, resolved_buffer, is_tex)`
+    /// directly from `make_twinned_resolved` so `table_entry` skips a second
+    /// `buffer_copy_with_parent` (`resource::buffer_bytes` + `shadow::find` + `view_home`).
+    pub(crate) fn mirror_for_draw(
+        &self,
+        index: u32,
+        handle: u64,
+    ) -> Option<(View, Option<ResolvedBuffer>, bool)> {
+        self.mirror_inner(index, handle, true)
+    }
+
+    fn mirror_inner(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+    ) -> Option<(View, Option<ResolvedBuffer>, bool)> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -4287,7 +4358,8 @@ impl HostHeap {
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            let is_tex = is_texture_view(&view);
+            return Some((view, None, is_tex));
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
@@ -4306,7 +4378,12 @@ impl HostHeap {
             }
             return None;
         };
+        let mut resolved_out: Option<ResolvedBuffer> = None;
+        let mut is_tex_out: Option<bool> = None;
         if shown != key {
+            if for_draw && !self.sampler {
+                self.mark_tabled_read(index, crate::frame::current());
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4337,7 +4414,8 @@ impl HostHeap {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    let is_tex = is_texture_view(&view);
+                    return Some((view, None, is_tex));
                 }
                 // And of another texture that can stand for it
                 // ([`keep_shown`]): black, then grey for a frame or two is
@@ -4352,7 +4430,8 @@ impl HostHeap {
                     if kept {
                         drop(held);
                         self.unmake_stale(index, stale);
-                        return Some(view);
+                        let is_tex = is_texture_view(&view);
+                        return Some((view, None, is_tex));
                     }
                 }
             }
@@ -4372,7 +4451,7 @@ impl HostHeap {
                 if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return Some((view, None, true));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| {
@@ -4398,7 +4477,7 @@ impl HostHeap {
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
-                return Some(view);
+                return Some((view, None, true));
             }
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
@@ -4420,10 +4499,21 @@ impl HostHeap {
                 })
             };
             match mirrored {
-                Some((has_twin, already_put)) => {
+                Some((has_twin, already_put, resolved, is_tex)) => {
+                    resolved_out = resolved;
+                    is_tex_out = Some(is_tex);
                     if !already_put {
-                        self.put(index);
-                        self.twin_made(index, has_twin);
+                        if has_twin
+                            && !self.sampler
+                            && index < self.twins.len() as u32
+                            && let (Some(f0), Some(f1)) = (staged(false, 0), staged(false, 1))
+                        {
+                            self.put_pair_direct(index, f0, f1);
+                            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            self.put(index);
+                            self.twin_made(index, has_twin);
+                        }
                     } else if has_twin {
                         if let Some(shown) = self.twins.get(index as usize) {
                             shown.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4452,7 +4542,8 @@ impl HostHeap {
             drop(held);
             self.unmake_stale(index, stale);
         }
-        Some(view)
+        let is_tex = is_tex_out.unwrap_or_else(|| is_texture_view(&view));
+        Some((view, resolved_out, is_tex))
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -5461,16 +5552,16 @@ fn constant_bytes(size: u32) -> u32 {
 fn constant_twinned(
     buffer: &ID3D12Resource,
     gpu: u64,
+    offset: u64,
+    width: u64,
     size: u32,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> bool {
     let Some(host) = host() else { return false };
-    // SAFETY: a live buffer.
-    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-    let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
+    if offset >= width || !crate::port_cbv::raw_ok(offset) {
         return false;
-    };
+    }
     let room = width - offset;
     let cbv = if gpu.is_multiple_of(256) && room >= 256 {
         D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -5542,7 +5633,7 @@ fn make_twinned_resolved(
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin)
+                return constant_twinned(&shadow.buffer, gpu, shadow.offset(address), shadow.width(), size, at, twin)
                     .then(|| (Some(shadow.buffer.clone()), None, false, false));
             }
             if gpu % 256 != 0 {
@@ -8130,7 +8221,7 @@ struct MirrorCache {
     step: usize,
     made: std::collections::HashMap<
         u64,
-        (u32, bool, u64, Kept),
+        (u32, bool, u64, Kept, Option<ResolvedBuffer>),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     begun: u64,
@@ -8184,24 +8275,25 @@ fn mirror_cache_on() -> bool {
     crate::toggled!("VICTORY_MIRROR_CACHE")
 }
 
-/// [`make_twinned`] for a title slot made from record `key`, copying directly
+/// [`make_twinned_resolved`] for a title slot made from record `key`, copying directly
 /// from this thread's non-shader-visible [`MirrorCache`] into `heap`'s shader-visible
-/// slot (1 `CopyDescriptorsSimple` instead of 2 via `staged`, zero `AddRef`/`Release`
-/// on cache hits). Returns `Some((has_twin, already_put))`.
+/// slot in ONE `CopyDescriptors(2)` call for main+twin pairs.
+/// Returns `Some((has_twin, already_put, resolved_buffer, is_tex))`.
 fn made_view_direct(
     heap: &HostHeap,
     index: u32,
     key: u64,
     view: &View,
     keep: impl FnOnce(Option<&ID3D12Resource>),
-) -> Option<(bool, bool)> {
+) -> Option<(bool, bool, Option<ResolvedBuffer>, bool)> {
     if !mirror_cache_on()
         || !view.is_buffer()
         || matches!(view, View::Constant(..) | View::Placed(..))
     {
-        let kept = make_twinned(view, heap.at(index), heap.twin(index))?;
+        let (kept, resolved, is_tex, _is_exact) =
+            make_twinned_resolved(view, heap.at(index), heap.twin(index))?;
         keep(kept.as_ref());
-        return Some((twinned(view), false));
+        return Some((twinned(view), false, resolved, is_tex));
     }
     let removed = crate::shadow::buffers_removed();
     let has_twin_slot = index < heap.twins.len() as u32;
@@ -8211,19 +8303,21 @@ fn made_view_direct(
             *cache = MirrorCache::new();
         }
         let Some(cache) = cache.as_mut() else {
-            let kept = make_twinned(view, heap.at(index), heap.twin(index))?;
+            let (kept, resolved, is_tex, _is_exact) =
+                make_twinned_resolved(view, heap.at(index), heap.twin(index))?;
             keep(kept.as_ref());
-            return Some((twinned(view), false));
+            return Some((twinned(view), false, resolved, is_tex));
         };
-        if let Some((place, has_twin, made_at, kept)) = cache.made.get(&key)
+        if let Some((place, has_twin, made_at, kept, resolved)) = cache.made.get(&key)
             && *made_at == removed
         {
-            heap.put_direct(index, cache.slot(*place));
             if *has_twin && has_twin_slot {
-                heap.put_direct(heap.raw + index, cache.slot(*place + 1));
+                heap.put_pair_direct(index, cache.slot(*place), cache.slot(*place + 1));
+            } else {
+                heap.put_direct(index, cache.slot(*place));
             }
             keep(kept.as_ref());
-            return Some((*has_twin, true));
+            return Some((*has_twin, true, resolved.clone(), false));
         }
         let frame = crate::frame::current();
         if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS
@@ -8239,18 +8333,20 @@ fn made_view_direct(
             .made
             .get(&key)
             .map_or(2 * cache.made.len() as u32, |e| e.0);
-        LAST_MAKE_EXACT.with(|c| c.set(false));
-        let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
-        let is_exact = LAST_MAKE_EXACT.with(std::cell::Cell::get);
+        let (kept, resolved, is_tex, is_exact) =
+            make_twinned_resolved(view, cache.slot(place), Some(cache.slot(place + 1)))?;
         let has_twin = twinned(view);
-        heap.put_direct(index, cache.slot(place));
         if has_twin && has_twin_slot {
-            heap.put_direct(heap.raw + index, cache.slot(place + 1));
+            heap.put_pair_direct(index, cache.slot(place), cache.slot(place + 1));
+        } else {
+            heap.put_direct(index, cache.slot(place));
         }
         keep(kept.as_ref());
         if !is_exact {
-            cache.made.insert(key, (place, has_twin, removed, kept));
+            cache
+                .made
+                .insert(key, (place, has_twin, removed, kept, resolved.clone()));
         }
-        Some((has_twin, true))
+        Some((has_twin, true, resolved, is_tex))
     })
 }

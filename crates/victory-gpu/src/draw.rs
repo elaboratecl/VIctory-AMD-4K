@@ -4121,25 +4121,31 @@ impl State {
         }
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
-        };
+    fn table_entry_in(
+        &mut self,
+        list: &HostList,
+        u: &UsedResource,
+        table: u64,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) {
         let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
+        let Some(index) = heap.index(handle) else {
             return;
         };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
-        };
-        // Fast per-list cache for non-UAV direct table entries: avoids repeated
-        // `host.mirror()` + `view_at()` + `readable()` (3 global RESOURCES locks
-        // + `list.deferred()` lock) on unchanged descriptors within the same list.
         // SAFETY: `handle` lies inside a live title descriptor heap.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         let rec_key = (u64::from(words[2]) << 32) | u64::from(words[1]);
-        let cache_ok = words[0] == crate::descriptor::VIEW_TAG && u.kind != ResourceType::Uav;
+        let has_tag = words[0] == crate::descriptor::VIEW_TAG;
+        let quick_hit = has_tag && host.quick_matches(index, rec_key);
+        // Fast path 1: already-mirrored CBVs need neither `readable` nor `list.epoch()`.
+        if u.kind == ResourceType::Cbv && quick_hit {
+            host.slot_tabled(index);
+            return;
+        }
+        let cache_ok = has_tag && u.kind != ResourceType::Uav;
         let epoch = list.epoch();
+        let refresh_gen = list.refresh_gen();
         let tested = TESTED_DEPTH.get();
         let kind_u8 = match u.kind {
             ResourceType::Cbv => 0u8,
@@ -4149,15 +4155,15 @@ impl State {
         };
         let ready_gen = self.direct_ready_gen.max(1);
         let slot_idx = (((handle >> 5) ^ rec_key.rotate_left(17)) as usize) & 1023;
-        if cache_ok && host.quick_matches(index, rec_key) {
+        if cache_ok && quick_hit {
             if let Some(cache) = self.direct_ready.as_deref() {
                 let e = cache[slot_idx];
                 if e.0 == ready_gen
                     && e.1 == handle
                     && e.2 == rec_key
-                    && e.3 == epoch
-                    && e.4 == tested.0
                     && e.5 == kind_u8
+                    && ((e.4 == usize::MAX && e.3 == refresh_gen)
+                        || (e.4 == tested.0 && e.3 == epoch))
                 {
                     if e.6 {
                         TESTED_DEPTH.set((tested.0, true));
@@ -4165,29 +4171,68 @@ impl State {
                     return;
                 }
             }
+            // Fast path 2: `quick` hit missed `direct_ready` (new list or epoch changed);
+            // check per-thread `DIRECT_META` to avoid `view_at` + `buffer_copy_with_parent`.
+            let buf_gen = crate::shadow::buffers_removed();
+            let frame = crate::frame::current();
+            if let Some(handled) = direct_meta_run(list, u.kind, buf_gen, frame, rec_key, tested, host, index) {
+                if cache_ok {
+                    let (stamp, depth_key, depth_hit) = match handled {
+                        DirectHandled::BufNoParent => (refresh_gen, usize::MAX, false),
+                        DirectHandled::BufRedirected => (list.epoch(), tested.0, false),
+                        DirectHandled::Tex(dh) => (list.epoch(), tested.0, dh),
+                        DirectHandled::Const => return,
+                    };
+                    let cache = self
+                        .direct_ready
+                        .get_or_insert_with(|| Box::new([(0, 0, 0, 0, 0, 0, false); 1024]));
+                    cache[slot_idx] = (ready_gen, handle, rec_key, stamp, depth_key, kind_u8, depth_hit);
+                }
+                return;
+            }
         }
-        if let Some(view) = host.mirror(index, handle, true) {
-            let depth_hit = if matches!(view, View::Constant(..)) {
-                false
+        if let Some((view, resolved, is_tex)) = host.mirror_for_draw(index, handle) {
+            let (stamp, depth_key, depth_hit, meta) = if matches!(view, View::Constant(..)) {
+                host.slot_tabled(index);
+                if has_tag {
+                    direct_meta_insert(crate::shadow::buffers_removed(), crate::frame::current(), rec_key, DirectMeta::Const);
+                }
+                return;
+            } else if !is_tex {
+                let res = resolved.or_else(|| crate::descriptor::host::buffer_copy_with_parent(&view));
+                if let Some(ref r) = res {
+                    readable_buffer(list, u.kind, r);
+                    host.slot_tabled(index);
+                    let (st, dk) = if r.1.is_none() {
+                        (refresh_gen, usize::MAX)
+                    } else {
+                        (list.epoch(), tested.0)
+                    };
+                    (st, dk, false, Some(DirectMeta::Buf(r.clone())))
+                } else {
+                    TESTED_DEPTH.set((tested.0, false));
+                    readable_inner(list, u.kind, &view, false);
+                    let hit = TESTED_DEPTH.get().1;
+                    TESTED_DEPTH.set((tested.0, tested.1 || hit));
+                    host.slot_tabled(index);
+                    (list.epoch(), tested.0, hit, Some(DirectMeta::Other(view)))
+                }
             } else {
                 TESTED_DEPTH.set((tested.0, false));
-                readable(list, u.kind, &view);
+                readable_inner(list, u.kind, &view, false);
                 let hit = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((tested.0, tested.1 || hit));
-                hit
-            };
-            // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+                (list.epoch(), tested.0, hit, Some(DirectMeta::Tex(view)))
+            };
+            if has_tag && let Some(m) = meta {
+                direct_meta_insert(crate::shadow::buffers_removed(), crate::frame::current(), rec_key, m);
             }
             if cache_ok && host.quick_matches(index, rec_key) {
-                let new_epoch = list.epoch();
                 let cache = self
                     .direct_ready
                     .get_or_insert_with(|| Box::new([(0, 0, 0, 0, 0, 0, false); 1024]));
-                cache[slot_idx] = (ready_gen, handle, rec_key, new_epoch, tested.0, kind_u8, depth_hit);
+                cache[slot_idx] = (ready_gen, handle, rec_key, stamp, depth_key, kind_u8, depth_hit);
             }
         }
     }
@@ -4219,13 +4264,18 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         let direct_cbv = crate::livecfg::get_bool(crate::livecfg::Key::ExpDirectCbv).unwrap_or(false)
             && crate::port_cbv::in_place_on();
-        for group in &plan.groups {
+        let mut resolved_groups: [Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>; 16] =
+            [None; 16];
+        for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             let needs_snapshot = match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::Table(table)) => {
                     if let Some(heap) = self.heap_of(table)
                         && let Some(host) = heap.host()
                     {
+                        if gi < resolved_groups.len() {
+                            resolved_groups[gi] = Some((table, heap, host));
+                        }
                         if group.needs_snapshot(heap, host.count(), table) {
                             true
                         } else if !group.has_cbv {
@@ -4252,7 +4302,16 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                let resolved = if g < resolved_groups.len() {
+                    resolved_groups[g]
+                } else if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) {
+                    self.heap_of(table).and_then(|heap| heap.host().map(|host| (table, heap, host)))
+                } else {
+                    None
+                };
+                if let Some((table, heap, host)) = resolved {
+                    self.table_entry_in(list, &group.entries[e], table, heap, host);
+                }
             }
         }
         if let Some(t0) = tt.as_mut() {
@@ -5742,6 +5801,131 @@ fn readable_buffer(
             }
         }
     }
+}
+
+enum DirectMeta {
+    Empty,
+    Const,
+    Buf(crate::descriptor::host::ResolvedBuffer),
+    Tex(View),
+    Other(View),
+}
+
+enum DirectHandled {
+    Const,
+    BufNoParent,
+    BufRedirected,
+    Tex(bool),
+}
+
+struct DirectMetaCache {
+    buf_gen: u64,
+    frame: u64,
+    entries: Box<[(u64, DirectMeta); 4096]>,
+}
+
+impl DirectMetaCache {
+    fn new(buf_gen: u64, frame: u64) -> Self {
+        let mut v = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            v.push((0u64, DirectMeta::Empty));
+        }
+        Self {
+            buf_gen,
+            frame,
+            entries: v.into_boxed_slice().try_into().ok().unwrap(),
+        }
+    }
+
+    fn clear_retiring(&mut self, buf_gen: u64, frame: u64) {
+        self.buf_gen = buf_gen;
+        self.frame = frame;
+        let mut trash: Vec<crate::descriptor::host::ResolvedBuffer> = Vec::new();
+        for (k, m) in self.entries.iter_mut() {
+            if *k != 0 {
+                *k = 0;
+                if let DirectMeta::Buf(r) = std::mem::replace(m, DirectMeta::Empty) {
+                    trash.push(r);
+                }
+            }
+        }
+        if !trash.is_empty() {
+            crate::host::retire(trash);
+        }
+    }
+}
+
+thread_local! {
+    static DIRECT_META: std::cell::RefCell<Option<DirectMetaCache>> = const { std::cell::RefCell::new(None) };
+}
+
+fn direct_meta_insert(buf_gen: u64, frame: u64, rec_key: u64, meta: DirectMeta) {
+    let slot = ((rec_key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 52) as usize;
+    DIRECT_META.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let cache = guard.get_or_insert_with(|| DirectMetaCache::new(buf_gen, frame));
+        if cache.buf_gen != buf_gen || frame.saturating_sub(cache.frame) >= 40 {
+            cache.clear_retiring(buf_gen, frame);
+        }
+        cache.entries[slot] = (rec_key, meta);
+    });
+}
+
+fn direct_meta_run(
+    list: &HostList,
+    kind: ResourceType,
+    buf_gen: u64,
+    frame: u64,
+    rec_key: u64,
+    tested: (usize, bool),
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+) -> Option<DirectHandled> {
+    let slot = ((rec_key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 52) as usize;
+    DIRECT_META.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let cache = guard.as_mut()?;
+        if cache.buf_gen != buf_gen || frame.saturating_sub(cache.frame) >= 40 {
+            cache.clear_retiring(buf_gen, frame);
+            return None;
+        }
+        let (k, ref meta) = cache.entries[slot];
+        if k != rec_key {
+            return None;
+        }
+        match meta {
+            DirectMeta::Empty => None,
+            DirectMeta::Const => {
+                host.slot_tabled(index);
+                Some(DirectHandled::Const)
+            }
+            DirectMeta::Buf(resolved) => {
+                readable_buffer(list, kind, resolved);
+                host.slot_tabled(index);
+                if resolved.1.is_none() {
+                    Some(DirectHandled::BufNoParent)
+                } else {
+                    Some(DirectHandled::BufRedirected)
+                }
+            }
+            DirectMeta::Tex(view) => {
+                TESTED_DEPTH.set((tested.0, false));
+                readable_inner(list, kind, view, false);
+                let hit = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((tested.0, tested.1 || hit));
+                host.texture_slot_tabled(index, true);
+                Some(DirectHandled::Tex(hit))
+            }
+            DirectMeta::Other(view) => {
+                TESTED_DEPTH.set((tested.0, false));
+                readable_inner(list, kind, view, false);
+                let hit = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((tested.0, tested.1 || hit));
+                host.slot_tabled(index);
+                Some(DirectHandled::Tex(hit))
+            }
+        }
+    })
 }
 
 /// Returns `true` when every `ResourceType::Cbv` entry in `entries` at `table`

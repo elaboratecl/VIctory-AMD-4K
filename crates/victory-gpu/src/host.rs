@@ -8567,6 +8567,13 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// Generation incremented when this list is reset or its deferred refreshes
+    /// are invalidated (constant across barriers within a single recording).
+    #[inline]
+    pub(crate) fn refresh_gen(&self) -> u64 {
+        self.refresh_gen.load(Ordering::Acquire)
+    }
+
     /// Returns true once if a mid-list `pass_plane` clobbered graphics state
     /// on this list since the last restore.
     #[inline]
