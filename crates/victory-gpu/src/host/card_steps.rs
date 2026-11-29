@@ -803,15 +803,33 @@ impl Host {
         // it: a flush brings a copy up to date from the first range asked for
         // to the last, whatever the steps.)
         let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+        // Grow consecutive ops touching the same shadow outside the hash map
+        // (VIctory-NVIDIA #2049, Rixnei).
+        let mut last: Option<(usize, Arc<Shadow>, usize, usize)> = None;
+        let put = |spans: &mut ByCopy<(Arc<Shadow>, usize, usize)>,
+                   (key, shadow, from, to): (usize, Arc<Shadow>, usize, usize)| {
+            let span = spans.entry(key).or_insert_with(|| (shadow, from, to));
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        };
         for op in &ops {
             let to = match &op.to {
                 To::Copy(to, dst) => Some((to, *dst)),
                 _ => None,
             };
             for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
-                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
-                (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+                let key = Arc::as_ptr(shadow) as usize;
+                match &mut last {
+                    Some((k, _, from, to)) if *k == key => (*from, *to) = ((*from).min(at), (*to).max(at + op.len)),
+                    _ => {
+                        if let Some(done) = last.replace((key, shadow.clone(), at, at + op.len)) {
+                            put(&mut spans, done);
+                        }
+                    }
+                }
             }
+        }
+        if let Some(done) = last {
+            put(&mut spans, done);
         }
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);

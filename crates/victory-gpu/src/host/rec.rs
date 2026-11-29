@@ -55,7 +55,6 @@ pub(crate) fn on() -> bool {
 struct Held {
     legacy: Vec<D3D12_RESOURCE_BARRIER>,
     global: Option<[u32; 4]>,
-    has_uav: bool,
 }
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
@@ -82,7 +81,6 @@ impl Rec {
             held: Mutex::new(Held {
                 legacy: Vec::new(),
                 global: None,
-                has_uav: false,
             }),
         }
     }
@@ -168,31 +166,19 @@ impl Rec {
             // SAFETY: as in `flush`.
             unsafe { self.flush_locked(&mut held) };
         }
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
-        if barriers.iter().filter_map(named).any(|r| held.legacy.iter().filter_map(named).any(|h| h == r)) {
-            // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.legacy) };
-            held.legacy.clear();
-            held.has_uav = false;
-            STATS[1].fetch_add(1, Relaxed);
-        }
-        for b in barriers {
-            // Deduplicate consecutive global UAV_BARRIER(NULL) entries while held.
-            if is_global_uav(b) {
-                if held.has_uav {
-                    continue;
-                }
-                held.has_uav = true;
+        // Coalesce transitions (`A->B` + `B->C` -> `A->C`, cancel `A->B->A`,
+        // drop no-ops `A->A`) and deduplicate global/per-resource UAV barriers
+        // (flushing before any non-collapsible same-resource conflict).
+        coalesce_barriers(&mut held.legacy, barriers, |queued| {
+            if !queued.is_empty() {
+                // SAFETY: queued barriers are in order on this open list.
+                unsafe { self.list.ResourceBarrier(queued) };
+                queued.clear();
+                STATS[1].fetch_add(1, Relaxed);
             }
-            // SAFETY: a plain copy of the descriptions; nothing is released
-            // through them (their pointers are borrowed, `ManuallyDrop`).
-            held.legacy.push(unsafe { std::ptr::read(b) });
-        }
+        });
         STATS[0].fetch_add(1, Relaxed);
-        if !held.legacy.is_empty() || held.global.is_some() {
-            self.any.store(true, Relaxed);
-        }
+        self.any.store(!held.legacy.is_empty() || held.global.is_some(), Relaxed);
     }
 
     /// Flushes `held` while `self.held` is locked.
@@ -202,7 +188,6 @@ impl Rec {
             // their resources are alive (`Held`).
             unsafe { self.list.ResourceBarrier(&held.legacy) };
             held.legacy.clear();
-            held.has_uav = false;
             STATS[1].fetch_add(1, Relaxed);
         }
         if let Some(g) = held.global.take()
@@ -245,13 +230,106 @@ unsafe fn emit_global(list7: &ID3D12GraphicsCommandList7, [sb, sa, ab, aa]: [u32
     }
 }
 
-#[inline]
-fn is_global_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
-    if b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV {
-        return false;
+/// Coalesces incoming `barriers` into `held` when no GPU work separates them:
+/// - Drops no-op transitions (`StateBefore == StateAfter`).
+/// - Collapses non-split `A -> B` + `B -> C` on the same `(resource, subresource)`
+///   into `A -> C` in place, and cancels `A -> B -> A` completely.
+/// - Deduplicates global and per-resource UAV barriers (global subsumes per-resource).
+/// - Calls `flush(held)` before pushing any non-collapsible conflict on the same resource.
+fn coalesce_barriers(
+    held: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    barriers: &[D3D12_RESOURCE_BARRIER],
+    mut flush: impl FnMut(&mut Vec<D3D12_RESOURCE_BARRIER>),
+) {
+    for b in barriers {
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                // SAFETY: `Type == UAV` selects the `UAV` union arm; borrowed pointer read only.
+                let target = unsafe {
+                    b.Anonymous
+                        .UAV
+                        .pResource
+                        .as_ref()
+                        .map(|r| windows::core::Interface::as_raw(r) as usize)
+                };
+                let redundant = held.iter().any(|h| {
+                    h.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && {
+                        // SAFETY: `h.Type == UAV`.
+                        let ht = unsafe {
+                            h.Anonymous
+                                .UAV
+                                .pResource
+                                .as_ref()
+                                .map(|r| windows::core::Interface::as_raw(r) as usize)
+                        };
+                        ht.is_none() || ht == target
+                    }
+                });
+                if redundant {
+                    continue;
+                }
+                if target.is_none() {
+                    // Incoming global UAV subsumes any earlier per-resource UAVs in `held`.
+                    held.retain(|h| h.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                }
+                // SAFETY: plain copy of borrowed barrier description (`ManuallyDrop`).
+                held.push(unsafe { std::ptr::read(b) });
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                // SAFETY: `Type == TRANSITION` selects the `Transition` union arm.
+                let (res, sub, before, after) = unsafe {
+                    let t = &b.Anonymous.Transition;
+                    let r = t
+                        .pResource
+                        .as_ref()
+                        .map(|r| windows::core::Interface::as_raw(r) as usize);
+                    (r, t.Subresource, t.StateBefore, t.StateAfter)
+                };
+                if before == after {
+                    continue;
+                }
+                if let Some(r) = res
+                    && let Some(idx) = held.iter().rposition(|h| named(h) == Some(r))
+                {
+                    if held[idx].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                        && held[idx].Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE
+                        && b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE
+                    {
+                        // SAFETY: `held[idx].Type == TRANSITION`.
+                        let (h_sub, h_before, h_after) = unsafe {
+                            let t = &held[idx].Anonymous.Transition;
+                            (t.Subresource, t.StateBefore, t.StateAfter)
+                        };
+                        if h_sub == sub && h_after == before {
+                            if h_before == after {
+                                // `A -> B -> A` with no commands in between: cancel completely.
+                                held.remove(idx);
+                            } else {
+                                // Collapse `A -> B` + `B -> C` into `A -> C` in place.
+                                // SAFETY: `held[idx].Type == TRANSITION`.
+                                unsafe {
+                                    (*held[idx].Anonymous.Transition).StateAfter = after;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    flush(held);
+                }
+                // SAFETY: plain copy of borrowed barrier description (`ManuallyDrop`).
+                held.push(unsafe { std::ptr::read(b) });
+            }
+            _ => {
+                if let Some(r) = named(b)
+                    && held.iter().any(|h| named(h) == Some(r))
+                {
+                    flush(held);
+                }
+                // SAFETY: plain copy of borrowed barrier description (`ManuallyDrop`).
+                held.push(unsafe { std::ptr::read(b) });
+            }
+        }
     }
-    // SAFETY: `Type == UAV` selects the `UAV` union arm.
-    unsafe { b.Anonymous.UAV.pResource.as_ref().is_none() }
 }
 
 /// The resource a state change or aliasing names (its interface pointer).

@@ -8294,6 +8294,15 @@ impl HostList {
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
+                // `GENERIC_READ` covers all read-only states (COPY_SOURCE,
+                // PIXEL/NON_PIXEL_SHADER_RESOURCE, CBV/VB/IB, INDIRECT_ARGUMENT).
+                // When already in a pure read state that is a superset of `wanted`,
+                // keep `cur` and elide the redundant barrier (ECHOZwei/TRIDENT 013fe25a).
+                const GENERIC_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
+                let cur = o.get().1;
+                if cur != 0 && (cur & !GENERIC_READ) == 0 && wanted != 0 && (wanted & !cur) == 0 {
+                    return None;
+                }
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
@@ -8317,8 +8326,14 @@ impl HostList {
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
+                const GENERIC_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
+                let cur = o.get().1;
+                if cur != 0 && (cur & !GENERIC_READ) == 0 && wanted != 0 && (wanted & !cur) == 0 {
+                    None
+                } else {
+                    let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                    (before != wanted).then_some(before)
+                }
             }
         };
         drop(states);
@@ -9911,6 +9926,9 @@ struct Batch {
     front: bool,
     /// 1-entry fast cache for `ahead` hits on consecutive `Step::Refresh` of the same shadow.
     last_ahead: (usize, usize, usize),
+    /// 1-entry fast cache for `refreshes` hits on consecutive `Batch::add` of the same shadow
+    /// (`(key, index)` validated against `self.refreshes` before use; VIctory-NVIDIA #2049).
+    last_add: Option<(usize, usize)>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -10447,22 +10465,36 @@ impl Batch {
         if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
             return;
         }
-        if let Some(&(from, to)) = self.ahead.get(&key) {
+        if !self.ahead.is_empty()
+            && let Some(&(from, to)) = self.ahead.get(&key)
+        {
             self.last_ahead = (key, from, to);
             if from <= address && end <= to {
                 return;
             }
         }
-        match self.index.get(&key) {
+        if let Some((k, at)) = self.last_add
+            && k == key
+            && self.refreshes.get(at).is_some_and(|r| std::sync::Arc::as_ptr(&r.0) as usize == key)
+        {
+            let r = &mut self.refreshes[at];
+            (r.1, r.2) = (r.1.min(address), r.2.max(end));
+            return;
+        }
+        let at = match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                at
             }
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
                 self.refreshes.push((shadow.clone(), address, end));
+                at
             }
-        }
+        };
+        self.last_add = Some((key, at));
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
