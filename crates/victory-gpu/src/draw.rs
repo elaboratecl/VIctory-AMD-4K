@@ -674,7 +674,7 @@ pub(crate) fn bind_phase_line(frames: f64) {
         MISS_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 * 16.0 / 1e6 / f
     });
     let lv = crate::descriptor::host::take_list_views_stats();
-    let lv_f: [f64; 6] = std::array::from_fn(|i| lv[i] as f64 / f);
+    let lv_f: [f64; 8] = std::array::from_fn(|i| lv[i] as f64 / f);
     let nulls = MISS_NULL_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let fbs = MISS_FALLBACK_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let sum: f64 = bp.iter().sum();
@@ -682,9 +682,9 @@ pub(crate) fn bind_phase_line(frames: f64) {
         tracing::info!(
             "bind phases per frame ({sum:.1} ms CPU-threads, {calls:.0} binds, tables hit={hits:.0} miss={misses:.0}): \
              early={:.1} chk={:.1} hit={:.1} miss={:.1}(lv={:.1} rd={:.1} null={:.1} fb={:.1}) pso={:.1} roots={:.1} | \
-             lv hit={:.0} cbv={:.0} oth={:.0} null={:.0} fb={:.0} rst(age={:.1} full={:.1} buf={:.1})",
+             lv hit={:.0} cbv={:.0} tex={:.0} buf={:.0} exact={:.0} null={:.0} fb={:.0} rst(age={:.1} full={:.1} buf={:.1})",
             bp[0], bp[1], bp[2], bp[3], ms[0], ms[1], ms[2], ms[3], bp[4], bp[5],
-            lv_f[0], lv_f[1], lv_f[2], nulls, fbs, lv_f[3], lv_f[4], lv_f[5]
+            lv_f[0], lv_f[1], lv_f[2], lv_f[7], lv_f[6], nulls, fbs, lv_f[3], lv_f[4], lv_f[5]
         );
     }
 }

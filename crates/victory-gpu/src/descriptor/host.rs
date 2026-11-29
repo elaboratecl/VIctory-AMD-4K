@@ -248,6 +248,10 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Lock-free-contention deferred inbox for recording threads (`tabled_in_as`,
+    /// `queue_texture`, `note_buffer`) whenever `victory-heap-worker` holds
+    /// `textures.lock()` while scanning 39k+ slots. Drained by `textures` owners.
+    tex_inbox: Mutex<Vec<TexInboxOp>>,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
@@ -2101,6 +2105,7 @@ impl HostHeap {
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
+            tex_inbox: Mutex::new(Vec::new()),
             queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2292,12 +2297,44 @@ impl HostHeap {
         (TextureQueue::in_order(due, max), census)
     }
 
+    /// Drains any deferred `TexInboxOp`s pushed by recording threads while
+    /// `victory-heap-worker` held `self.textures`. Caller holds `textures`.
+    fn drain_tex_inbox(&self, textures: &mut TextureQueue) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ops = {
+            let mut inbox = self.tex_inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if inbox.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *inbox)
+        };
+        for op in ops {
+            match op {
+                TexInboxOp::TakeOut(index, is_reread) => {
+                    if textures.take_out(index) {
+                        TABLED_WRITES[1].fetch_add(1, Relaxed);
+                        if is_reread {
+                            TABLED_WRITES[2].fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+                TexInboxOp::Written(index, frame, due, seen) => {
+                    textures.written(index, frame, due, seen);
+                }
+                TexInboxOp::Remove(index) => {
+                    textures.remove(index);
+                }
+            }
+        }
+    }
+
     /// Single-pass due selection + census with inline `checked`/`mapped`
     /// snapshots, cutting lock hold time in half and eliminating per-slot
     /// read locks in `heap_textures`.
     pub(crate) fn texture_slots_due_batch(&self, frame: u64, max: usize) -> (Vec<DueSlot>, [u64; 5]) {
         let (due, census) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_tex_inbox(&mut textures);
             textures.all_due_and_census(frame, max > 0)
         };
         (if max == 0 { Vec::new() } else { TextureQueue::in_order_rich(due, max) }, census)
@@ -2310,6 +2347,7 @@ impl HostHeap {
             return;
         }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_tex_inbox(&mut textures);
         for op in ops {
             match *op {
                 TextureOp::Done { index, write, again } => match again {
@@ -2332,7 +2370,10 @@ impl HostHeap {
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_tex_inbox(&mut textures);
+        let writes = textures.writes;
+        drop(textures);
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         let ahead_retry = !AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || ahead_retry)
@@ -2998,16 +3039,28 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() && self.queued.may(index) {
-                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.take_out(index) {
-                    TABLED_WRITES[1].fetch_add(1, Relaxed);
+                if let Ok(mut textures) = self.textures.try_lock() {
+                    if textures.take_out(index) {
+                        TABLED_WRITES[1].fetch_add(1, Relaxed);
+                    }
+                } else {
+                    self.tex_inbox
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(TexInboxOp::TakeOut(index, false));
                 }
             }
         } else if tabled_out() && reread && self.queued.may(index) {
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            if textures.take_out(index) {
-                TABLED_WRITES[1].fetch_add(1, Relaxed);
-                TABLED_WRITES[2].fetch_add(1, Relaxed);
+            if let Ok(mut textures) = self.textures.try_lock() {
+                if textures.take_out(index) {
+                    TABLED_WRITES[1].fetch_add(1, Relaxed);
+                    TABLED_WRITES[2].fetch_add(1, Relaxed);
+                }
+            } else {
+                self.tex_inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(TexInboxOp::TakeOut(index, true));
             }
         }
     }
@@ -3058,7 +3111,6 @@ impl HostHeap {
         if !(texture && !read_now) && !self.queued.may(index) {
             return;
         }
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3066,9 +3118,21 @@ impl HostHeap {
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
-        } else {
+            if let Ok(mut textures) = self.textures.try_lock() {
+                textures.written(index, frame, due, seen);
+            } else {
+                self.tex_inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(TexInboxOp::Written(index, frame, due, seen));
+            }
+        } else if let Ok(mut textures) = self.textures.try_lock() {
             textures.remove(index);
+        } else {
+            self.tex_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(TexInboxOp::Remove(index));
         }
     }
 
@@ -3197,9 +3261,15 @@ impl HostHeap {
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            for &(slot, _) in &stale {
-                textures.remove(slot);
+            if let Ok(mut textures) = self.textures.try_lock() {
+                for &(slot, _) in &stale {
+                    textures.remove(slot);
+                }
+            } else {
+                let mut inbox = self.tex_inbox.lock().unwrap_or_else(|e| e.into_inner());
+                for &(slot, _) in &stale {
+                    inbox.push(TexInboxOp::Remove(slot));
+                }
             }
         }
         let stride = view.and_then(view_stride);
@@ -3371,7 +3441,6 @@ impl HostHeap {
                     (true, Some(shadow.buffer.clone()), Some(size), None)
                 }
                 _ => {
-                    LV_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let twin = twinned(&view);
                     LAST_MAKE_EXACT.with(|c| c.set(false));
                     let kept = make_twinned(&view, slot_of(at), Some(slot_of(at + 1)))?;
@@ -3379,17 +3448,17 @@ impl HostHeap {
                     let is_tex = is_texture_view(&view);
                     let buffer_info = if !is_tex { buffer_copy_with_parent(&view) } else { None };
                     if is_exact {
-                        // Never pin transient `shadow::exact` ring buffers in `ListViews`
-                        // across frames (starves `SPARE_SHARED` and spikes WDDM allocs).
-                        batch.push(self, index, slot_of(at));
+                        LV_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // Copy directly from `slot_of(at)` without flushing the
+                        // entire 256-slot `batch` (preserves batching for normal views).
+                        self.put_direct(index, slot_of(at));
                         if twin && twins {
-                            batch.push(self, self.raw + index, slot_of(at + 1));
+                            self.put_direct(self.raw + index, slot_of(at + 1));
                             self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                         } else if twins {
                             self.clear_twin_batched(index, batch);
                         }
                         self.dynamic_keep(list, index, kept.as_ref());
-                        batch.flush();
                         let kind = used_kind.or_else(|| is_selected.then_some(crate::draw::view_kind(&view)).flatten());
                         views.scratch_exact = buffer_info;
                         let step = match kind {
@@ -3404,6 +3473,7 @@ impl HostHeap {
                         };
                         return Some((step, false));
                     }
+                    LV_STATS[if is_tex { 2 } else { 7 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     (twin, kept, None, buffer_info)
                 }
             };
@@ -7600,9 +7670,9 @@ pub(crate) struct ListViews {
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    /// 32 KiB L1/L2 direct-mapped front cache (`(u64 key, entry_idx)`) in front of
+    /// 64 KiB L1/L2 direct-mapped front cache (`(u64 key, entry_idx)`) in front of
     /// `index`, catching repeated descriptors in ~3 cycles without HashMap probes.
-    fast: Box<[(u64, u32); 2048]>,
+    fast: Box<[(u64, u32); 4096]>,
     /// Compact 8-byte key lookup table (`u64 -> index into entries`; `words[0]`
     /// is always `VIEW_TAG`, so `AddressHash` hashes the 8-byte key in 1 step).
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -7612,7 +7682,9 @@ pub(crate) struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 65536;
+    /// 262,144 CPU-only descriptor slots (131,072 views + raw twins, ~8 MB CPU RAM
+    /// per recording thread; eliminates `rst_full` cache overflows every 2–3 frames).
+    const SLOTS: u32 = 262_144;
 
     #[inline]
     fn key(words: [u32; 3]) -> u64 {
@@ -7621,7 +7693,7 @@ impl ListViews {
 
     #[inline]
     fn fast_slot(key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
     }
 
     #[inline]
@@ -7673,7 +7745,7 @@ impl ListViews {
                 _heap: heap,
                 step,
                 start,
-                fast: vec![(0, u32::MAX); 2048].into_boxed_slice().try_into().unwrap(),
+                fast: vec![(0, u32::MAX); 4096].into_boxed_slice().try_into().unwrap(),
                 index: Default::default(),
                 entries: Vec::new(),
                 scratch_exact: None,
@@ -7868,10 +7940,19 @@ pub(crate) fn with_thread_copy_batch<R>(f: impl FnOnce(&mut DescriptorCopyBatch)
     THREAD_COPY_BATCH.with(|cell| f(&mut cell.borrow_mut()))
 }
 
-/// Per-frame `ListViews` counters: `[0: hit, 1: miss_cbv, 2: miss_other, 3: reset_age, 4: reset_full, 5: reset_bufgen]`.
-static LV_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Deferred `TextureQueue` mutation queued by recording threads when
+/// `victory-heap-worker` holds `HostHeap::textures`.
+enum TexInboxOp {
+    TakeOut(u32, bool),
+    Written(u32, u64, u64, bool),
+    Remove(u32),
+}
 
-pub(crate) fn take_list_views_stats() -> [u64; 6] {
+/// Per-frame `ListViews` counters:
+/// `[0: hit, 1: miss_cbv, 2: miss_tex, 3: reset_age, 4: reset_full, 5: reset_bufgen, 6: miss_exact, 7: miss_buf]`.
+static LV_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub(crate) fn take_list_views_stats() -> [u64; 8] {
     std::array::from_fn(|i| LV_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
