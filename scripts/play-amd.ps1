@@ -279,9 +279,10 @@ $envMap = [ordered]@{
     VICTORY_SHADOW_POOL            = '1'
     VICTORY_DEFER_RESIDENT         = '1'
     VICTORY_LANE_CORE              = $laneCore
-    # Cap joined batch at 4 parts / 16 lists so @sub#8 does not glue 33 lists into a 13.5 ms GPU idle hole.
-    VICTORY_JOIN_PARTS             = '4'
-    VICTORY_JOIN_LISTS             = '16'
+    # Stage 45b A/B proved lower JOIN (4/16) doubled card_before (+2.8ms) and added +5.2ms submit_ms;
+    # raise to 16/96 to amortize ask_ww, card_before, front wide_each, and relay landings.
+    VICTORY_JOIN_PARTS             = '16'
+    VICTORY_JOIN_LISTS             = '96'
     VICTORY_CARD_STEPS             = '2'
     VICTORY_PLACED_ORDER           = '1'
     VICTORY_CARD_AWAKE             = '1'
