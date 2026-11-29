@@ -1045,6 +1045,13 @@ pub(crate) fn card_is_idle() -> bool {
 static CARD_IDLE_BY_LANE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 /// Microseconds `victory-submit` spent inside `land()` (list resets) outside `working(true)`.
 static LAND_SUBMIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Multi-list submissions split early while the GPU direct queue was idle (`VICTORY_IDLE_SPLIT`).
+static IDLE_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn idle_split_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_SPLIT").is_none_or(|v| v != "0"))
+}
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1128,6 +1135,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         [0, 1, 2, 3, 4].map(|i| CARD_IDLE_BY_LANE[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let land_ms = LAND_SUBMIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
     let present_ms = crate::queue::take_present_us() as f64 / 1000.0 / frames;
+    let idle_splits = IDLE_SPLITS.swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -1137,7 +1145,7 @@ fn card_clock_line(frames: f64, ms: f64) {
     tracing::info!(
         "gpu_idle attribution per frame (title_idle={:.1} ms): lane_empty={l_empty:.1} ms, lane_wait_fence={l_fence:.1} ms, \
          lane_wait_value={l_val:.1} ms, lane_folded={l_fold:.1} ms, lane_active_non_submit={l_act:.1} ms \
-         (submit-thread land={land_ms:.2} ms, present={present_ms:.2} ms)",
+         (submit-thread land={land_ms:.2} ms, present={present_ms:.2} ms, idle_splits={idle_splits:.1})",
         (idle - behind).max(0.0)
     );
     crate::fence::line(frames);
@@ -6662,6 +6670,32 @@ impl Host {
                 Err((lists, order)) => self.send_late(lists, order, parts),
             }
             return;
+        }
+        // When the GPU direct queue is completely idle and a multi-list batch
+        // (e.g. GTA 6's `@sub#8 [7L]` world geometry submission) arrives, split
+        // off the first non-trivial pilot list(s) so the GPU wakes up in ~0.8 ms
+        // instead of waiting ~4.5-6 ms for all 7 lists to prepare; the remaining
+        // lists then prepare in parallel while the GPU executes the pilot.
+        if idle_split_on() && card_is_idle() && order.len() >= 3 {
+            let cut = (1..order.len().min(3))
+                .find(|&k| !lists[order[k - 1]].host().deferred().copies.is_empty())
+                .unwrap_or(1);
+            if cut < order.len() {
+                match split(lists, order, cut) {
+                    Ok([(first_lists, first_order), (more, behind)]) => {
+                        IDLE_SPLITS.fetch_add(1, Ordering::Relaxed);
+                        let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
+                        let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+                        self.send_late(first_lists, first_order, &first);
+                        self.send_late(more, behind, &second);
+                        return;
+                    }
+                    Err((lists, order)) => {
+                        self.send_late(lists, order, parts);
+                        return;
+                    }
+                }
+            }
         }
         self.send_late(lists, order, parts);
     }

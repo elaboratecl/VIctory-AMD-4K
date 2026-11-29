@@ -7553,9 +7553,9 @@ pub(crate) struct ListViews {
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    /// 4 KiB L1D direct-mapped front cache (`(u64 key, entry_idx)`) in front of
-    /// `index`, catching repeated descriptors in ~2 cycles without L2/L3 misses.
-    fast: [(u64, u32); 256],
+    /// 32 KiB L1/L2 direct-mapped front cache (`(u64 key, entry_idx)`) in front of
+    /// `index`, catching repeated descriptors in ~3 cycles without HashMap probes.
+    fast: Box<[(u64, u32); 2048]>,
     /// Compact 8-byte key lookup table (`u64 -> index into entries`; `words[0]`
     /// is always `VIEW_TAG`, so `AddressHash` hashes the 8-byte key in 1 step).
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -7574,7 +7574,7 @@ impl ListViews {
 
     #[inline]
     fn fast_slot(key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize
     }
 
     #[inline]
@@ -7626,7 +7626,7 @@ impl ListViews {
                 _heap: heap,
                 step,
                 start,
-                fast: [(0, u32::MAX); 256],
+                fast: vec![(0, u32::MAX); 2048].into_boxed_slice().try_into().unwrap(),
                 index: Default::default(),
                 entries: Vec::new(),
                 scratch_exact: None,

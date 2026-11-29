@@ -1787,7 +1787,11 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let l = &list.list;
+        // Pure state-setting calls (`SetDescriptorHeaps`, `Set*Root*`, `SetPipelineState`)
+        // do not read or write GPU memory; calling via `list.list.raw()` avoids ~48k
+        // redundant `Rec::deref()` checks/frame and keeps held barriers coalescing until
+        // the actual `Draw*`/`Dispatch*`/`ExecuteIndirect` flushes them.
+        let l = list.list.raw();
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -1972,9 +1976,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let fresh = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
