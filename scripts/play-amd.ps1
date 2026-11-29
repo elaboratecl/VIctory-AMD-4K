@@ -229,8 +229,9 @@ $envMap = [ordered]@{
     VICTORY_TEARING                = '1'
     VICTORY_FPS_LINE               = $menu.VICTORY_FPS_LINE
     VICTORY_ASK_NORESET            = '1'
-    # Parallelize per-reservation GetWriteWatch/ResetWriteWatch across 4 threads (Stage 45).
-    VICTORY_ASK_SPREAD             = '1'
+    # Keep ASK_SPREAD=0: with ASK_NORESET=1, partial chunk failures in ask_by_reservation
+    # drop already-reset dirty pages and cause immediate GPU TDR (0x887A0007) on world load.
+    VICTORY_ASK_SPREAD             = '0'
     VICTORY_GUARD_HOT              = '0'
     VICTORY_PORT_CONSTANTS         = '1'
     VICTORY_PORT_CBV               = '1'
@@ -256,8 +257,7 @@ $envMap = [ordered]@{
     VICTORY_WIDE_SPIN              = '50'
     VICTORY_LAND_THREADS           = $landThreads
     VICTORY_LAND_SKIP              = '1'
-    # Offload D3D12 list resets (`land()`) to `victory-late-wait` (Stage 41 wakes LANE before `land()`).
-    VICTORY_LAND_ASIDE             = '1'
+    VICTORY_LAND_ASIDE             = '0'
     VICTORY_GUARD_REST             = '3000'
     VICTORY_REFRESH_FRONT          = '1'
     VICTORY_HEAP_WORKER            = '1'
