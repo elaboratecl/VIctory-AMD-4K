@@ -272,6 +272,7 @@ fn worker() {
         };
         let started = std::time::Instant::now();
         {
+            let _span = crate::timeline::span("victory-heap: texture pass");
             let _pass = lock(&PASS);
             let heap = heap.heap();
             if let Some(host) = heap.host() {

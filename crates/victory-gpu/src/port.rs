@@ -104,7 +104,7 @@ fn high_min_bytes() -> u64 {
         std::env::var("VICTORY_PORT_HIGH_MIN_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(1024)
+            .unwrap_or(512)
             << 10
     })
 }
@@ -147,7 +147,7 @@ fn private_min_bytes() -> u64 {
         std::env::var("VICTORY_PORT_PRIVATE_MIN_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(1024)
+            .unwrap_or(192)
             << 10
     })
 }

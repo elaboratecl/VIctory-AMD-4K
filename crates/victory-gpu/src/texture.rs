@@ -1082,6 +1082,7 @@ fn prefill_levels(list: &HostList, copy: &crate::resource::HostTexture, levels: 
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
+    crate::descriptor::host::bump_texture_view_epoch();
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
 }
 
