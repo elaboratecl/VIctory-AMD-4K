@@ -6810,6 +6810,63 @@ impl Host {
         number
     }
 
+    /// Lightweight fast path for `present_planes` (`VICTORY_LATE_WAIT=3`):
+    /// `list` is Victory's own closed blit/composite command list and touches no
+    /// title descriptor heaps, shadow buffers, or deferred steps. Submitting it
+    /// directly without `Host::submit` avoids forcing an un-marked
+    /// `begin_sync_heaps()` round (which stalled `victory-submit` for 3-6 ms
+    /// waiting on `victory-heap-sync` every frame), write-watch queries, and
+    /// `card_before` dirty scans.
+    fn execute_present(&self, list: &HostList) -> u64 {
+        if list.is_poisoned() {
+            return 0;
+        }
+        late_threads();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        *submitted += 1;
+        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(3);
+        if let Some([front, behind]) = self.span_lists(1) {
+            lists.push(Some(front));
+            lists.push(list.list.cast().ok());
+            lists.push(Some(behind));
+        } else {
+            lists.push(list.list.cast().ok());
+        }
+        // SAFETY: `list` is closed and owned by `present_planes`; fence is ours.
+        let signalled = unsafe {
+            self.queue.ExecuteCommandLists(&lists);
+            self.queue.Signal(&self.fence, *submitted)
+        };
+        awake::sent(&self.device);
+        self.card_sent();
+        if let Err(e) = signalled {
+            fail(format_args!("present submission could not be followed by a signal ({e})"));
+        }
+        let target = *submitted;
+        {
+            let mut line = line();
+            let Line { line: items, lists: flying, target: line_target, .. } = &mut *line;
+            *flying += 1;
+            *line_target = target;
+            items.push(Late::Run(Flight {
+                number: this_submission,
+                fence: target,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                own: None,
+                texture_back_ranges: Vec::new(),
+            }));
+        }
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
+        drop(submitted);
+        this_submission
+    }
+
     /// Waits for the card to run every flight in the air ([`late`]) and
     /// does what they left to do, as [`Host::execute`] does for one
     /// submission after its wait: the pieces their shaders wrote in copies
@@ -12452,7 +12509,7 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = self.execute_present(copy);
                     p.ahead[i].1 = flown;
                     flown
                 }

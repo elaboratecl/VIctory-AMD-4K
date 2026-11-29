@@ -1241,10 +1241,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     enum AskJob {
         Run(std::ops::Range<usize>),
         Single(usize, usize),
-        Chunk(usize, usize, usize),
+        Chunk(usize, usize),
     }
     let mut jobs: Vec<AskJob> = Vec::new();
-    let mut split_singles: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -1260,12 +1259,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         if k - i >= 2 {
             jobs.push(AskJob::Run(i..k));
         } else if do_spread && last - first > max_span {
-            let sidx = split_singles.len();
-            split_singles.push((first, last));
             let mut at = first;
             while at < last {
                 let next = (at + max_span).min(last);
-                jobs.push(AskJob::Chunk(sidx, at, next));
+                jobs.push(AskJob::Chunk(at, next));
                 at = next;
             }
         } else {
@@ -1276,7 +1273,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     enum AskOut {
         Run(Vec<(usize, usize)>, Vec<(usize, u16)>),
         Single(usize, usize, Option<Vec<(usize, u16)>>),
-        Chunk(usize, Option<Vec<(usize, u16)>>),
+        Chunk(usize, usize, Option<Vec<(usize, u16)>>),
     }
     let answers = spread_each(jobs.len(), |r| match &jobs[r] {
         AskJob::Run(range) => {
@@ -1292,44 +1289,28 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
             AskOut::Single(first, last, found)
         }
-        &AskJob::Chunk(sidx, first, last) => {
+        &AskJob::Chunk(first, last) => {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
             let found = kernel_written(first, last);
             #[cfg(feature = "diagnostics")]
             alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
-            AskOut::Chunk(sidx, found)
+            AskOut::Chunk(first, last, found)
         }
     });
     let mut ahead = Vec::new();
     let mut written = Vec::new();
-    let mut split_ok = vec![true; split_singles.len()];
-    let mut split_pages: Vec<Vec<(usize, u16)>> = vec![Vec::new(); split_singles.len()];
     for ans in answers {
         match ans {
             AskOut::Run(a, w) => {
                 ahead.extend(a);
                 written.extend(w);
             }
-            AskOut::Single(first, last, Some(pages)) => {
+            AskOut::Single(first, last, Some(pages)) | AskOut::Chunk(first, last, Some(pages)) => {
                 ahead.push((first, last));
                 written.extend(pages);
             }
-            AskOut::Single(_, _, None) => {}
-            AskOut::Chunk(sidx, Some(pages)) => {
-                if split_ok[sidx] {
-                    split_pages[sidx].extend(pages);
-                }
-            }
-            AskOut::Chunk(sidx, None) => {
-                split_ok[sidx] = false;
-            }
-        }
-    }
-    for (sidx, &(first, last)) in split_singles.iter().enumerate() {
-        if split_ok[sidx] {
-            ahead.push((first, last));
-            written.extend(std::mem::take(&mut split_pages[sidx]));
+            AskOut::Single(_, _, None) | AskOut::Chunk(_, _, None) => {}
         }
     }
     note_hot(&written);
@@ -1452,10 +1433,9 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
     enum ResJob {
         /// `(piece_range, first, last, res_base)`
         Group(std::ops::Range<usize>, usize, usize, usize),
-        Chunk(usize, usize, usize),
+        Chunk(usize, usize),
     }
     let mut jobs: Vec<ResJob> = Vec::new();
-    let mut split_singles: Vec<(usize, usize)> = Vec::new();
     let mut held_spans: Vec<(usize, usize)> = Vec::new();
     let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
     {
@@ -1489,12 +1469,10 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                     _ => held_spans.push((first, last)),
                 }
                 if k - i == 1 && do_spread && last - first > max_span {
-                    let sidx = split_singles.len();
-                    split_singles.push((first, last));
                     let mut at = first;
                     while at < last {
                         let next = (at + max_span).min(last);
-                        jobs.push(ResJob::Chunk(sidx, at, next));
+                        jobs.push(ResJob::Chunk(at, next));
                         at = next;
                     }
                 } else {
@@ -1508,7 +1486,7 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
     enum ResOut {
         /// `(asked_spans, written_pages, non_watched_res_base)`
         Group(Vec<(usize, usize)>, Vec<(usize, u16)>, Option<usize>),
-        Chunk(usize, Option<Vec<(usize, u16)>>),
+        Chunk(usize, usize, Option<Vec<(usize, u16)>>),
     }
     let answers = spread_each(jobs.len(), |r| match &jobs[r] {
         ResJob::Group(range, first, last, res_base) => {
@@ -1557,19 +1535,17 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                 ResOut::Group(asked, pages, mark)
             }
         }
-        &ResJob::Chunk(sidx, first, last) => {
+        &ResJob::Chunk(first, last) => {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
             let found = kernel_written(first, last);
             #[cfg(feature = "diagnostics")]
             alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
-            ResOut::Chunk(sidx, found)
+            ResOut::Chunk(first, last, found)
         }
     });
     let mut ahead = Vec::new();
     let mut written = Vec::new();
-    let mut split_ok = vec![true; split_singles.len()];
-    let mut split_pages: Vec<Vec<(usize, u16)>> = vec![Vec::new(); split_singles.len()];
     let mut non_watched: Vec<usize> = Vec::new();
     for ans in answers {
         match ans {
@@ -1580,14 +1556,14 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                     non_watched.push(base);
                 }
             }
-            ResOut::Chunk(sidx, Some(pages)) => {
-                if split_ok[sidx] {
-                    split_pages[sidx].extend(pages);
-                }
+            ResOut::Chunk(first, last, Some(pages)) => {
+                // Preserve already-reset dirty pages for every succeeded chunk
+                // independently so an uncommitted hole in a sibling chunk never
+                // discards reset write-watch bits (prevents GPU TDR with ASK_NORESET=1).
+                ahead.push((first, last));
+                written.extend(pages);
             }
-            ResOut::Chunk(sidx, None) => {
-                split_ok[sidx] = false;
-            }
+            ResOut::Chunk(_, _, None) => {}
         }
     }
     if !non_watched.is_empty() {
@@ -1598,12 +1574,6 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                     entry.1 = false;
                 }
             }
-        }
-    }
-    for (sidx, &(first, last)) in split_singles.iter().enumerate() {
-        if split_ok[sidx] {
-            ahead.push((first, last));
-            written.extend(std::mem::take(&mut split_pages[sidx]));
         }
     }
     note_hot(&written);

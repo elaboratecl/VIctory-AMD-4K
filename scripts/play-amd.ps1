@@ -279,10 +279,10 @@ $envMap = [ordered]@{
     VICTORY_SHADOW_POOL            = '1'
     VICTORY_DEFER_RESIDENT         = '1'
     VICTORY_LANE_CORE              = $laneCore
-    # Stage 45b A/B proved lower JOIN (4/16) doubled card_before (+2.8ms) and added +5.2ms submit_ms;
-    # raise to 16/96 to amortize ask_ww, card_before, front wide_each, and relay landings.
-    VICTORY_JOIN_PARTS             = '16'
-    VICTORY_JOIN_LISTS             = '96'
+    # Stage 44 vs Stage 46 A/B proved 8/48 is optimal: 4/16 doubled card_before (+2.8ms),
+    # while 16/96 bloated @sub#8 from [7L] to [33L-44L] and added +4.1ms max_gap / +6.6ms lane_empty.
+    VICTORY_JOIN_PARTS             = '8'
+    VICTORY_JOIN_LISTS             = '48'
     VICTORY_CARD_STEPS             = '2'
     VICTORY_PLACED_ORDER           = '1'
     VICTORY_CARD_AWAKE             = '1'
