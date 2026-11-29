@@ -1116,15 +1116,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
+    // Per host copy, the span its picked views cover (1-entry last-copy fast cache
+    // skips repeated `ByCopy` lookups across adjacent views of the same heap shadow).
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let mut views = 0u32;
+    let mut last: Option<(usize, std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+        match &mut last {
+            Some((k, _, lo, hi)) if *k == key => {
+                *lo = (*lo).min(*from);
+                *hi = (*hi).max(*to);
+            }
+            _ => {
+                if let Some((old_k, old_s, old_lo, old_hi)) = last.replace((key, shadow.clone(), *from, *to)) {
+                    let span = spans.entry(old_k).or_insert_with(|| (old_s, old_lo, old_hi));
+                    span.1 = span.1.min(old_lo);
+                    span.2 = span.2.max(old_hi);
+                }
+            }
+        }
+    }
+    if let Some((old_k, old_s, old_lo, old_hi)) = last {
+        let span = spans.entry(old_k).or_insert_with(|| (old_s, old_lo, old_hi));
+        span.1 = span.1.min(old_lo);
+        span.2 = span.2.max(old_hi);
     }
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
@@ -1866,18 +1883,21 @@ impl State {
             if fallback && sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut heap_n = 0usize;
             if let Some(h) = view_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heap_n] = Some(h);
+                heap_n += 1;
             }
             if let Some(h) = sampler_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heap_n] = Some(h);
+                heap_n += 1;
             }
-            if !heaps.is_empty() {
+            if heap_n > 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..heap_n]) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -2112,7 +2132,6 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
-        const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
             std::env::var("VICTORY_ROOT_UAV_MB")
@@ -2122,9 +2141,7 @@ impl State {
         });
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
-            // SAFETY: a live buffer.
-            let flags = unsafe { s.buffer.GetDesc() }.Flags;
-            if flags.0 & UNORDERED == 0 {
+            if !s.allow_uav() {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }

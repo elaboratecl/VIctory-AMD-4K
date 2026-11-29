@@ -32,8 +32,8 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
-    /// The bytes of `buffer`, once asked.
-    width: std::sync::OnceLock<u64>,
+    /// Cached `(Width, allow_uav)` of `buffer`, asked once via `GetDesc`.
+    desc_info: std::sync::OnceLock<(u64, bool)>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -3833,10 +3833,27 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    fn desc_info(&self) -> (u64, bool) {
+        *self.desc_info.get_or_init(|| {
+            // SAFETY: a live buffer.
+            let d = unsafe { self.buffer.GetDesc() };
+            (
+                d.Width,
+                d.Flags.0
+                    & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+                    != 0,
+            )
+        })
+    }
+
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
-        // SAFETY: a live buffer.
-        *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
+        self.desc_info().0
+    }
+
+    /// Whether the host buffer was created with `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`.
+    pub(crate) fn allow_uav(&self) -> bool {
+        self.desc_info().1
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
@@ -3846,7 +3863,7 @@ impl Shadow {
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
-            width: Default::default(),
+            desc_info: Default::default(),
             buffer,
             data,
             gpu,

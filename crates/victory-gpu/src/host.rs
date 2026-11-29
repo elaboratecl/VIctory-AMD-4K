@@ -1657,10 +1657,14 @@ pub(crate) struct HostList {
 }
 
 thread_local! {
-    /// Lock-free 1024-slot direct-mapped cache of `(list_ptr, keep_gen, raw_com_ptr)`
-    /// already kept on the current command list recording.
-    static KEEP_TLS: std::cell::RefCell<[(usize, u64, usize); 1024]> =
-        const { std::cell::RefCell::new([(0, 0, 0); 1024]) };
+    /// 2-entry L0 fast cache for `HostList::keep`: catches consecutive
+    /// `(in_place_buffer, backing_heap)` pairs in 2 register compares.
+    static KEEP_LAST: [std::cell::Cell<(u64, usize)>; 2] =
+        [const { std::cell::Cell::new((0, 0)) }; 2];
+    /// Lock-free 1024-slot direct-mapped cache of `(list_tag, raw_com_ptr)`
+    /// already kept on the current command list recording (`16 KiB`, zero `RefCell`).
+    static KEEP_TLS: [std::cell::Cell<(u64, usize)>; 1024] =
+        [const { std::cell::Cell::new((0, 0)) }; 1024];
     /// Lock-free 512-slot direct-mapped cache of `(list_ptr, refresh_gen, shadow_ptr, addr, len)`
     /// already queued in `defer_refresh` for the current recording epoch.
     static REFRESH_TLS: std::cell::RefCell<[(usize, u64, usize, usize, usize); 512]> =
@@ -9466,27 +9470,56 @@ impl HostList {
         }
         let list_ptr = std::ptr::from_ref(self) as usize;
         let kgen = self.keep_gen.load(Ordering::Acquire);
+        let tag = (list_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ kgen;
+        let entry = (tag, raw);
+        let hit_l0 = KEEP_LAST.with(|c| c[0].get() == entry || c[1].get() == entry);
+        if hit_l0 {
+            return;
+        }
         let tls_idx = ((list_ptr ^ raw).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
-        let hit = KEEP_TLS.with(|c| c.borrow()[tls_idx] == (list_ptr, kgen, raw));
+        let hit = KEEP_TLS.with(|c| c[tls_idx].get() == entry);
         if hit {
+            KEEP_LAST.with(|c| {
+                let prev = c[0].get();
+                c[0].set(entry);
+                c[1].set(prev);
+            });
             return;
         }
         let mut d = self.deferred();
         if d.kept_recent.contains(&raw) {
-            KEEP_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, kgen, raw));
+            KEEP_TLS.with(|c| c[tls_idx].set(entry));
+            KEEP_LAST.with(|c| {
+                let prev = c[0].get();
+                c[0].set(entry);
+                c[1].set(prev);
+            });
             return;
         }
         let slot = d.kept_cursor & 3;
         d.kept_recent[slot] = raw;
         d.kept_cursor = d.kept_cursor.wrapping_add(1);
         if !d.kept_seen.insert(raw) {
-            KEEP_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, kgen, raw));
+            KEEP_TLS.with(|c| c[tls_idx].set(entry));
+            KEEP_LAST.with(|c| {
+                let prev = c[0].get();
+                c[0].set(entry);
+                c[1].set(prev);
+            });
             return;
         }
-        if let Ok(unknown) = object.cast::<windows::core::IUnknown>() {
-            d.kept.push(unknown);
+        // SAFETY: every `windows::core::Interface` is a valid COM `IUnknown*`;
+        // borrowing as `IUnknown` and cloning calls `AddRef` directly without `QueryInterface`.
+        let raw_ptr = object.as_raw();
+        if let Some(unknown) = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw_ptr) } {
+            d.kept.push(unknown.clone());
         }
-        KEEP_TLS.with(|c| c.borrow_mut()[tls_idx] = (list_ptr, kgen, raw));
+        KEEP_TLS.with(|c| c[tls_idx].set(entry));
+        KEEP_LAST.with(|c| {
+            let prev = c[0].get();
+            c[0].set(entry);
+            c[1].set(prev);
+        });
     }
 
     /// Whether this is the first time since the reset that the list asks
