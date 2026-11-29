@@ -4909,15 +4909,24 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
-fn read_backs(list: &HostList) {
+fn read_backs(list: &HostList, take_texback: bool) {
     list.collect_prof();
     use crate::land::{count, spent, stat};
     let started = std::time::Instant::now();
     // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
-        count(stat::RB_TEXTURE_COUNT, 1);
+    // ([`crate::texback`]). Single-use flights (`take_texback`) hand owned
+    // read-back buffers straight to the async writer thread with zero copy.
+    if take_texback {
+        let backs = std::mem::take(&mut list.deferred().texture_backs);
+        for back in backs {
+            crate::texback::land_owned(back);
+            count(stat::RB_TEXTURE_COUNT, 1);
+        }
+    } else {
+        for back in &list.deferred().texture_backs {
+            crate::texback::land(back);
+            count(stat::RB_TEXTURE_COUNT, 1);
+        }
     }
     let textures_done = spent(stat::RB_TEXTURES, started);
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
@@ -6329,7 +6338,7 @@ impl Host {
                 Late::Run(flight) => {
                     last = flight.number;
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        read_backs(flight.lists[i].host(), true);
                     }
                     let done_from = std::time::Instant::now();
                     if let Some(card) = flight.card {
@@ -6824,7 +6833,7 @@ impl Host {
                     Late::Run(flight) => {
                         last = flight.number;
                         for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
+                            read_backs(flight.lists[i].host(), true);
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
@@ -7520,7 +7529,7 @@ impl Host {
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
-            read_backs(list);
+            read_backs(list, false);
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }

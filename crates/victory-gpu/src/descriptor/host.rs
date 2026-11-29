@@ -179,6 +179,11 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
+    /// Pre-made `Nulls` kind (`0..=12`) currently held in each title view slot,
+    /// or `u8::MAX` if a non-null/custom descriptor is present. Lets `mirror`
+    /// and `make_null` elide redundant `CopyDescriptorsSimple(1)` calls when a
+    /// slot already holds the exact same null descriptor.
+    null_kind: Vec<std::sync::atomic::AtomicU8>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -2080,6 +2085,9 @@ impl HostHeap {
                 .collect(),
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            null_kind: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -2115,6 +2123,9 @@ impl HostHeap {
         // null instead.
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
+            for k in &h.null_kind {
+                k.store(u8::MAX, Ordering::Relaxed);
+            }
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
@@ -3446,9 +3457,7 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
-        } else if let Some(null_2d) = null_made(0) {
-            self.put_direct(index, null_2d);
-        } else {
+        } else if !self.put_null_kind(index, 0) {
             null_view(self.at(index));
             self.put(index);
         }
@@ -3875,10 +3884,39 @@ impl HostHeap {
         true
     }
 
+    #[inline]
+    fn set_null_kind(&self, index: u32, tag: u8) {
+        if let Some(k) = self.null_kind.get(index as usize) {
+            k.store(tag, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Copies pre-made `null_made(which)` into slot `index`, skipping the
+    /// D3D12 `CopyDescriptorsSimple(1)` call completely when the slot already
+    /// holds that exact null descriptor kind.
+    #[inline]
+    fn put_null_kind(&self, index: u32, which: usize) -> bool {
+        let tag = which as u8;
+        if self
+            .null_kind
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Relaxed) == tag)
+        {
+            return true;
+        }
+        let Some(from) = null_made(which) else {
+            return false;
+        };
+        self.put_direct(index, from);
+        self.set_null_kind(index, tag);
+        true
+    }
+
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
     /// a slot of this thread's in a heap the card does not see
     /// ([`staged`]), or the slot itself.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.set_null_kind(index, u8::MAX);
         staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
     }
 
@@ -3900,6 +3938,7 @@ impl HostHeap {
     /// `CopyDescriptorsSimple` call (bypassing the thread-local staging slot).
     #[inline]
     fn put_direct(&self, index: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.set_null_kind(index, u8::MAX);
         let Some(host) = host() else { return };
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(index as usize) {
@@ -3917,6 +3956,7 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
+        self.set_null_kind(to, u8::MAX);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -4200,8 +4240,13 @@ impl HostHeap {
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
-            self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
+            if shown != 0 {
+                self.quick_is(index, 0);
+            }
+            let next_key = if later { 0 } else { key };
+            if shown != next_key {
+                self.made.set(index, next_key);
+            }
             let mirrored = if later {
                 self.keep_ref(index, None);
                 None
@@ -4228,8 +4273,9 @@ impl HostHeap {
                         self.keep_ref(index, None);
                     }
                     if !self.sampler {
-                        if let Some(null_slot) = null_slot_for(&view) {
-                            self.put_direct(index, null_slot);
+                        if let Some(which) = null_kind_for(&view)
+                            && self.put_null_kind(index, which)
+                        {
                         } else {
                             null_for(&view, self.at(index));
                             self.put(index);
@@ -6066,9 +6112,8 @@ fn null_srv_dim_slot(dim: u32) -> usize {
     }
 }
 
-/// Returns a pre-made CPU null descriptor slot matching `view` when available,
-/// allowing direct 1-call `CopyDescriptorsSimple` into shader-visible heaps.
-fn null_slot_for(view: &View) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+/// Returns the pre-made [`null_made`] index (`0..=12`) matching `view`.
+fn null_kind_for(view: &View) -> Option<usize> {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     let which = match view {
         View::Unordered(r, _, desc) => {
@@ -6096,7 +6141,14 @@ fn null_slot_for(view: &View) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         View::Constant(..) => 2,
         _ => 0,
     };
-    null_made(which)
+    Some(which)
+}
+
+/// Returns a pre-made CPU null descriptor slot matching `view` when available,
+/// allowing direct 1-call `CopyDescriptorsSimple` into shader-visible heaps.
+#[allow(dead_code)]
+fn null_slot_for(view: &View) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    null_kind_for(view).and_then(null_made)
 }
 
 fn null_copied(which: usize, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
@@ -7720,6 +7772,7 @@ impl DescriptorCopyBatch {
 
     #[inline]
     fn push(&mut self, heap: &HostHeap, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        heap.set_null_kind(to, u8::MAX);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = heap.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);

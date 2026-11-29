@@ -305,15 +305,61 @@ fn asynchronous() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_ASYNC").is_none_or(|v| v != "0"))
 }
 
-/// A read-back's texels taken out of its buffer, to be tiled into title memory.
-struct Landing {
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
-    mips: u32,
-    layout: victory_formats::texture::Layout,
-    ticket: Arc<Ticket>,
-    /// The read-back buffer's bytes, from 0 to the end of its last subresource.
-    data: Vec<u8>,
+/// A completed single-use read-back moved to the async writer thread so
+/// `victory-relay` does zero `Map`/`memcpy`/`Vec` work on the critical path.
+struct OwnedBack(Back);
+
+// SAFETY: D3D12 read-back buffers are free-threaded; the command list that
+// wrote `buffer` has finished on the GPU and released ownership.
+unsafe impl Send for OwnedBack {}
+
+/// A read-back queued for tiling into title memory.
+enum Landing {
+    /// Zero-copy owned `Back`: mapped, tiled directly, unmapped, and returned
+    /// to `SPARE` on the async writer thread.
+    Owned(OwnedBack),
+    /// Copied bytes for borrowed lists (synchronous `execute` path).
+    Copied {
+        footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+        rows: Vec<u32>,
+        mips: u32,
+        layout: victory_formats::texture::Layout,
+        ticket: Arc<Ticket>,
+        data: Vec<u8>,
+    },
+}
+
+impl Landing {
+    fn ticket(&self) -> &Arc<Ticket> {
+        match self {
+            Self::Owned(b) => &b.0.ticket,
+            Self::Copied { ticket, .. } => ticket,
+        }
+    }
+}
+
+fn back_mapped_len(back: &Back) -> usize {
+    back.footprints
+        .iter()
+        .zip(&back.rows)
+        .map(|(f, &rows)| f.Offset as usize + f.Footprint.RowPitch as usize * rows as usize * f.Footprint.Depth as usize)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Once a single-use list (`relay` / `settle`) has run, hand its owned
+/// read-back buffer directly to [`writer`] without mapping or copying on
+/// `victory-relay` (zero-copy async path).
+pub(crate) fn land_owned(back: Back) {
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return;
+    }
+    let landing = Landing::Owned(OwnedBack(back));
+    match asynchronous().then(writer).flatten() {
+        Some(writer) => writer.send(landing),
+        None => write(&landing),
+    }
 }
 
 /// Once the list has run, tile its texels back into the same title allocation
@@ -323,13 +369,7 @@ pub(crate) fn land(back: &Back) {
         stale();
         return;
     }
-    let len = back
-        .footprints
-        .iter()
-        .zip(&back.rows)
-        .map(|(f, &rows)| f.Offset as usize + f.Footprint.RowPitch as usize * rows as usize * f.Footprint.Depth as usize)
-        .max()
-        .unwrap_or(0);
+    let len = back_mapped_len(back);
     let mut mapped = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run; `len`
     // ends with its last subresource, which it holds.
@@ -341,7 +381,7 @@ pub(crate) fn land(back: &Back) {
         back.buffer.Unmap(0, None);
         data
     };
-    let landing = Landing {
+    let landing = Landing::Copied {
         footprints: back.footprints.clone(),
         rows: back.rows.clone(),
         mips: back.mips,
@@ -363,6 +403,29 @@ fn stale() {
     }
 }
 
+fn tile_subresources(
+    tiled: &mut [u8],
+    data: &[u8],
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    rows: &[u32],
+    mips: u32,
+    layout: &victory_formats::texture::Layout,
+) -> bool {
+    for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
+        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let from = footprint.Offset as usize;
+        let linear = &data[from..from + pitch * rows as usize * f.Depth as usize];
+        if let Err(e) = layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            return false;
+        }
+    }
+    true
+}
+
 /// Tiles a read-back's texels into its title allocation.
 fn write(landing: &Landing) {
     use crate::land::{count, spent, stat};
@@ -371,28 +434,39 @@ fn write(landing: &Landing) {
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     let working = spent(stat::TB_WAIT, asked);
-    if !landing.ticket.valid.load(Ordering::Acquire) {
+    let ticket = landing.ticket();
+    if !ticket.valid.load(Ordering::Acquire) {
         stale();
         return;
     }
-    let (at, end) = (landing.ticket.at, landing.ticket.end);
+    let (at, end) = (ticket.at, ticket.end);
     let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
-    for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
-        let (mip, slice) = (i as u32 % landing.mips, i as u32 / landing.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let from = footprint.Offset as usize;
-        let linear = &landing.data[from..from + pitch * rows as usize * f.Depth as usize];
-        if let Err(e) = landing.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            return;
+    let ok = match landing {
+        Landing::Owned(OwnedBack(back)) => {
+            let len = back_mapped_len(back);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: completed read-back buffer owned exclusively by this landing.
+            unsafe {
+                if back.buffer.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+                    return;
+                }
+                let data = std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), len);
+                let ok = tile_subresources(&mut tiled, data, &back.footprints, &back.rows, back.mips, &back.layout);
+                back.buffer.Unmap(0, None);
+                ok
+            }
         }
+        Landing::Copied { footprints, rows, mips, layout, data, .. } => {
+            tile_subresources(&mut tiled, data, footprints, rows, *mips, layout)
+        }
+    };
+    if !ok {
+        return;
     }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     spent(stat::TB_WORK, working);
@@ -418,8 +492,9 @@ struct Writer {
 
 impl Writer {
     fn send(&self, landing: Landing) {
+        let at = landing.ticket().at;
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        if waiting.insert(landing.ticket.at, landing).is_some() {
+        if waiting.insert(at, landing).is_some() {
             crate::land::count(crate::land::stat::TB_REPLACED, 1);
         }
         drop(waiting);
@@ -442,8 +517,8 @@ fn writer() -> Option<&'static Writer> {
                 }
                 waiting.drain().map(|(_, landing)| landing).collect()
             };
-            for landing in &batch {
-                write(landing);
+            for landing in batch {
+                write(&landing);
             }
         });
         match started {
