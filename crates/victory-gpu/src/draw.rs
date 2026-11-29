@@ -1790,6 +1790,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let exp_draws = crate::livecfg::get_u64(crate::livecfg::Key::ExpSkipDraws).unwrap_or(0);
+        if exp_draws == 1 {
+            return false;
+        }
         // Pure state-setting calls (`SetDescriptorHeaps`, `Set*Root*`, `SetPipelineState`)
         // do not read or write GPU memory; calling via `list.list.raw()` avoids ~48k
         // redundant `Rec::deref()` checks/frame and keeps held barriers coalescing until
@@ -2119,6 +2123,9 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        if exp_draws == 2 {
+            return false;
+        }
         true
     }
 

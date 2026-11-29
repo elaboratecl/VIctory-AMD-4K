@@ -216,6 +216,9 @@ pub(crate) fn kick(heap: &Heap) -> bool {
     if !on() {
         return false;
     }
+    if crate::livecfg::get_bool(crate::livecfg::Key::ExpSkipHeapWorker).unwrap_or(false) {
+        return true;
+    }
     static STARTED: OnceLock<bool> = OnceLock::new();
     let started = *STARTED.get_or_init(|| {
         JOB.get_or_init(|| Job { heap: Mutex::new(None), wake: Condvar::new() });
@@ -274,10 +277,12 @@ fn worker() {
         {
             let _span = crate::timeline::span("victory-heap: texture pass");
             let _pass = lock(&PASS);
-            let heap = heap.heap();
-            if let Some(host) = heap.host() {
-                let mut batch = Batch::new(heap);
-                crate::draw::State::heap_textures(crate::draw::Into::Ahead(&mut batch), heap, host);
+            if !crate::livecfg::get_bool(crate::livecfg::Key::ExpSkipHeapWorker).unwrap_or(false) {
+                let heap = heap.heap();
+                if let Some(host) = heap.host() {
+                    let mut batch = Batch::new(heap);
+                    crate::draw::State::heap_textures(crate::draw::Into::Ahead(&mut batch), heap, host);
+                }
             }
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);

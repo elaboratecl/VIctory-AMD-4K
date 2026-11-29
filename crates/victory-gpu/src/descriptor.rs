@@ -367,7 +367,7 @@ impl Drop for SyncedHeaps {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
-    if !sync_on() {
+    if !sync_on() || crate::livecfg::get_bool(crate::livecfg::Key::ExpSkipHeapSync).unwrap_or(false) {
         return;
     }
     let started = std::time::Instant::now();
