@@ -1292,22 +1292,66 @@ impl TextureQueue {
     }
 
     /// Rich version of [`TextureQueue::in_order`] preserving inline `DueSlot`
-    /// metadata without cloning or secondary lookups.
+    /// metadata without cloning or secondary lookups. Uses O(N) `select_nth`
+    /// partial selection when `due` exceeds `max` instead of sorting 30,000+ slots.
     fn in_order_rich([mut again, mut fresh]: DueRich, max: usize) -> Vec<DueSlot> {
         let newest_first = |a: &(u64, DueSlot), b: &(u64, DueSlot)| b.1.write.cmp(&a.1.write);
+        if max == 0 {
+            return Vec::new();
+        }
+        let again_total = again.len();
+        let fresh_total = fresh.len();
+        if again.len() > max {
+            again.select_nth_unstable_by(max, newest_first);
+            again.truncate(max);
+        }
         again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let total = max.min(again.len() + fresh.len());
+        let total = max.min(again_total + fresh_total);
         let mut order: Vec<DueSlot> = Vec::with_capacity(total);
         let mut ag_iter = again.into_iter().map(|(_, s)| s);
-        let mut fresh_deq: std::collections::VecDeque<DueSlot> = fresh.into_iter().map(|(_, s)| s).collect();
-        let burst = usize::from(ag_iter.len() > 64 || fresh_deq.len() > 64) * 3 + 1;
+        let burst = usize::from(again_total > 64 || fresh_total > 64) * 3 + 1;
         for _ in 0..64.min(total) {
             let Some(s) = ag_iter.next() else {
                 break;
             };
             order.push(s);
         }
+        if fresh.len() > 2 * max {
+            // Keep only the `max` newest and `max` oldest (disjoint since len > 2*max);
+            // `order` caps at `max`, so these match full-sort pop_front/pop_back identically.
+            fresh.select_nth_unstable_by(max, newest_first);
+            let split = fresh.len() - max;
+            fresh[max..].select_nth_unstable_by(split - max, newest_first);
+            fresh[..max].sort_unstable_by(newest_first);
+            fresh[split..].sort_unstable_by(newest_first);
+            let mut oldest: Vec<DueSlot> = fresh.drain(split..).map(|(_, s)| s).collect();
+            fresh.truncate(max);
+            let mut newest = fresh.into_iter().map(|(_, s)| s);
+            while order.len() < max {
+                for _ in 0..burst {
+                    if order.len() >= max {
+                        break;
+                    }
+                    let Some(s) = newest.next() else {
+                        break;
+                    };
+                    order.push(s);
+                }
+                if order.len() < max
+                    && let Some(s) = ag_iter.next()
+                {
+                    order.push(s);
+                }
+                if order.len() < max
+                    && let Some(s) = oldest.pop()
+                {
+                    order.push(s);
+                }
+            }
+            return order;
+        }
+        fresh.sort_unstable_by(newest_first);
+        let mut fresh_deq: std::collections::VecDeque<DueSlot> = fresh.into_iter().map(|(_, s)| s).collect();
         while order.len() < max && (!fresh_deq.is_empty() || ag_iter.len() > 0) {
             for _ in 0..burst {
                 if order.len() >= max {
@@ -1677,7 +1721,12 @@ fn view_home(
     if !off_elements(offset, stride, raw, element, has_raw_twins) && !need_exact_twin {
         return shadow;
     }
-    crate::shadow::exact(start, len, Some(&shadow)).unwrap_or(shadow)
+    if let Some(exact) = crate::shadow::exact(start, len, Some(&shadow)) {
+        LAST_MAKE_EXACT.with(|c| c.set(true));
+        exact
+    } else {
+        shadow
+    }
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -3292,9 +3341,37 @@ impl HostHeap {
                 }
                 _ => {
                     let twin = twinned(&view);
+                    LAST_MAKE_EXACT.with(|c| c.set(false));
                     let kept = make_twinned(&view, slot_of(at), Some(slot_of(at + 1)))?;
+                    let is_exact = LAST_MAKE_EXACT.with(std::cell::Cell::get);
                     let is_tex = is_texture_view(&view);
                     let buffer_info = if !is_tex { buffer_copy_with_parent(&view) } else { None };
+                    if is_exact {
+                        // Never pin transient `shadow::exact` ring buffers in `ListViews`
+                        // across frames (starves `SPARE_SHARED` and spikes WDDM allocs).
+                        batch.push(self, index, slot_of(at));
+                        if twin && twins {
+                            batch.push(self, self.raw + index, slot_of(at + 1));
+                            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else if twins {
+                            self.clear_twin_batched(index, batch);
+                        }
+                        self.dynamic_keep(list, index, kept.as_ref());
+                        batch.flush();
+                        let kind = used_kind.or_else(|| is_selected.then_some(crate::draw::view_kind(&view)).flatten());
+                        views.scratch_exact = buffer_info;
+                        let step = match kind {
+                            None => ListedStep::Done,
+                            Some(k) => {
+                                if let Some(resolved) = views.scratch_exact.as_ref() {
+                                    ListedStep::ReadBuffer(k, resolved)
+                                } else {
+                                    ListedStep::Done
+                                }
+                            }
+                        };
+                        return Some((step, false));
+                    }
                     (twin, kept, None, buffer_info)
                 }
             };
@@ -7435,6 +7512,8 @@ pub(crate) struct ListViews {
     /// so hash probes stay hot in L2 cache with zero double-hash on hits.
     index: std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     entries: Vec<ListView>,
+    /// Single-slot transient buffer metadata for non-cached `shadow::exact` views.
+    scratch_exact: Option<ResolvedBuffer>,
 }
 
 impl ListViews {
@@ -7463,13 +7542,14 @@ impl ListViews {
                 start,
                 index: Default::default(),
                 entries: Vec::new(),
+                scratch_exact: None,
             })
         }
     }
 
     #[inline]
     pub(crate) fn is_stale(&self, frame: u64, buffers_gen: u64) -> bool {
-        self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 16
+        self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 8
     }
 
     #[inline]
@@ -7477,6 +7557,7 @@ impl ListViews {
         self.frame = frame;
         self.buffers_gen = buffers_gen;
         self.index.clear();
+        self.scratch_exact = None;
         let old = std::mem::take(&mut self.entries);
         if !old.is_empty() {
             crate::host::retire(old);
@@ -7505,6 +7586,9 @@ thread_local! {
     static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// `(start, end)` CPU handle range of this thread's non-shader-visible `MirrorCache` heap.
     static MIRROR_CACHE_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Set to `true` by [`view_home`] whenever a buffer view resolved to a transient
+    /// `shadow::exact` copy so `ListViews` and `MirrorCache` never pin dead ring buffers.
+    static LAST_MAKE_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// True when `at` belongs to one of this thread's private CPU-only descriptor heaps
@@ -7739,14 +7823,18 @@ fn made_view_direct(
             .made
             .get(&key)
             .map_or(2 * cache.made.len() as u32, |e| e.0);
+        LAST_MAKE_EXACT.with(|c| c.set(false));
         let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
+        let is_exact = LAST_MAKE_EXACT.with(std::cell::Cell::get);
         let has_twin = twinned(view);
         heap.put_direct(index, cache.slot(place));
         if has_twin && has_twin_slot {
             heap.put_direct(heap.raw + index, cache.slot(place + 1));
         }
         keep(kept.as_ref());
-        cache.made.insert(key, (place, has_twin, removed, kept));
+        if !is_exact {
+            cache.made.insert(key, (place, has_twin, removed, kept));
+        }
         Some((has_twin, true))
     })
 }
