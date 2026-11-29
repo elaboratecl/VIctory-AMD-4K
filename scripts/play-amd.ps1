@@ -229,9 +229,9 @@ $envMap = [ordered]@{
     VICTORY_TEARING                = '1'
     VICTORY_FPS_LINE               = $menu.VICTORY_FPS_LINE
     VICTORY_ASK_NORESET            = '1'
-    # Keep ASK_SPREAD=0: with ASK_NORESET=1, partial chunk failures in ask_by_reservation
-    # drop already-reset dirty pages and cause immediate GPU TDR (0x887A0007) on world load.
-    VICTORY_ASK_SPREAD             = '0'
+    # Stage 47 fixed the partial-chunk reset drop bug in watch.rs (`ask_once` / `ask_by_reservation`),
+    # making parallel GetWriteWatch (`VICTORY_ASK_SPREAD=1`) safe with `ASK_NORESET=1`.
+    VICTORY_ASK_SPREAD             = '1'
     VICTORY_GUARD_HOT              = '0'
     VICTORY_PORT_CONSTANTS         = '1'
     VICTORY_PORT_CBV               = '1'
