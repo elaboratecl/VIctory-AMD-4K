@@ -6773,6 +6773,7 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
+    #[allow(dead_code)]
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
@@ -10353,12 +10354,15 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut ask_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(est);
     let mut pending: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    let mut last_key = 0usize;
-    let mut last_seen = Seen {
+    let empty_seen = Seen {
         copy_idx: NONE,
         ask_idx: NONE,
         pending_idx: NONE,
     };
+    // 4-entry inline ring cache catches alternating VB/IB/CB/instance buffer steps
+    // per draw without hashing into `SCAN_SEEN`.
+    let mut recent: [(usize, Seen); 4] = [(0, empty_seen); 4];
+    let mut recent_next = 0usize;
     let mut has_non_refresh = false;
     SCAN_SEEN.with(|cell| {
         let mut seen = cell.borrow_mut();
@@ -10368,8 +10372,15 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                 Step::Refresh(shadow, from, len) => {
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     let end = *from + *len;
-                    let mut entry = if key == last_key {
-                        last_seen
+                    let mut hit_slot = None;
+                    for (idx, &(rk, _)) in recent.iter().enumerate() {
+                        if rk == key {
+                            hit_slot = Some(idx);
+                            break;
+                        }
+                    }
+                    let mut entry = if let Some(idx) = hit_slot {
+                        recent[idx].1
                     } else {
                         let e = *seen.entry(key).or_insert_with(|| {
                             let copy_idx = copies.len() as u32;
@@ -10394,8 +10405,10 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                                 pending_idx,
                             }
                         });
-                        last_key = key;
-                        last_seen = e;
+                        let slot = recent_next & 3;
+                        recent[slot] = (key, e);
+                        recent_next += 1;
+                        hit_slot = Some(slot);
                         e
                     };
                     if entry.ask_idx == UNSET {
@@ -10418,7 +10431,9 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                         if let Some(slot) = seen.get_mut(&key) {
                             *slot = entry;
                         }
-                        last_seen = entry;
+                        if let Some(idx) = hit_slot {
+                            recent[idx].1 = entry;
+                        }
                     }
                     let c = &mut copies[entry.copy_idx as usize];
                     if !c.4 {
@@ -10436,8 +10451,15 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                 Step::GpuWrite(shadow, ..) => {
                     has_non_refresh = true;
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
-                    let entry = if key == last_key {
-                        last_seen
+                    let mut hit = None;
+                    for &(rk, rs) in &recent {
+                        if rk == key {
+                            hit = Some(rs);
+                            break;
+                        }
+                    }
+                    let entry = if let Some(rs) = hit {
+                        rs
                     } else {
                         let e = *seen.entry(key).or_insert_with(|| {
                             let copy_idx = copies.len() as u32;
@@ -10448,8 +10470,8 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
                                 pending_idx: UNSET,
                             }
                         });
-                        last_key = key;
-                        last_seen = e;
+                        recent[recent_next & 3] = (key, e);
+                        recent_next += 1;
                         e
                     };
                     copies[entry.copy_idx as usize].4 = true;

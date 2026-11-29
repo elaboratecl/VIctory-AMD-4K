@@ -229,9 +229,9 @@ $envMap = [ordered]@{
     VICTORY_TEARING                = '1'
     VICTORY_FPS_LINE               = $menu.VICTORY_FPS_LINE
     VICTORY_ASK_NORESET            = '1'
-    # Stage 47 fixed the partial-chunk reset drop bug in watch.rs (`ask_once` / `ask_by_reservation`),
-    # making parallel GetWriteWatch (`VICTORY_ASK_SPREAD=1`) safe with `ASK_NORESET=1`.
-    VICTORY_ASK_SPREAD             = '1'
+    # Stage 48 A/B proved parallel GetWriteWatch (`ASK_SPREAD=1`) contends on ntoskrnl's
+    # per-process VAD/working-set lock (+2.4ms ask_ww, +5.0ms submit_ms on 6-core Ryzen 5600).
+    VICTORY_ASK_SPREAD             = '0'
     VICTORY_GUARD_HOT              = '0'
     VICTORY_PORT_CONSTANTS         = '1'
     VICTORY_PORT_CBV               = '1'

@@ -2751,16 +2751,24 @@ fn under_fused() -> bool {
 /// [`word_runs`], and every 32-byte block of `held` in which a word differs
 /// takes `title`'s bytes (the words of the tail that differ, one by one):
 /// `held` is `title` afterwards.
-fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+fn word_runs_put_into(at: usize, title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_put_avx2(title, held) };
+        unsafe { word_runs_put_avx2_into(title, held, runs) };
+        return;
     }
-    let runs = dword_runs(at, title, held, 0);
-    for &(r, m) in &runs {
+    let found = dword_runs(at, title, held, 0);
+    for &(r, m) in &found {
         held[r..r + m].copy_from_slice(&title[r..r + m]);
     }
+    runs.extend(found);
+}
+
+fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_put_into(at, title, held, &mut runs);
     runs
 }
 
@@ -2768,9 +2776,8 @@ fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_put_avx2_into(title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -2810,7 +2817,6 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -5374,8 +5380,9 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            /// Per-thread scratch: one 64 KiB page of title memory, page runs, and batched dirty runs.
+            static TAKE_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -5385,46 +5392,70 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
-        TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+        let upcheck = crate::host::upcheck::on();
+        let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
+        TAKE_SCRATCH.with_borrow_mut(|(title, runs, dirty_batch)| {
+            if title.len() < PAGE {
+                title.resize(PAGE, 0);
+            }
+            dirty_batch.clear();
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
+                let slice = &mut title[..n];
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                crate::host::copy_mapped(slice.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole {
-                    held.copy_from_slice(title);
-                    self.changed(at - start, at - start + n);
-                    vec![(0, n)]
+                let was = upcheck.then(|| held.to_vec());
+                let base_off = at - start;
+                if whole {
+                    held.copy_from_slice(slice);
+                    self.changed(base_off, base_off + n);
+                    dirty_batch.push((base_off, base_off + n));
+                    s2 += n as u64;
+                    s3 += 1;
                 } else {
-                    // Single-pass AVX2 compare+copy (`word_runs_put`) instead of
-                    // scalar `dword_runs` + separate `copy_from_slice` loop.
-                    let runs = word_runs_put(at, title, held);
-                    for &(a, len) in &runs {
-                        self.changed(at - start + a, at - start + a + len);
+                    // Single-pass AVX2 compare+copy into reusable TLS `runs`.
+                    word_runs_put_into(at, slice, held, runs);
+                    if runs.is_empty() {
+                        s1 += n as u64;
+                    } else {
+                        for &(a, len) in runs.iter() {
+                            let off_a = base_off + a;
+                            let off_b = off_a + len;
+                            self.changed(off_a, off_b);
+                            dirty_batch.push((off_a, off_b));
+                            s2 += len as u64;
+                        }
+                        s3 += runs.len() as u64;
                     }
-                    runs
-                };
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                }
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    crate::host::upcheck::note(self.id, base_off, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                s0 += n as u64;
                 at += n;
             }
+            if !dirty_batch.is_empty() {
+                self.card_changed_runs(dirty_batch.iter().copied());
+            }
         });
+        if s0 != 0 {
+            SEND[0].fetch_add(s0, Ordering::Relaxed);
+        }
+        if s1 != 0 {
+            SEND[1].fetch_add(s1, Ordering::Relaxed);
+        }
+        if s2 != 0 {
+            SEND[2].fetch_add(s2, Ordering::Relaxed);
+        }
+        if s3 != 0 {
+            SEND[3].fetch_add(s3, Ordering::Relaxed);
+        }
         to - from
     }
 
