@@ -4703,6 +4703,7 @@ fn late_line(frames: f64) {
             sp[0], sp[1], sp[2], sp[3] + sp[4] + sp[5], sp[3], sp[4], sp[5], sp[6], sp[7], sp[8], sp[9], sp[10], cp[0], cp[1], cp[2], cp[3], sp[11]
         );
     }
+    crate::draw::bind_phase_line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -8308,6 +8309,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        crate::descriptor::host::flush_thread_copy_batch();
         if self.is_poisoned() {
             self.closed.store(true, Ordering::Release);
             return;

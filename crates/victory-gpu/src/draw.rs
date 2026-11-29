@@ -606,6 +606,31 @@ fn mesh_kept(pipeline: usize) -> bool {
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+/// 1-in-16 sampled `State::bind` sub-phase timers in nanoseconds (extrapolated x16)
+/// across all recording threads: `[0: early, 1: t_check_direct, 2: t_hash_hit, 3: t_miss, 4: pso_heaps, 5: roots_ud]`.
+static BIND_PHASE_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static BIND_CALLS: AtomicU64 = AtomicU64::new(0);
+static BIND_TABLE_HITS: AtomicU64 = AtomicU64::new(0);
+static BIND_TABLE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the per-frame `State::bind` CPU breakdown (summed across recording threads).
+pub(crate) fn bind_phase_line(frames: f64) {
+    let calls = BIND_CALLS.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9);
+    let hits = BIND_TABLE_HITS.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9);
+    let misses = BIND_TABLE_MISSES.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9);
+    let bp: [f64; 6] = std::array::from_fn(|i| {
+        BIND_PHASE_NS[i].swap(0, Ordering::Relaxed) as f64 * 16.0 / 1e6 / frames.max(1e-9)
+    });
+    let sum: f64 = bp.iter().sum();
+    if calls > 1.0 {
+        tracing::info!(
+            "bind phases per frame ({sum:.1} ms CPU-threads, {calls:.0} binds, tables hit={hits:.0} miss={misses:.0}): \
+             early={:.1} chk={:.1} hit={:.1} miss={:.1} pso={:.1} roots={:.1}",
+            bp[0], bp[1], bp[2], bp[3], bp[4], bp[5]
+        );
+    }
+}
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
@@ -1794,6 +1819,8 @@ impl State {
         if exp_draws == 1 {
             return false;
         }
+        let sample = (BIND_CALLS.fetch_add(1, Ordering::Relaxed) & 15) == 0;
+        let mut bt = sample.then(std::time::Instant::now);
         // Pure state-setting calls (`SetDescriptorHeaps`, `Set*Root*`, `SetPipelineState`)
         // do not read or write GPU memory; calling via `list.list.raw()` avoids ~48k
         // redundant `Rec::deref()` checks/frame and keeps held barriers coalescing until
@@ -1801,6 +1828,10 @@ impl State {
         let l = list.list.raw();
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
+        if let Some(t0) = bt.as_mut() {
+            BIND_PHASE_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            *t0 = std::time::Instant::now();
+        }
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1831,40 +1862,46 @@ impl State {
         let mut stage_tables_inline: [Option<Few<(u8, u32), 16>>; 6] = [const { None }; 6];
         let mut stage_tables_overflow: Vec<Few<(u8, u32), 16>> = Vec::new();
         let mut stage_translated: [Option<&crate::pipeline::Translated>; 6] = [None; 6];
-        // One DescriptorCopyBatch across all stages and tables of this draw so
-        // every fresh descriptor copy flushes in a single CopyDescriptors call.
-        let mut copy_batch = crate::descriptor::host::DescriptorCopyBatch::new();
-        for (idx, stage) in p.stages.iter().enumerate() {
-            let t = stage.translated();
-            if let Some(slot) = stage_translated.get_mut(idx) {
-                *slot = Some(t);
+        // Reuse this thread's persistent DescriptorCopyBatch across draws so
+        // descriptor copies flush in 256-slot batches (or on `HostList::close`).
+        let ok = crate::descriptor::host::with_thread_copy_batch(|copy_batch| {
+            for (idx, stage) in p.stages.iter().enumerate() {
+                let t = stage.translated();
+                if let Some(slot) = stage_translated.get_mut(idx) {
+                    *slot = Some(t);
+                }
+                STORES.set(t.stores);
+                if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+                    crate::picked::runs_in(list);
+                }
+                let made = self.tables(list, &t.tables, compute, spans, &mut staged, copy_batch, sample);
+                STORES.set(true);
+                if made.iter().any(|m| m.1 == u32::MAX) {
+                    once!("a draw whose descriptor table found no free slots is dropped");
+                    #[cfg(feature = "diagnostics")]
+                    crate::pipeline::note_why(format!("no free dynamic slots for a table of {}", p.name));
+                    return false;
+                }
+                if stage.shader.ambient.is_some() {
+                    self.ambient_tables.clear();
+                    self.ambient_tables.extend(made.iter().copied());
+                }
+                if let Some(slot) = stage_tables_inline.get_mut(idx) {
+                    *slot = Some(made);
+                } else {
+                    stage_tables_overflow.push(made);
+                }
             }
-            STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
-            }
-            let made = self.tables(list, &t.tables, compute, spans, &mut staged, &mut copy_batch);
-            STORES.set(true);
-            if made.iter().any(|m| m.1 == u32::MAX) {
-                copy_batch.flush();
-                once!("a draw whose descriptor table found no free slots is dropped");
-                #[cfg(feature = "diagnostics")]
-                crate::pipeline::note_why(format!("no free dynamic slots for a table of {}", p.name));
-                return false;
-            }
-            if stage.shader.ambient.is_some() {
-                self.ambient_tables.clear();
-                self.ambient_tables.extend(made.iter().copied());
-            }
-            if let Some(slot) = stage_tables_inline.get_mut(idx) {
-                *slot = Some(made);
-            } else {
-                stage_tables_overflow.push(made);
-            }
+            true
+        });
+        if !ok {
+            return false;
         }
-        copy_batch.flush();
         if list.take_plane_clobbered() {
             self.restore_after_plane_pass(list);
+        }
+        if let Some(t0) = bt.as_mut() {
+            *t0 = std::time::Instant::now();
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -1934,6 +1971,10 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+        }
+        if let Some(t0) = bt.as_mut() {
+            BIND_PHASE_NS[4].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            *t0 = std::time::Instant::now();
         }
         for (idx, stage) in p.stages.iter().enumerate() {
             let made = if idx < stage_tables_inline.len() {
@@ -2123,6 +2164,9 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        if let Some(t0) = bt {
+            BIND_PHASE_NS[5].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if exp_draws == 2 {
             return false;
         }
@@ -3955,7 +3999,9 @@ impl State {
         spans: &[(u8, u32, u32)],
         staged: &mut Few<(u64, u32), 8>,
         copy_batch: &mut crate::descriptor::host::DescriptorCopyBatch,
+        sample: bool,
     ) -> Few<(u8, u32), 16> {
+        let mut tt = sample.then(std::time::Instant::now);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -3978,11 +4024,17 @@ impl State {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        if let Some(t0) = tt.as_mut() {
+            BIND_PHASE_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
+            }
+            if let Some(t0) = tt.as_mut() {
+                *t0 = std::time::Instant::now();
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
@@ -4034,9 +4086,9 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
-            // Capture the first 64 slot headers on the stack so the fill loop
-            // below avoids re-reading title memory a second time.
-            let mut cached_words = [[0u32; 3]; 64];
+            // Capture the first 64 slot headers on the stack without zero-initializing.
+            let mut cached_words: [std::mem::MaybeUninit<[u32; 3]>; 64] =
+                [const { std::mem::MaybeUninit::uninit() }; 64];
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -4044,7 +4096,7 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
                     if (k as usize) < cached_words.len() {
-                        cached_words[k as usize] = w;
+                        cached_words[k as usize].write(w);
                     }
                     h.add(w);
                 }
@@ -4053,6 +4105,7 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                BIND_TABLE_HITS.fetch_add(1, Ordering::Relaxed);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -4065,6 +4118,9 @@ impl State {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
+                    if let Some(t0) = tt {
+                        BIND_PHASE_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -4128,7 +4184,15 @@ impl State {
                     }
                 }
                 made.push((slot, first * 32));
+                if let Some(t0) = tt {
+                    BIND_PHASE_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 continue;
+            }
+            BIND_TABLE_MISSES.fetch_add(1, Ordering::Relaxed);
+            if let Some(t0) = tt.as_mut() {
+                BIND_PHASE_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                *t0 = std::time::Instant::now();
             }
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
@@ -4157,8 +4221,12 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                if n <= 64 {
+                    host.slot_tabled_range(title, n);
+                } else {
+                    for k in (0..n).filter(|&k| group.entry(k).is_some()) {
+                        host.slot_tabled(title + k);
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -4194,7 +4262,8 @@ impl State {
                     }
                     let is_selected = sel_cur < selected.len() && selected[sel_cur] == k;
                     let words = if (k as usize) < cached_words.len() {
-                        cached_words[k as usize]
+                        // SAFETY: initialized in the `0..n` hash loop above.
+                        unsafe { cached_words[k as usize].assume_init() }
                     } else {
                         // SAFETY: descriptor slot in title memory.
                         unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
@@ -4306,6 +4375,9 @@ impl State {
                 }
             });
             made.push((slot, first * 32));
+            if let Some(t0) = tt {
+                BIND_PHASE_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         made
     }
