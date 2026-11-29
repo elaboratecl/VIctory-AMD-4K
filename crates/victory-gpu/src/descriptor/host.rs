@@ -3420,6 +3420,7 @@ impl HostHeap {
         list_refresh_gen: u64,
         tested_depth_id: usize,
         title_slot: Option<u32>,
+        sample_sub: bool,
     ) -> Option<(ListedStep<'a>, bool)> {
         if self.sampler || words[0] != super::VIEW_TAG {
             return None;
@@ -3430,6 +3431,7 @@ impl HostHeap {
             ptr: base_start + i as usize * base_step,
         };
         let key = ListViews::key(words);
+        let t_lv = sample_sub.then(std::time::Instant::now);
         let made = if let Some(slot_idx) = views.lookup(key) {
             LV_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let made = &mut views.entries[slot_idx as usize];
@@ -3451,6 +3453,9 @@ impl HostHeap {
             }
             if let Some(cbv_size) = made.in_place_cbv {
                 crate::port_cbv::in_place(cbv_size);
+            }
+            if let Some(t0) = t_lv {
+                LV_SUB_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             made
         } else {
@@ -3485,6 +3490,9 @@ impl HostHeap {
                         return Some((ListedStep::CopyConstant(address, size, false), false));
                     }
                     crate::port_cbv::in_place(size);
+                    if let Some(t0) = t_lv {
+                        LV_SUB_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                     (true, Some(shadow.buffer.clone()), Some(size), None)
                 }
                 _ => {
@@ -3511,6 +3519,9 @@ impl HostHeap {
                                 ListedStep::ReadView(k, views.scratch_view.as_ref().unwrap(), is_tex)
                             }
                         };
+                        if let Some(t0) = t_lv {
+                            LV_SUB_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return Some((step, mirror_after));
                     };
                     let buffer_info = if !is_tex {
@@ -3549,9 +3560,15 @@ impl HostHeap {
                                 }
                             }
                         };
+                        if let Some(t0) = t_lv {
+                            LV_SUB_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return Some((step, false));
                     }
                     LV_STATS[if is_tex { 2 } else { 7 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(t0) = t_lv {
+                        LV_SUB_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                     (twin, kept, None, buffer_info)
                 }
             };
@@ -3578,6 +3595,7 @@ impl HostHeap {
             views.insert(key, entry_idx);
             &mut views.entries[entry_idx as usize]
         };
+        let t_cp = sample_sub.then(std::time::Instant::now);
         batch.push(self, index, slot_of(made.at));
         if made.twin && twins {
             batch.push(self, self.raw + index, slot_of(made.at + 1));
@@ -3596,6 +3614,9 @@ impl HostHeap {
             self.keep_ref(index, made.kept.as_ref());
         }
         if made.listed.in_place_cbv {
+            if let Some(t0) = t_cp {
+                LV_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             return Some((ListedStep::Done, false));
         }
         let kind = used_kind.or_else(|| is_selected.then_some(made.listed.kind).flatten());
@@ -3637,6 +3658,9 @@ impl HostHeap {
                 }
             }
         };
+        if let Some(t0) = t_cp {
+            LV_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         Some((step, mirror_after))
     }
 
@@ -5726,6 +5750,15 @@ fn make_twinned_resolved(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Fast-path buffer SRVs (`D3D12_SRV_DIMENSION_BUFFER == 1`) directly
+            // without a wasted `resource::host_copy` lookup (~9.5k/frame).
+            if let Some(d) = desc
+                && d[1] == 1
+            {
+                let (data, len) = crate::resource::buffer_bytes(resource)?;
+                let (kept, resolved) = buffer_srv_resolved(data as u64, len, srv_desc(d), at, twin)?;
+                return Some((kept, resolved, false, LAST_MAKE_EXACT.with(std::cell::Cell::get)));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
@@ -5814,6 +5847,15 @@ fn make_twinned_resolved(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
+            // Fast-path buffer UAVs (`D3D12_UAV_DIMENSION_BUFFER == 1`) directly
+            // without a wasted `resource::host_resource` lookup.
+            if let Some(d) = desc
+                && d[1] == 1
+            {
+                let (data, len) = crate::resource::buffer_bytes(resource)?;
+                let (kept, resolved) = buffer_uav_resolved(data as u64, len, uav_desc(d), at, twin)?;
+                return Some((kept, resolved, false, LAST_MAKE_EXACT.with(std::cell::Cell::get)));
+            }
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
@@ -7975,9 +8017,9 @@ pub(crate) struct ListViews {
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    /// 64 KiB L1/L2 direct-mapped front cache (`(u64 key, entry_idx)`) in front of
-    /// `index`, catching repeated descriptors in ~3 cycles without HashMap probes.
-    fast: Box<[(u64, u32); 4096]>,
+    /// 32 KiB L1D-resident direct-mapped front cache (`(u64 key, entry_idx)`) in front
+    /// of `index`, catching repeated descriptors in ~3 cycles without HashMap probes.
+    fast: Box<[(u64, u32); 2048]>,
     /// Compact 8-byte key lookup table (`u64 -> index into entries`; `words[0]`
     /// is always `VIEW_TAG`, so `AddressHash` hashes the 8-byte key in 1 step).
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -7989,9 +8031,9 @@ pub(crate) struct ListViews {
 }
 
 impl ListViews {
-    /// 262,144 CPU-only descriptor slots (131,072 views + raw twins, ~8 MB CPU RAM
-    /// per recording thread; eliminates `rst_full` cache overflows every 2–3 frames).
-    const SLOTS: u32 = 262_144;
+    /// 65,536 CPU-only descriptor slots (32,768 views + raw twins, ~2 MB CPU heap
+    /// per thread; fits inside 32 MB L3 across 6 threads and preserves ~120 MB RAM).
+    const SLOTS: u32 = 65_536;
 
     #[inline]
     fn key(words: [u32; 3]) -> u64 {
@@ -8000,7 +8042,7 @@ impl ListViews {
 
     #[inline]
     fn fast_slot(key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize
     }
 
     #[inline]
@@ -8052,7 +8094,7 @@ impl ListViews {
                 _heap: heap,
                 step,
                 start,
-                fast: vec![(0, u32::MAX); 4096].into_boxed_slice().try_into().unwrap(),
+                fast: vec![(0, u32::MAX); 2048].into_boxed_slice().try_into().unwrap(),
                 index: Default::default(),
                 entries: Vec::new(),
                 scratch_exact: None,
@@ -8063,7 +8105,7 @@ impl ListViews {
 
     #[inline]
     pub(crate) fn is_stale(&self, frame: u64, buffers_gen: u64) -> bool {
-        self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 40
+        self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 16
     }
 
     fn clear_preserving_capacity(&mut self, frame: u64) {
@@ -8073,8 +8115,8 @@ impl ListViews {
         self.scratch_exact = None;
         self.scratch_view = None;
         if !self.entries.is_empty() {
-            // Drain only COM/Arc refs onto `victory-bury` while keeping the large
-            // `Vec<ListView>` backing allocation warm (avoids repeated 8 MB realloc+memcpy).
+            // Drain only COM/Arc refs onto `victory-bury` while keeping the
+            // `Vec<ListView>` backing allocation warm.
             let mut trash: Vec<(Kept, Option<ResolvedBuffer>)> = Vec::with_capacity(self.entries.len());
             for e in self.entries.drain(..) {
                 if e.kept.is_some() || e.buffer_info.is_some() {
@@ -8095,6 +8137,7 @@ impl ListViews {
         self.clear_preserving_capacity(frame);
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn buffer(&self, words: [u32; 3]) -> Option<&ResolvedBuffer> {
         if words[0] != super::VIEW_TAG {
@@ -8277,6 +8320,14 @@ static LV_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 pub(crate) fn take_list_views_stats() -> [u64; 8] {
     std::array::from_fn(|i| LV_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 1-in-64 sampled `make_listed_step_in` sub-phase timers in nanoseconds:
+/// `[0: hit_lookup, 1: cbv_miss, 2: make_miss, 3: push_copy_keep]`.
+static LV_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn take_lv_sub_ns() -> [u64; 4] {
+    std::array::from_fn(|i| LV_SUB_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// 1-in-64 sampled `mirror_for_draw` sub-phase timers in nanoseconds:
