@@ -652,24 +652,39 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// 1-in-16 sampled `State::bind` sub-phase timers in nanoseconds (extrapolated x16)
 /// across all recording threads: `[0: early, 1: t_check_direct, 2: t_hash_hit, 3: t_miss, 4: pso_heaps, 5: roots_ud]`.
 static BIND_PHASE_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Sub-breakdown of `miss` (`BIND_PHASE_NS[3]`, 1-in-16 sampled):
+/// `[0: make_listed_step_in, 1: readable_step, 2: null_fast, 3: fallback_view]`.
+static MISS_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MISS_NULL_SLOTS: AtomicU64 = AtomicU64::new(0);
+static MISS_FALLBACK_SLOTS: AtomicU64 = AtomicU64::new(0);
 static BIND_CALLS: AtomicU64 = AtomicU64::new(0);
 static BIND_TABLE_HITS: AtomicU64 = AtomicU64::new(0);
 static BIND_TABLE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Logs the per-frame `State::bind` CPU breakdown (summed across recording threads).
 pub(crate) fn bind_phase_line(frames: f64) {
-    let calls = BIND_CALLS.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9);
-    let hits = BIND_TABLE_HITS.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9);
-    let misses = BIND_TABLE_MISSES.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9);
+    let f = frames.max(1e-9);
+    let calls = BIND_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
+    let hits = BIND_TABLE_HITS.swap(0, Ordering::Relaxed) as f64 / f;
+    let misses = BIND_TABLE_MISSES.swap(0, Ordering::Relaxed) as f64 / f;
     let bp: [f64; 6] = std::array::from_fn(|i| {
-        BIND_PHASE_NS[i].swap(0, Ordering::Relaxed) as f64 * 16.0 / 1e6 / frames.max(1e-9)
+        BIND_PHASE_NS[i].swap(0, Ordering::Relaxed) as f64 * 16.0 / 1e6 / f
     });
+    let ms: [f64; 4] = std::array::from_fn(|i| {
+        MISS_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 * 16.0 / 1e6 / f
+    });
+    let lv = crate::descriptor::host::take_list_views_stats();
+    let lv_f: [f64; 6] = std::array::from_fn(|i| lv[i] as f64 / f);
+    let nulls = MISS_NULL_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
+    let fbs = MISS_FALLBACK_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let sum: f64 = bp.iter().sum();
     if calls > 1.0 {
         tracing::info!(
             "bind phases per frame ({sum:.1} ms CPU-threads, {calls:.0} binds, tables hit={hits:.0} miss={misses:.0}): \
-             early={:.1} chk={:.1} hit={:.1} miss={:.1} pso={:.1} roots={:.1}",
-            bp[0], bp[1], bp[2], bp[3], bp[4], bp[5]
+             early={:.1} chk={:.1} hit={:.1} miss={:.1}(lv={:.1} rd={:.1} null={:.1} fb={:.1}) pso={:.1} roots={:.1} | \
+             lv hit={:.0} cbv={:.0} oth={:.0} null={:.0} fb={:.0} rst(age={:.1} full={:.1} buf={:.1})",
+            bp[0], bp[1], bp[2], bp[3], ms[0], ms[1], ms[2], ms[3], bp[4], bp[5],
+            lv_f[0], lv_f[1], lv_f[2], nulls, fbs, lv_f[3], lv_f[4], lv_f[5]
         );
     }
 }
@@ -2800,9 +2815,6 @@ impl State {
                 }
             }
         }
-        if !room && on_worker_pass && !baking && !frame.is_multiple_of(4) {
-            return;
-        }
         let due_cap = if baking {
             1 << 16
         } else if on_worker_pass {
@@ -4358,11 +4370,26 @@ impl State {
                         // SAFETY: descriptor slot in title memory.
                         unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
                     };
+                    // Fast-path empty/unwritten slots directly without calling
+                    // `make_listed_step_in` or re-reading title memory via `descriptor::view`.
+                    if words[0] != crate::descriptor::VIEW_TAG {
+                        let nt = sample.then(std::time::Instant::now);
+                        MISS_NULL_SLOTS.fetch_add(1, Ordering::Relaxed);
+                        host.make_null_for_batched(list, index, copy_batch);
+                        if used.is_some() {
+                            once!(slot, "a table entry without a view");
+                        }
+                        if let Some(t0) = nt {
+                            MISS_SUB_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
                     // A view this list has made before: its descriptor copied,
                     // and nothing more if nothing changed in the list since.
                     if let Some(v) = views.as_deref_mut() {
                         let tested = TESTED_DEPTH.get();
-                        if let Some((step, mirror_after)) = host.make_listed_step_in(
+                        let lt = sample.then(std::time::Instant::now);
+                        let listed_res = host.make_listed_step_in(
                             v,
                             frame,
                             list,
@@ -4375,7 +4402,12 @@ impl State {
                             list_epoch,
                             tested.0,
                             title_first.map(|t| t + k),
-                        ) {
+                        );
+                        if let Some(t0) = lt {
+                            MISS_SUB_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        if let Some((step, mirror_after)) = listed_res {
+                            let rt = sample.then(std::time::Instant::now);
                             match step {
                                 crate::descriptor::host::ListedStep::Done => {}
                                 crate::descriptor::host::ListedStep::ReadyDepth => {
@@ -4398,9 +4430,14 @@ impl State {
                             if mirror_after && let Some(title) = title_first {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
+                            if let Some(t0) = rt {
+                                MISS_SUB_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
                             continue;
                         }
                     }
+                    let fbt = sample.then(std::time::Instant::now);
+                    MISS_FALLBACK_SLOTS.fetch_add(1, Ordering::Relaxed);
                     match crate::descriptor::view(table + u64::from(k) * 32) {
                         Some(View::Constant(address, size)) => {
                             // Renderer port 5: title memory in place is the
@@ -4461,6 +4498,9 @@ impl State {
                                 once!(slot, "a table entry without a view");
                             }
                         }
+                    }
+                    if let Some(t0) = fbt {
+                        MISS_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                 }
             });

@@ -3316,6 +3316,7 @@ impl HostHeap {
         };
         let key = ListViews::key(words);
         let made = if let Some(slot_idx) = views.lookup(key) {
+            LV_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let made = &mut views.entries[slot_idx as usize];
             if made.listed.texture && made.made_recording != recording {
                 // Only rebuild the cached texture SRV/UAV when a texture's
@@ -3341,6 +3342,7 @@ impl HostHeap {
             let view = super::view_at(words[1], words[2])?;
             if 2 * views.entries.len() as u32 + 2 > ListViews::SLOTS {
                 // Reset once full while keeping `views.entries` allocation warm.
+                LV_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 batch.flush();
                 views.clear_preserving_capacity(frame);
             }
@@ -3349,6 +3351,7 @@ impl HostHeap {
             let at = 2 * entry_idx;
             let (twin, kept, in_place_cbv, buffer_info) = match view {
                 View::Constant(address, size) => {
+                    LV_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if !crate::port_cbv::in_place_on() {
                         return None;
                     }
@@ -3368,6 +3371,7 @@ impl HostHeap {
                     (true, Some(shadow.buffer.clone()), Some(size), None)
                 }
                 _ => {
+                    LV_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let twin = twinned(&view);
                     LAST_MAKE_EXACT.with(|c| c.set(false));
                     let kept = make_twinned(&view, slot_of(at), Some(slot_of(at + 1)))?;
@@ -7679,7 +7683,7 @@ impl ListViews {
 
     #[inline]
     pub(crate) fn is_stale(&self, frame: u64, buffers_gen: u64) -> bool {
-        self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 8
+        self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 40
     }
 
     fn clear_preserving_capacity(&mut self, frame: u64) {
@@ -7704,6 +7708,8 @@ impl ListViews {
 
     #[inline]
     pub(crate) fn reset(&mut self, frame: u64, buffers_gen: u64) {
+        let idx = if self.buffers_gen != buffers_gen { 5 } else { 3 };
+        LV_STATS[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.buffers_gen = buffers_gen;
         self.clear_preserving_capacity(frame);
     }
@@ -7860,6 +7866,13 @@ thread_local! {
 #[inline]
 pub(crate) fn with_thread_copy_batch<R>(f: impl FnOnce(&mut DescriptorCopyBatch) -> R) -> R {
     THREAD_COPY_BATCH.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+/// Per-frame `ListViews` counters: `[0: hit, 1: miss_cbv, 2: miss_other, 3: reset_age, 4: reset_full, 5: reset_bufgen]`.
+static LV_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn take_list_views_stats() -> [u64; 6] {
+    std::array::from_fn(|i| LV_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Flushes any pending descriptor copies recorded on this thread before a
