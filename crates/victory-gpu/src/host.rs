@@ -1634,6 +1634,9 @@ pub(crate) struct HostList {
     /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
     /// or dispatch restores graphics state `record_plane_pass` clobbered.
     plane_clobbered: std::sync::atomic::AtomicBool,
+    /// True while the underlying `ID3D12GraphicsCommandList` is closed (guards
+    /// against duplicate title `Close()` calls returning `E_INVALIDARG`).
+    closed: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -5226,6 +5229,7 @@ impl Host {
                 keep_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 refresh_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_clobbered: std::sync::atomic::AtomicBool::new(false),
+                closed: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -7981,6 +7985,14 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            static DOUBLE_CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = DOUBLE_CLOSES.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(64) {
+                tracing::warn!(count = n, "double Close() on an already-closed host command list skipped");
+            }
+            return;
+        }
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
@@ -8014,9 +8026,41 @@ impl HostList {
                 let d = self.deferred();
                 (d.copies.len(), d.uploads.len(), d.kept.len(), d.backs.len())
             };
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid (copies={copies} uploads={uploads} kept={kept} backs={backs})"
-            ));
+            let states = self.states.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner()).len();
+            tracing::error!(
+                error = %e,
+                copies,
+                uploads,
+                kept,
+                backs,
+                states,
+                twins,
+                "a host command list did not close; resetting to an empty closed list instead of crashing"
+            );
+            // Recover by resetting the poisoned command list to a valid closed empty list
+            // so a single invalid D3D12X command (e.g. pause-menu edge case) does not kill the session.
+            self.deferred().clear_keep_cap();
+            self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let recovered = {
+                let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: list failed to close and has never been submitted; reset to a clean closed state.
+                unsafe {
+                    allocator
+                        .0
+                        .Reset()
+                        .and_then(|()| self.list.Reset(&allocator.0, None))
+                        .and_then(|()| self.list.Close())
+                }
+            };
+            if let Err(re) = recovered {
+                fail(format_args!(
+                    "a host command list did not close ({e}) and recovery failed ({re}) (copies={copies} uploads={uploads} kept={kept} backs={backs} states={states} twins={twins})"
+                ));
+            }
         }
     }
 
@@ -8119,6 +8163,7 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.closed.store(false, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }

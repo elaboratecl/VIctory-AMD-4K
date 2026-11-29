@@ -5575,15 +5575,74 @@ const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
-/// Fixed-function state, straight onto the host list.
+/// Fixed-function state, straight onto the host list (sanitized for PC D3D12
+/// validation so Xbox-permissive rects/viewports/depth-bounds cannot poison Close()).
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.raw().RSSetViewports(viewports) };
+    if viewports.is_empty() {
+        return;
+    }
+    let slice = &viewports[..viewports.len().min(16)];
+    let clean = slice.iter().all(|v| {
+        v.TopLeftX.is_finite()
+            && v.TopLeftY.is_finite()
+            && v.Width.is_finite()
+            && v.Height.is_finite()
+            && v.MinDepth.is_finite()
+            && v.MaxDepth.is_finite()
+            && v.Width >= 0.0
+            && v.Height >= 0.0
+            && (0.0..=1.0).contains(&v.MinDepth)
+            && (0.0..=1.0).contains(&v.MaxDepth)
+            && v.MinDepth <= v.MaxDepth
+    });
+    if clean {
+        // SAFETY: an open list.
+        unsafe { list.list.raw().RSSetViewports(slice) };
+        return;
+    }
+    let mut fixed = [D3D12_VIEWPORT::default(); 16];
+    for (dst, &v) in fixed.iter_mut().zip(slice.iter()) {
+        let lo = if v.MinDepth.is_finite() { v.MinDepth.clamp(0.0, 1.0) } else { 0.0 };
+        let hi = if v.MaxDepth.is_finite() { v.MaxDepth.clamp(0.0, 1.0) } else { 1.0 };
+        *dst = D3D12_VIEWPORT {
+            TopLeftX: if v.TopLeftX.is_finite() { v.TopLeftX.clamp(-32768.0, 32767.0) } else { 0.0 },
+            TopLeftY: if v.TopLeftY.is_finite() { v.TopLeftY.clamp(-32768.0, 32767.0) } else { 0.0 },
+            Width: if v.Width.is_finite() { v.Width.clamp(0.0, 32768.0) } else { 0.0 },
+            Height: if v.Height.is_finite() { v.Height.clamp(0.0, 32768.0) } else { 0.0 },
+            MinDepth: lo.min(hi),
+            MaxDepth: lo.max(hi),
+        };
+    }
+    // SAFETY: an open list with sanitized D3D12 viewports.
+    unsafe { list.list.raw().RSSetViewports(&fixed[..slice.len()]) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.raw().RSSetScissorRects(rects) };
+    if rects.is_empty() {
+        return;
+    }
+    let slice = &rects[..rects.len().min(16)];
+    let clean = slice
+        .iter()
+        .all(|r| r.left >= 0 && r.top >= 0 && r.right >= r.left && r.bottom >= r.top);
+    if clean {
+        // SAFETY: an open list.
+        unsafe { list.list.raw().RSSetScissorRects(slice) };
+        return;
+    }
+    let mut fixed = [RECT::default(); 16];
+    for (dst, &r) in fixed.iter_mut().zip(slice.iter()) {
+        let left = r.left.max(0);
+        let top = r.top.max(0);
+        *dst = RECT {
+            left,
+            top,
+            right: r.right.max(left),
+            bottom: r.bottom.max(top),
+        };
+    }
+    // SAFETY: an open list with sanitized D3D12 scissor rects.
+    unsafe { list.list.raw().RSSetScissorRects(&fixed[..slice.len()]) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
@@ -5606,8 +5665,11 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     if crate::host::host().is_some_and(|h| h.depth_bounds())
         && let Ok(l1) = list.list.raw().cast::<ID3D12GraphicsCommandList1>()
     {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        let a = if min.is_finite() { min.clamp(0.0, 1.0) } else { 0.0 };
+        let b = if max.is_finite() { max.clamp(0.0, 1.0) } else { 1.0 };
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        // SAFETY: an open list on a device that supports depth bounds (`0 <= lo <= hi <= 1`).
+        unsafe { l1.OMSetDepthBounds(lo, hi) };
     }
 }
 

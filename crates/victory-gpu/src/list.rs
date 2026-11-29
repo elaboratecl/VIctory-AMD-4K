@@ -1486,10 +1486,34 @@ extern "system" fn clear_rtv(
         let Some(color) = (unsafe { color.as_ref() }) else {
             return;
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
+        let rects_raw = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+            unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
         });
+        let filtered_rects: Option<Vec<windows::Win32::Foundation::RECT>> = rects_raw.and_then(|rs| {
+            if rs.iter().all(|r| r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top) {
+                None
+            } else {
+                Some(
+                    rs.iter()
+                        .copied()
+                        .filter(|r| r.right > r.left && r.bottom > r.top)
+                        .map(|r| windows::Win32::Foundation::RECT {
+                            left: r.left.max(0),
+                            top: r.top.max(0),
+                            right: r.right.max(0),
+                            bottom: r.bottom.max(0),
+                        })
+                        .filter(|r| r.right > r.left && r.bottom > r.top)
+                        .collect(),
+                )
+            }
+        });
+        let rects = match (&filtered_rects, rects_raw) {
+            (Some(v), _) if v.is_empty() => return,
+            (Some(v), _) => Some(v.as_slice()),
+            (None, r) => r,
+        };
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
@@ -1534,10 +1558,38 @@ extern "system" fn clear_dsv(
         ) else {
             return;
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
+        let clear_flags = flags as i32 & 3;
+        if clear_flags == 0 {
+            return;
+        }
+        let rects_raw = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+            unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
         });
+        let filtered_rects: Option<Vec<windows::Win32::Foundation::RECT>> = rects_raw.and_then(|rs| {
+            if rs.iter().all(|r| r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top) {
+                None
+            } else {
+                Some(
+                    rs.iter()
+                        .copied()
+                        .filter(|r| r.right > r.left && r.bottom > r.top)
+                        .map(|r| windows::Win32::Foundation::RECT {
+                            left: r.left.max(0),
+                            top: r.top.max(0),
+                            right: r.right.max(0),
+                            bottom: r.bottom.max(0),
+                        })
+                        .filter(|r| r.right > r.left && r.bottom > r.top)
+                        .collect(),
+                )
+            }
+        });
+        let rects = match (&filtered_rects, rects_raw) {
+            (Some(v), _) if v.is_empty() => return,
+            (Some(v), _) => Some(v.as_slice()),
+            (None, r) => r,
+        };
         const DEPTH_WRITE: u32 = 0x10;
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
@@ -1550,7 +1602,7 @@ extern "system" fn clear_dsv(
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
         };
     }
     #[cfg(not(windows))]
