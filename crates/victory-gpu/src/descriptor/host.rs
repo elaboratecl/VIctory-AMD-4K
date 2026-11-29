@@ -3601,6 +3601,7 @@ impl HostHeap {
     }
 
     /// Like [`HostHeap::make_null`], skipping per-slot `self.kept` on dynamic slots.
+    #[allow(dead_code)]
     pub(crate) fn make_null_for(&self, list: &crate::host::HostList, index: u32) {
         if self.sampler {
             self.null_sampler(index);

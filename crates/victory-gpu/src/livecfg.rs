@@ -40,9 +40,10 @@ pub(crate) enum Key {
     ExpSkipDraws = 21,
     ExpSkipHeapSync = 22,
     ExpSkipHeapWorker = 23,
+    ExpDirectCbv = 24,
 }
 
-const COUNT: usize = 24;
+const COUNT: usize = 25;
 const BIAS_ZERO: i64 = 1000;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
@@ -151,6 +152,7 @@ fn parse_key(name: &str) -> Option<(Key, bool)> {
         "exp_skip_draws" | "VICTORY_EXP_SKIP_DRAWS" => Some((Key::ExpSkipDraws, false)),
         "exp_skip_heap_sync" | "VICTORY_EXP_SKIP_HEAP_SYNC" => Some((Key::ExpSkipHeapSync, true)),
         "exp_skip_heap_worker" | "VICTORY_EXP_SKIP_HEAP_WORKER" => Some((Key::ExpSkipHeapWorker, true)),
+        "exp_direct_cbv" | "VICTORY_EXP_DIRECT_CBV" => Some((Key::ExpDirectCbv, true)),
         _ => None,
     }
 }

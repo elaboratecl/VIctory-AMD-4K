@@ -517,9 +517,9 @@ pub(crate) struct State {
     /// Per-list bump sub-allocator chunk carved from `HostHeap::dynamic` in
     /// 256-slot blocks: `(title_heap_ptr, host_id, next_slot, remaining)`.
     dyn_chunk: (usize, u64, u32, u32),
-    /// Per-list 256-entry direct-mapped cache for non-UAV `table_entry` calls:
+    /// Per-list 1024-entry direct-mapped cache for non-UAV `table_entry` calls:
     /// `(gen, handle, rec_key, list_epoch, tested_depth, kind, depth_hit)`.
-    direct_ready: Option<Box<[(u64, u64, u64, u64, usize, u8, bool); 256]>>,
+    direct_ready: Option<Box<[(u64, u64, u64, u64, usize, u8, bool); 1024]>>,
     direct_ready_gen: u64,
     /// Per-pipeline-type cached `Set*Root32BitConstants` slots (`(param+1, dwords, values)`),
     /// cleared whenever `host_roots[c]` changes.
@@ -4148,7 +4148,7 @@ impl State {
             _ => 3,
         };
         let ready_gen = self.direct_ready_gen.max(1);
-        let slot_idx = (((handle >> 5) ^ rec_key.rotate_left(17)) as usize) & 255;
+        let slot_idx = (((handle >> 5) ^ rec_key.rotate_left(17)) as usize) & 1023;
         if cache_ok && host.quick_matches(index, rec_key) {
             if let Some(cache) = self.direct_ready.as_deref() {
                 let e = cache[slot_idx];
@@ -4167,10 +4167,15 @@ impl State {
             }
         }
         if let Some(view) = host.mirror(index, handle, true) {
-            TESTED_DEPTH.set((tested.0, false));
-            readable(list, u.kind, &view);
-            let depth_hit = TESTED_DEPTH.get().1;
-            TESTED_DEPTH.set((tested.0, tested.1 || depth_hit));
+            let depth_hit = if matches!(view, View::Constant(..)) {
+                false
+            } else {
+                TESTED_DEPTH.set((tested.0, false));
+                readable(list, u.kind, &view);
+                let hit = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((tested.0, tested.1 || hit));
+                hit
+            };
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4181,7 +4186,7 @@ impl State {
                 let new_epoch = list.epoch();
                 let cache = self
                     .direct_ready
-                    .get_or_insert_with(|| Box::new([(0, 0, 0, 0, 0, 0, false); 256]));
+                    .get_or_insert_with(|| Box::new([(0, 0, 0, 0, 0, 0, false); 1024]));
                 cache[slot_idx] = (ready_gen, handle, rec_key, new_epoch, tested.0, kind_u8, depth_hit);
             }
         }
@@ -4212,16 +4217,34 @@ impl State {
         let mut tt = sample.then(std::time::Instant::now);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let direct_cbv = crate::livecfg::get_bool(crate::livecfg::Key::ExpDirectCbv).unwrap_or(false)
+            && crate::port_cbv::in_place_on();
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+            let needs_snapshot = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => {
+                    if let Some(heap) = self.heap_of(table)
+                        && let Some(host) = heap.host()
+                    {
+                        if group.needs_snapshot(heap, host.count(), table) {
+                            true
+                        } else if !group.has_cbv {
+                            false
+                        } else if !direct_cbv || !group.indexed.is_empty() || heap.samplers() {
+                            true
+                        } else {
+                            // Live `exp_direct_cbv=1`: skip snapshotting into dynamic slots
+                            // when every CBV entry in this table is an in-place Port-5 CBV
+                            // (`shadow.in_place() && raw_ok(offset)`), routing the whole table
+                            // through `plan.direct` (`HostHeap::mirror` + `quick` + `direct_ready`).
+                            !all_cbvs_in_place(table, &group.entries)
+                        }
+                    } else {
+                        group.has_cbv
+                    }
+                }
+                _ => group.has_cbv,
+            };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -5719,6 +5742,49 @@ fn readable_buffer(
             }
         }
     }
+}
+
+/// Returns `true` when every `ResourceType::Cbv` entry in `entries` at `table`
+/// points to an in-place Port-5 constant buffer (`shadow.in_place() && raw_ok(offset)`),
+/// using a 512-slot per-thread direct-mapped cache invalidated by `buffers_removed()`.
+fn all_cbvs_in_place(table: u64, entries: &[UsedResource]) -> bool {
+    thread_local! {
+        static CBV_INPLACE_CACHE: std::cell::RefCell<Box<[(u64, u64, u8); 512]>> =
+            std::cell::RefCell::new(Box::new([(0, 0, 0); 512]));
+    }
+    let buf_gen = crate::shadow::buffers_removed().wrapping_add(1);
+    CBV_INPLACE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for u in entries {
+            if u.kind != ResourceType::Cbv {
+                continue;
+            }
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            // SAFETY: descriptor slot in live title heap.
+            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            if words[0] != crate::descriptor::VIEW_TAG {
+                return false;
+            }
+            let rec_key = (u64::from(words[2]) << 32) | u64::from(words[1]);
+            let slot = ((rec_key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize;
+            let entry = cache[slot];
+            let ok = if entry.0 == buf_gen && entry.1 == rec_key && entry.2 != 0 {
+                entry.2 == 2
+            } else {
+                let is_ok = match crate::descriptor::view_at(words[1], words[2]) {
+                    Some(View::Constant(addr, size)) => crate::shadow::find(addr, u64::from(size))
+                        .is_some_and(|s| s.in_place() && crate::port_cbv::raw_ok(s.offset(addr))),
+                    _ => false,
+                };
+                cache[slot] = (buf_gen, rec_key, if is_ok { 2 } else { 1 });
+                is_ok
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
