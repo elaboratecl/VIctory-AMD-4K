@@ -3370,6 +3370,8 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
+        } else if let Some(null_2d) = null_made(0) {
+            self.put_direct(index, null_2d);
         } else {
             null_view(self.at(index));
             self.put(index);
@@ -3382,6 +3384,8 @@ impl HostHeap {
     pub(crate) fn make_null_for(&self, list: &crate::host::HostList, index: u32) {
         if self.sampler {
             self.null_sampler(index);
+        } else if let Some(null_2d) = null_made(0) {
+            self.put_direct(index, null_2d);
         } else {
             null_view(self.at(index));
             self.put(index);
@@ -3433,8 +3437,12 @@ impl HostHeap {
             && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(null_buf) = null_made(1) {
+                self.put_direct(self.raw + index, null_buf);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -3811,6 +3819,27 @@ impl HostHeap {
         }
     }
 
+    /// Copies a descriptor directly from a non-shader-visible CPU heap (`Nulls`
+    /// or `MirrorCache`) into slot `index` of this shader-visible heap in ONE
+    /// `CopyDescriptorsSimple` call (bypassing the thread-local staging slot).
+    #[inline]
+    fn put_direct(&self, index: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let Some(host) = host() else { return };
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: `from` is a non-shader-visible CPU descriptor slot and `self.cpu(index)` is ours.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                1,
+                self.cpu(index),
+                from,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+
     fn copy_to(&self, to: u32, which: u32) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
@@ -4097,26 +4126,42 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let has_twin = if later {
+            let mirrored = if later {
                 self.keep_ref(index, None);
                 None
             } else {
-                made_view_into(key, &view, self.at(index), self.twin(index), |res| {
+                made_view_direct(self, index, key, &view, |res| {
                     self.keep_ref(index, res);
                 })
             };
-            if has_twin.is_none() {
-                if !later {
-                    self.keep_ref(index, None);
+            match mirrored {
+                Some((has_twin, already_put)) => {
+                    if !already_put {
+                        self.put(index);
+                        self.twin_made(index, has_twin);
+                    } else if has_twin {
+                        if let Some(shown) = self.twins.get(index as usize) {
+                            shown.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else {
+                        self.clear_twin(index);
+                    }
                 }
-                if !self.sampler {
-                    null_for(&view, self.at(index));
+                None => {
+                    if !later {
+                        self.keep_ref(index, None);
+                    }
+                    if !self.sampler {
+                        if let Some(null_slot) = null_slot_for(&view) {
+                            self.put_direct(index, null_slot);
+                        } else {
+                            null_for(&view, self.at(index));
+                            self.put(index);
+                        }
+                    }
+                    self.clear_twin(index);
                 }
             }
-            if has_twin.is_some() || !self.sampler {
-                self.put(index);
-            }
-            self.twin_made(index, has_twin == Some(true));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5851,15 +5896,21 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
-/// Pre-made null descriptors (`0` = 2D texture, `1` = raw buffer) copied with
-/// `CopyDescriptorsSimple` instead of creating through the driver every time
-/// (`VICTORY_NULL_COPY=0` disables).
+/// Pre-made null descriptors copied directly with `CopyDescriptorsSimple`
+/// instead of calling `Create*View` through the driver (`VICTORY_NULL_COPY=0` disables):
+/// - `0`: null 2D texture SRV (`null_view` / `dim 4`)
+/// - `1`: null raw buffer SRV (`null_buffer_view`)
+/// - `2`: null CBV (`View::Constant`)
+/// - `3`: null buffer UAV (`D3D12_UAV_DIMENSION_BUFFER`)
+/// - `4`: null 2D texture UAV (`D3D12_UAV_DIMENSION_TEXTURE2D`)
+/// - `5..=12`: null texture SRVs for dims `2, 3, 5, 6, 7, 8, 9, 10`
 fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    const COUNT: usize = 13;
     struct Nulls {
         _heap: ID3D12DescriptorHeap,
-        at: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
+        at: [D3D12_CPU_DESCRIPTOR_HANDLE; COUNT],
     }
-    // SAFETY: descriptor heaps are free-threaded; both slots are written once
+    // SAFETY: descriptor heaps are free-threaded; all slots are written once
     // during init before any copy reads them.
     unsafe impl Send for Nulls {}
     // SAFETY: as above.
@@ -5877,7 +5928,7 @@ fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                     .device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
+                        NumDescriptors: COUNT as u32,
                         ..Default::default()
                     })
                     .ok()?;
@@ -5886,17 +5937,90 @@ fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
                     as usize;
                 let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                let at = [
-                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start },
-                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step },
-                ];
+                let at: [D3D12_CPU_DESCRIPTOR_HANDLE; COUNT] = std::array::from_fn(|i| {
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start + i * step,
+                    }
+                });
                 null_view_made(at[0]);
                 null_buffer_view_made(at[1]);
+                let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                host.device.CreateConstantBufferView(Some(&cbv), at[2]);
+                let buf_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    ..Default::default()
+                };
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&buf_uav),
+                    at[3],
+                );
+                let tex2d_uav = null_uav_desc(None);
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&tex2d_uav),
+                    at[4],
+                );
+                for (slot, dim) in [(5, 2u32), (6, 3), (7, 5), (8, 6), (9, 7), (10, 8), (11, 9), (12, 10)] {
+                    let mut w = [0u32; 10];
+                    w[1] = dim;
+                    null_like_made(&w, at[slot]);
+                }
                 Some(Nulls { _heap: heap, at })
             }
         })
         .as_ref()
-        .map(|nulls| nulls.at[which])
+        .and_then(|nulls| nulls.at.get(which).copied())
+}
+
+fn null_srv_dim_slot(dim: u32) -> usize {
+    match dim {
+        2 => 5,
+        3 => 6,
+        5 => 7,
+        6 => 8,
+        7 => 9,
+        8 => 10,
+        9 => 11,
+        10 => 12,
+        _ => 0,
+    }
+}
+
+/// Returns a pre-made CPU null descriptor slot matching `view` when available,
+/// allowing direct 1-call `CopyDescriptorsSimple` into shader-visible heaps.
+fn null_slot_for(view: &View) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let which = match view {
+        View::Unordered(r, _, desc) => {
+            if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) {
+                3
+            } else if desc.is_none_or(|d| d[1] == 4 || d[1] == 0) {
+                4
+            } else {
+                return None;
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            if resource[0] == 1 {
+                3
+            } else if desc[1] == 4 || desc[1] == 0 {
+                4
+            } else {
+                return None;
+            }
+        }
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => 1,
+        View::Placed(false, resource, _) if resource[0] == 1 => 1,
+        View::Shader(_, Some(desc)) => null_srv_dim_slot(desc[1]),
+        View::Placed(false, _, desc) => null_srv_dim_slot(desc[1]),
+        View::Constant(..) => 2,
+        _ => 0,
+    };
+    null_made(which)
 }
 
 fn null_copied(which: usize, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
@@ -5943,9 +6067,15 @@ fn null_buffer_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A texture view that reads zeros with the dimension (and mip and array
 /// counts) of the title's description `words`; 2D if it names none.
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !null_copied(null_srv_dim_slot(words[1]), at) {
+        null_like_made(words, at);
+    }
+}
+
+fn null_like_made(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
-        return null_view(at);
+        return null_view_made(at);
     }
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
@@ -7545,55 +7675,46 @@ fn mirror_cache_on() -> bool {
     crate::toggled!("VICTORY_MIRROR_CACHE")
 }
 
-/// [`make_twinned`] for a title slot made from record `key`, copying from this
-/// thread's [`MirrorCache`] when `shadow::copies_stamp()` is unchanged and
-/// invoking `keep` with a borrowed `&ID3D12Resource` (zero `AddRef`/`Release`
-/// on cache hits). Returns `Some(has_twin)` when a view was written.
-fn made_view_into(
+/// [`make_twinned`] for a title slot made from record `key`, copying directly
+/// from this thread's non-shader-visible [`MirrorCache`] into `heap`'s shader-visible
+/// slot (1 `CopyDescriptorsSimple` instead of 2 via `staged`, zero `AddRef`/`Release`
+/// on cache hits). Returns `Some((has_twin, already_put))`.
+fn made_view_direct(
+    heap: &HostHeap,
+    index: u32,
     key: u64,
     view: &View,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     keep: impl FnOnce(Option<&ID3D12Resource>),
-) -> Option<bool> {
+) -> Option<(bool, bool)> {
     if !mirror_cache_on()
         || !view.is_buffer()
         || matches!(view, View::Constant(..) | View::Placed(..))
     {
-        let kept = make_twinned(view, at, twin)?;
+        let kept = make_twinned(view, heap.at(index), heap.twin(index))?;
         keep(kept.as_ref());
-        return Some(twinned(view));
+        return Some((twinned(view), false));
     }
     let stamp = crate::shadow::copies_stamp();
-    let host = host()?;
-    let copy = |from: D3D12_CPU_DESCRIPTOR_HANDLE, to: D3D12_CPU_DESCRIPTOR_HANDLE| {
-        // SAFETY: CPU-only MirrorCache slot copied into our host descriptor heap.
-        unsafe {
-            host.device
-                .CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        }
-    };
+    let has_twin_slot = index < heap.twins.len() as u32;
     MIRROR_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.is_none() {
             *cache = MirrorCache::new();
         }
         let Some(cache) = cache.as_mut() else {
-            let kept = make_twinned(view, at, twin)?;
+            let kept = make_twinned(view, heap.at(index), heap.twin(index))?;
             keep(kept.as_ref());
-            return Some(twinned(view));
+            return Some((twinned(view), false));
         };
         if let Some((place, has_twin, made_at, kept)) = cache.made.get(&key)
             && *made_at == stamp
         {
-            copy(cache.slot(*place), at);
-            if *has_twin
-                && let Some(twin) = twin
-            {
-                copy(cache.slot(*place + 1), twin);
+            heap.put_direct(index, cache.slot(*place));
+            if *has_twin && has_twin_slot {
+                heap.put_direct(heap.raw + index, cache.slot(*place + 1));
             }
             keep(kept.as_ref());
-            return Some(*has_twin);
+            return Some((*has_twin, true));
         }
         let frame = crate::frame::current();
         if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS
@@ -7611,14 +7732,12 @@ fn made_view_into(
             .map_or(2 * cache.made.len() as u32, |e| e.0);
         let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
         let has_twin = twinned(view);
-        copy(cache.slot(place), at);
-        if has_twin
-            && let Some(twin) = twin
-        {
-            copy(cache.slot(place + 1), twin);
+        heap.put_direct(index, cache.slot(place));
+        if has_twin && has_twin_slot {
+            heap.put_direct(heap.raw + index, cache.slot(place + 1));
         }
         keep(kept.as_ref());
         cache.made.insert(key, (place, has_twin, stamp, kept));
-        Some(has_twin)
+        Some((has_twin, true))
     })
 }

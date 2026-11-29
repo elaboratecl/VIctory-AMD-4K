@@ -1226,8 +1226,10 @@ fn skip_view(first: usize, last: usize) -> bool {
 /// unmapped, or freed, invalidating [`RES_CACHE`].
 static RES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Cached private/mapped reservation spans (`base_page -> (end_page, private)`)
-/// queried via `QueryVirtualMemoryInformation` inside [`ask_by_reservation`].
+/// Cached reservation spans (`base_page -> (end_page, watched)`), populated via
+/// `QueryVirtualMemoryInformation` inside [`ask_by_reservation`]. A private
+/// reservation without `MEM_WRITE_WATCH` that fails a single-piece `GetWriteWatch`
+/// is flipped to `watched = false` instead of wiping the whole cache.
 static RES_CACHE: Mutex<(u64, BTreeMap<usize, (usize, bool)>)> = Mutex::new((0, BTreeMap::new()));
 
 /// The reservation holding page `page`: `(base_page, end_page, private)`.
@@ -1263,17 +1265,17 @@ fn reservation_of(page: usize) -> Option<(usize, usize, bool)> {
 fn cached_reservation_of(
     cache: &mut BTreeMap<usize, (usize, bool)>,
     page: usize,
-) -> Option<(usize, bool)> {
-    if let Some((_, &(end, private))) = cache.range(..=page).next_back()
+) -> Option<(usize, usize, bool)> {
+    if let Some((&base, &(end, watched))) = cache.range(..=page).next_back()
         && page < end
     {
-        return Some((end, private));
+        return Some((base, end, watched));
     }
     let (base, end, private) = reservation_of(page)?;
     if end > base {
         cache.insert(base, (end, private));
     }
-    Some((end, private))
+    Some((base, end, private))
 }
 
 /// Whether `next` (pages) is asked in one call with the group `[first, last)`:
@@ -1284,9 +1286,10 @@ fn joins_in(first: usize, last: usize, next: (usize, usize), max_span: usize) ->
         && next.0.saturating_sub(last) <= AHEAD_GAP.max((last - first).min(next.1 - next.0))
 }
 
-/// [`ask_once`] grouped per private reservation so no `GetWriteWatch` call crosses
-/// a reservation boundary or asks mapped/view memory, executed in parallel via
-/// [`spread_each`]. Only requested ranges (not gaps) stand as answered in `Ahead`.
+/// [`ask_once`] grouped per private write-watched reservation so no
+/// `GetWriteWatch` call crosses a reservation boundary or asks mapped/view
+/// memory, executed in parallel via [`spread_each`]. Only requested ranges
+/// (not gaps) stand as answered in `Ahead`.
 fn ask_by_reservation(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -1302,27 +1305,28 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
     let do_spread = spread();
     let max_span = if do_spread { ask_split_pages() } else { AHEAD_MAX };
     enum ResJob {
-        Group(std::ops::Range<usize>, usize, usize),
+        /// `(piece_range, first, last, res_base)`
+        Group(std::ops::Range<usize>, usize, usize, usize),
         Chunk(usize, usize, usize),
     }
     let mut jobs: Vec<ResJob> = Vec::new();
     let mut split_singles: Vec<(usize, usize)> = Vec::new();
+    let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
     {
-        let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
         let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if cache.0 != res_gen {
             cache.1.clear();
             cache.0 = res_gen;
         }
-        let mut reservation: Option<(usize, bool)> = None;
+        let mut reservation: Option<(usize, usize, bool)> = None;
         let mut i = 0;
         while i < pieces.len() {
             let (first, end) = pieces[i];
-            if reservation.is_none_or(|(limit, _)| first >= limit) {
+            if reservation.is_none_or(|(_, limit, _)| first >= limit) {
                 reservation = cached_reservation_of(&mut cache.1, first);
             }
             // Unknown reservation: ask the piece alone, as `writes` would.
-            let (limit, private) = reservation.unwrap_or((end, true));
+            let (res_base, limit, watched) = reservation.unwrap_or((usize::MAX, end, true));
             let mut last = end;
             let mut k = i + 1;
             while k < pieces.len() {
@@ -1333,7 +1337,7 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                 last = last.max(next.1);
                 k += 1;
             }
-            if private {
+            if watched {
                 if k - i == 1 && do_spread && last - first > max_span {
                     let sidx = split_singles.len();
                     split_singles.push((first, last));
@@ -1344,18 +1348,19 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                         at = next;
                     }
                 } else {
-                    jobs.push(ResJob::Group(i..k, first, last));
+                    jobs.push(ResJob::Group(i..k, first, last, res_base));
                 }
             }
             i = k;
         }
     }
     enum ResOut {
-        Group(Option<(Vec<(usize, usize)>, Vec<(usize, u16)>)>),
+        /// `(asked_spans, written_pages, non_watched_res_base)`
+        Group(Vec<(usize, usize)>, Vec<(usize, u16)>, Option<usize>),
         Chunk(usize, Option<Vec<(usize, u16)>>),
     }
     let answers = spread_each(jobs.len(), |r| match &jobs[r] {
-        ResJob::Group(range, first, last) => {
+        ResJob::Group(range, first, last, res_base) => {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
             let found = kernel_written(*first, *last);
@@ -1378,9 +1383,27 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                 if let Some(h) = held {
                     asked.push(h);
                 }
-                ResOut::Group(Some((asked, pages)))
+                ResOut::Group(asked, pages, None)
+            } else if range.len() == 1 {
+                // Single piece in a private reservation refused by GetWriteWatch:
+                // mark only this reservation non-watched so we stop asking it.
+                let mark = (*res_base != usize::MAX).then_some(*res_base);
+                ResOut::Group(Vec::new(), Vec::new(), mark)
             } else {
-                ResOut::Group(None)
+                // Multi-piece group failed (e.g. uncommitted gap hole): fall back
+                // per piece without wiping RES_CACHE.
+                let mut asked = Vec::new();
+                let mut pages = Vec::new();
+                let mut any_ok = false;
+                for &(a, b) in &pieces[range.clone()] {
+                    if let Some(p) = kernel_written(a, b) {
+                        any_ok = true;
+                        asked.push((a, b));
+                        pages.extend(p);
+                    }
+                }
+                let mark = (!any_ok && *res_base != usize::MAX).then_some(*res_base);
+                ResOut::Group(asked, pages, mark)
             }
         }
         &ResJob::Chunk(sidx, first, last) => {
@@ -1396,15 +1419,15 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
     let mut written = Vec::new();
     let mut split_ok = vec![true; split_singles.len()];
     let mut split_pages: Vec<Vec<(usize, u16)>> = vec![Vec::new(); split_singles.len()];
-    let mut any_refused = false;
+    let mut non_watched: Vec<usize> = Vec::new();
     for ans in answers {
         match ans {
-            ResOut::Group(Some((a, w))) => {
+            ResOut::Group(a, w, mark) => {
                 ahead.extend(a);
                 written.extend(w);
-            }
-            ResOut::Group(None) => {
-                any_refused = true;
+                if let Some(base) = mark {
+                    non_watched.push(base);
+                }
             }
             ResOut::Chunk(sidx, Some(pages)) => {
                 if split_ok[sidx] {
@@ -1413,12 +1436,18 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
             }
             ResOut::Chunk(sidx, None) => {
                 split_ok[sidx] = false;
-                any_refused = true;
             }
         }
     }
-    if any_refused {
-        RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    if !non_watched.is_empty() {
+        let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 == res_gen {
+            for base in non_watched {
+                if let Some(entry) = cache.1.get_mut(&base) {
+                    entry.1 = false;
+                }
+            }
+        }
     }
     for (sidx, &(first, last)) in split_singles.iter().enumerate() {
         if split_ok[sidx] {
