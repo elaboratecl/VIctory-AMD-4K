@@ -7078,6 +7078,86 @@ impl Host {
         let mut phase_t = std::time::Instant::now();
         let was_working = working(true);
         submitting(1, runs.len());
+        // Experimental livecfg switch (`exp_skip_submit = 1|2` in victory_live.cfg)
+        // to measure the true FPS ceiling when submit-side buffer refresh work is cut:
+        //   1 = skip ask + stale + front + steps + card_before + heaps_sync (keep prel + exec + fences/writes)
+        //   2 = also skip preludes (keep exec + fences/writes only)
+        let exp_skip = if late {
+            crate::livecfg::get_u64(crate::livecfg::Key::ExpSkipSubmit).unwrap_or(0)
+        } else {
+            0
+        };
+        if exp_skip > 0 {
+            static LAST_EXP_POLL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = now_ms();
+            let last = LAST_EXP_POLL.load(Ordering::Relaxed);
+            if now >= last.saturating_add(1000)
+                && LAST_EXP_POLL
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                crate::livecfg::poll();
+            }
+            let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len() + 2);
+            let mut prelude_plans: Vec<PreludePlan> = Vec::new();
+            let mut prelude_us = 0u64;
+            for list in runs {
+                if list.is_poisoned() {
+                    continue;
+                }
+                if exp_skip == 1 {
+                    let t1 = std::time::Instant::now();
+                    if let Some(plan) = list.plan_prelude(lists.len(), this_submission) {
+                        lists.push(None);
+                        prelude_plans.push(plan);
+                    }
+                    prelude_us += t1.elapsed().as_micros() as u64;
+                }
+                lists.push(list.list.cast().ok());
+            }
+            if !prelude_plans.is_empty() {
+                let t_rec = std::time::Instant::now();
+                for plan in &prelude_plans {
+                    // SAFETY: `runs` outlives this loop.
+                    let list = unsafe { &*(plan.list_ptr as *const HostList) };
+                    lists[plan.slot] = list.record_prelude(plan);
+                }
+                prelude_us += t_rec.elapsed().as_micros() as u64;
+            }
+            SUBMIT_PHASES_US[7].fetch_add(prelude_us, Ordering::Relaxed);
+            let exec_t = std::time::Instant::now();
+            *submitted += 1;
+            if let Some([front, behind]) = self.span_lists(runs.len() as u32) {
+                lists.insert(0, Some(front));
+                lists.push(Some(behind));
+            }
+            // SAFETY: closed lists; the fence is ours.
+            let signalled = unsafe {
+                self.queue.ExecuteCommandLists(&lists);
+                self.queue.Signal(&self.fence, *submitted)
+            };
+            SUBMIT_PHASES_US[11].fetch_add(exec_t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            awake::sent(&self.device);
+            self.card_sent();
+            if let Err(e) = signalled {
+                fail(format_args!("exp_skip_submit could not signal ({e})"));
+            }
+            let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            submitting(0, 0);
+            working(was_working);
+            return Some((
+                submitted,
+                Sent {
+                    number: this_submission,
+                    card: None,
+                    back: Vec::new(),
+                    own: None,
+                    texture_back_ranges: Vec::new(),
+                    writes,
+                },
+            ));
+        }
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]

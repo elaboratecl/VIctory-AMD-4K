@@ -36,9 +36,10 @@ pub(crate) enum Key {
     CardSteps = 17,
     AmbientFloor = 18,
     GpuProfile = 19,
+    ExpSkipSubmit = 20,
 }
 
-const COUNT: usize = 20;
+const COUNT: usize = 21;
 const BIAS_ZERO: i64 = 1000;
 
 static VALUES: [AtomicU64; COUNT] = [const { AtomicU64::new(UNSET) }; COUNT];
@@ -143,6 +144,7 @@ fn parse_key(name: &str) -> Option<(Key, bool)> {
         "fetch_check" | "VICTORY_FETCH_CHECK" => Some((Key::FetchCheck, true)),
         "card_steps" | "VICTORY_CARD_STEPS" => Some((Key::CardSteps, false)),
         "gpu_profile" | "VICTORY_GPU_PROFILE" => Some((Key::GpuProfile, false)),
+        "exp_skip_submit" | "VICTORY_EXP_SKIP_SUBMIT" => Some((Key::ExpSkipSubmit, false)),
         _ => None,
     }
 }

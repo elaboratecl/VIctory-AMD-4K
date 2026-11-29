@@ -7812,17 +7812,17 @@ pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
 }
 
-/// Per-thread cache of mirrored SRV/UAV views (both buffer and texture objects,
-/// up to 32,768 views + twins) in a non-shader-visible CPU descriptor heap
-/// (`VICTORY_MIRROR_CACHE=0` disables). Rotates every 240 frames (or when full)
-/// and retires old resources onto the background `victory-bury` reaper.
+/// Per-thread cache of mirrored buffer views (up to 32,768 views + twins) in a
+/// non-shader-visible CPU descriptor heap (`VICTORY_MIRROR_CACHE=0` disables).
+/// Rotates every 240 frames (or when full) and retires old resources onto the
+/// background `victory-bury` reaper.
 struct MirrorCache {
     heap: ID3D12DescriptorHeap,
     start: usize,
     step: usize,
     made: std::collections::HashMap<
         u64,
-        (u32, bool, u64, u64, Kept),
+        (u32, bool, u64, Kept),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     begun: u64,
@@ -7830,7 +7830,7 @@ struct MirrorCache {
 
 impl MirrorCache {
     const SLOTS: u32 = 65536;
-    const FRAMES: u64 = 240;
+    const FRAMES: u64 = 60;
 
     fn new() -> Option<Self> {
         let host = host()?;
@@ -7878,10 +7878,8 @@ fn mirror_cache_on() -> bool {
 
 /// [`make_twinned`] for a title slot made from record `key`, copying directly
 /// from this thread's non-shader-visible [`MirrorCache`] into `heap`'s shader-visible
-/// slot (1 `CopyDescriptorsSimple` instead of 2 via `staged`, zero `AddRef`/`Release`,
-/// and zero `CreateShaderResourceView`/`GetDesc`/`RESOURCES` locks on cache hits for
-/// both buffer and texture `View::Shader`/`View::Unordered` records).
-/// Returns `Some((has_twin, already_put))`.
+/// slot (1 `CopyDescriptorsSimple` instead of 2 via `staged`, zero `AddRef`/`Release`
+/// on cache hits). Returns `Some((has_twin, already_put))`.
 fn made_view_direct(
     heap: &HostHeap,
     index: u32,
@@ -7890,15 +7888,14 @@ fn made_view_direct(
     keep: impl FnOnce(Option<&ID3D12Resource>),
 ) -> Option<(bool, bool)> {
     if !mirror_cache_on()
-        || heap.sampler
-        || !matches!(view, View::Shader(..) | View::Unordered(..))
+        || !view.is_buffer()
+        || matches!(view, View::Constant(..) | View::Placed(..))
     {
         let kept = make_twinned(view, heap.at(index), heap.twin(index))?;
         keep(kept.as_ref());
         return Some((twinned(view), false));
     }
     let removed = crate::shadow::buffers_removed();
-    let tex_epoch = TEXTURE_VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let has_twin_slot = index < heap.twins.len() as u32;
     MIRROR_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -7910,9 +7907,8 @@ fn made_view_direct(
             keep(kept.as_ref());
             return Some((twinned(view), false));
         };
-        if let Some((place, has_twin, made_at, made_tex, kept)) = cache.made.get(&key)
+        if let Some((place, has_twin, made_at, kept)) = cache.made.get(&key)
             && *made_at == removed
-            && *made_tex == tex_epoch
         {
             heap.put_direct(index, cache.slot(*place));
             if *has_twin && has_twin_slot {
@@ -7945,11 +7941,7 @@ fn made_view_direct(
         }
         keep(kept.as_ref());
         if !is_exact {
-            if let Some(prev) = cache.made.insert(key, (place, has_twin, removed, tex_epoch, kept))
-                && let Some(old_res) = prev.4
-            {
-                crate::host::retire(old_res);
-            }
+            cache.made.insert(key, (place, has_twin, removed, kept));
         }
         Some((has_twin, true))
     })
