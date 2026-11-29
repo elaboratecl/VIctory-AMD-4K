@@ -1031,6 +1031,11 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// the newest signal and notes the moment the card reached it with nothing
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Breakdown of `title_idle` (`idle - behind`) by `victory-submit`'s `LANE_STATE`
+/// at the moment the GPU queue ran dry: `[0=lane_empty, 1=wait_fence, 2=wait_value, 3=wait_folded, 4=lane_active_outside_submit]`.
+static CARD_IDLE_BY_LANE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Microseconds `victory-submit` spent inside `land()` (list resets) outside `working(true)`.
+static LAND_SUBMIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1065,8 +1070,8 @@ fn stood(since: std::time::Instant) {
 struct CardClock {
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
-    /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    /// them, `(since, worked_then, lane_state_then)`.
+    state: Mutex<(u64, Option<(std::time::Instant, u64, u8)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -1100,7 +1105,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+            state.1 = Some((std::time::Instant::now(), worked(), crate::queue::lane_state()));
         }
     }
 }
@@ -1109,12 +1114,23 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let [l_empty, l_fence, l_val, l_fold, l_act] =
+        [0, 1, 2, 3, 4].map(|i| CARD_IDLE_BY_LANE[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let land_ms = LAND_SUBMIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let present_ms = crate::queue::take_present_us() as f64 / 1000.0 / frames;
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    tracing::info!(
+        "gpu_idle attribution per frame (title_idle={:.1} ms): lane_empty={l_empty:.1} ms, lane_wait_fence={l_fence:.1} ms, \
+         lane_wait_value={l_val:.1} ms, lane_folded={l_fold:.1} ms, lane_active_non_submit={l_act:.1} ms \
+         (submit-thread land={land_ms:.2} ms, present={present_ms:.2} ms)",
+        (idle - behind).max(0.0)
+    );
+    crate::fence::line(frames);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1637,6 +1653,9 @@ pub(crate) struct HostList {
     /// True while the underlying `ID3D12GraphicsCommandList` is closed (guards
     /// against duplicate title `Close()` calls returning `E_INVALIDARG`).
     closed: std::sync::atomic::AtomicBool,
+    /// True if `Close()` or `Reset()` permanently failed on this D3D12 command list;
+    /// submission skips it and recycle/reset drops it and substitutes a fresh list.
+    poisoned: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4240,10 +4259,10 @@ fn late_helper() {
             }
         };
         let Some(target) = target else {
-            let mut helping = crate::timeline::span("helper: landed lists reset and given back");
-            land();
-            helping.next("helper: looking at what queues hold");
+            let mut helping = crate::timeline::span("helper: looking at what queues hold");
             crate::queue::release_held(false);
+            helping.next("helper: landed lists reset and given back");
+            land();
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -5243,6 +5262,7 @@ impl Host {
                 refresh_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_clobbered: std::sync::atomic::AtomicBool::new(false),
                 closed: std::sync::atomic::AtomicBool::new(false),
+                poisoned: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5291,9 +5311,13 @@ impl Host {
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
-        if let Some((since, worked_then)) = state.1.take() {
-            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-            CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+        if let Some((since, worked_then, lane_state)) = state.1.take() {
+            let idle_us = since.elapsed().as_micros() as u64;
+            let behind_us = worked().saturating_sub(worked_then);
+            let rest_us = idle_us.saturating_sub(behind_us);
+            CARD_CLOCK_US[0].fetch_add(idle_us, Ordering::Relaxed);
+            CARD_CLOCK_US[1].fetch_add(behind_us, Ordering::Relaxed);
+            CARD_IDLE_BY_LANE[(lane_state as usize).min(4)].fetch_add(rest_us, Ordering::Relaxed);
         }
         drop(state);
         clock.sent.notify_one();
@@ -6386,6 +6410,12 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             bury(last);
         }
+        // Wake `victory-submit` immediately after bottom-of-pipe writes and fence
+        // signals are visible — do not wait for `log_messages()`, `line()` lock,
+        // `late_helper` wakeup, or `land()` D3D12 list resets.
+        if crate::queue::line_on() {
+            crate::queue::line_moved();
+        }
         stage.next("landing: the rest");
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
@@ -6683,7 +6713,9 @@ impl Host {
             return;
         }
         let _landing = crate::timeline::span("landed lists reset and given back");
+        let land_t = std::time::Instant::now();
         land();
+        LAND_SUBMIT_US.fetch_add(land_t.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -7200,6 +7232,9 @@ impl Host {
             }
             steps_us += t0.elapsed().as_micros() as u64;
             firsts.push(lists.len());
+            if list.is_poisoned() {
+                continue;
+            }
             let t1 = std::time::Instant::now();
             if let Some(plan) = list.plan_prelude(lists.len(), this_submission) {
                 if !plan.exact_syncs.is_empty() && run > 0 {
@@ -8065,7 +8100,16 @@ impl HostList {
         times
     }
 
+    #[inline]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
     pub(crate) fn close(&self) {
+        if self.is_poisoned() {
+            self.closed.store(true, Ordering::Release);
+            return;
+        }
         if self.closed.swap(true, Ordering::AcqRel) {
             static DOUBLE_CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = DOUBLE_CLOSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -8101,6 +8145,8 @@ impl HostList {
             }
             self.prof_resolved.store(prof_n, Ordering::Release);
         }
+        let last_gb = self.list.last_global();
+        let held_before = self.list.held_counts();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             let (copies, uploads, kept, backs) = {
@@ -8117,30 +8163,58 @@ impl HostList {
                 backs,
                 states,
                 twins,
-                "a host command list did not close; resetting to an empty closed list instead of crashing"
+                held_legacy = held_before.0,
+                held_global = held_before.1,
+                last_gb = ?last_gb.map(|v| format!("{v:#x}")),
+                "a host command list did not close; attempting fresh-allocator recovery"
             );
-            // Recover by resetting the poisoned command list to a valid closed empty list
-            // so a single invalid D3D12X command (e.g. pause-menu edge case) does not kill the session.
+            // Discard any queued work/barriers on this list so recovery never re-emits them.
+            self.list.clear_held();
             self.deferred().clear_keep_cap();
             self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            let recovered = {
-                let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: list failed to close and has never been submitted; reset to a clean closed state.
+            // Try resetting onto a brand-new allocator (old allocator cannot Reset while
+            // a failed-Close list is still bound to it). Never call `fail(...)` — if
+            // D3D12Core permanently bricked this COM list, mark it poisoned so submit()
+            // skips it and recycle/reset drops it and substitutes a fresh HostList.
+            let recovered = host().and_then(|h| {
+                let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: plain allocator creation and raw Reset/Close without flushing `Rec`.
                 unsafe {
-                    allocator
-                        .0
-                        .Reset()
-                        .and_then(|()| self.list.Reset(&allocator.0, None))
-                        .and_then(|()| self.list.Close())
+                    let fresh: ID3D12CommandAllocator = h
+                        .device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                        .ok()?;
+                    match self.list.raw().Reset(&fresh, None).and_then(|()| self.list.raw().Close()) {
+                        Ok(()) => {
+                            *allocator = (fresh, now_ms());
+                            Some(Ok(()))
+                        }
+                        Err(re) => Some(Err(re)),
+                    }
                 }
-            };
-            if let Err(re) = recovered {
-                fail(format_args!(
-                    "a host command list did not close ({e}) and recovery failed ({re}) (copies={copies} uploads={uploads} kept={kept} backs={backs} states={states} twins={twins})"
-                ));
+            });
+            match recovered {
+                Some(Ok(())) => {
+                    tracing::warn!("recovered failed-Close host command list via fresh allocator");
+                }
+                Some(Err(re)) => {
+                    self.poisoned.store(true, Ordering::Release);
+                    tracing::error!(
+                        error = %e,
+                        recovery_error = %re,
+                        "host command list could not be reset after Close() failure; marking poisoned and skipping instead of crashing"
+                    );
+                }
+                None => {
+                    self.poisoned.store(true, Ordering::Release);
+                    tracing::error!(
+                        error = %e,
+                        "could not allocate fresh allocator for Close() recovery; marking poisoned and skipping instead of crashing"
+                    );
+                }
             }
         }
     }
@@ -8233,16 +8307,25 @@ impl HostList {
             }
         }
         self.give_prelude();
+        self.list.clear_held();
+        if self.is_poisoned() {
+            return;
+        }
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
         let (allocator, made) = &mut *allocator;
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
         // SAFETY: the list is not executing; a fresh allocator is new and empty.
         let reset = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() })
-                .and_then(|()| self.list.Reset(&*allocator, None))
+                .and_then(|()| self.list.raw().Reset(&*allocator, None))
         };
         if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
+            self.poisoned.store(true, Ordering::Release);
+            tracing::error!(
+                error = %e,
+                "a host command list did not reset; marking poisoned instead of crashing"
+            );
+            return;
         }
         self.closed.store(false, Ordering::Release);
         #[cfg(feature = "diagnostics")]

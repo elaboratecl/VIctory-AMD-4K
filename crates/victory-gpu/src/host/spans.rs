@@ -32,15 +32,18 @@ pub(super) struct Spans {
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
 unsafe impl Send for Spans {}
 
-/// What the stamps read so far add up to.
+/// Sums of GPU idle gaps across submissions (`CardClock`).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Sums {
     /// Submissions, ticks the card worked on them, ticks between them.
     count: u64,
     busy: u64,
     between: u64,
-    /// Ticks of the longest one, and the last one's end.
+    /// Ticks of the longest submission, the longest single idle gap, and the last one's end.
     longest: u64,
+    max_idle: u64,
+    gaps_1ms: u64,
+    gaps_5ms: u64,
     last: u64,
 }
 
@@ -48,14 +51,27 @@ impl Sums {
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
     /// part before that end is the last one's.
-    fn add(&mut self, start: u64, end: u64) {
+    fn add(&mut self, start: u64, end: u64, ticks_per_ms: f64) {
         if start == 0 || end < start {
             return;
         }
         let start = start.max(self.last);
         let took = end.saturating_sub(start);
         if self.last != 0 {
-            self.between += start - self.last;
+            let gap = start - self.last;
+            self.between += gap;
+            if gap > self.max_idle {
+                self.max_idle = gap;
+            }
+            if ticks_per_ms > 0.0 {
+                let t1 = ticks_per_ms as u64;
+                if gap >= t1 {
+                    self.gaps_1ms += 1;
+                    if gap >= t1 * 5 {
+                        self.gaps_5ms += 1;
+                    }
+                }
+            }
         }
         self.count += 1;
         self.busy += took;
@@ -98,7 +114,8 @@ impl Host {
             at.add(1).write_volatile(0);
             read
         };
-        spans.sums.add(start, end);
+        let tpm = spans.ticks_per_ms;
+        spans.sums.add(start, end, tpm);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -204,11 +221,14 @@ pub(super) fn line(frames: f64) {
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
+        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms (max_gap {:.1} ms, gaps>=1ms {:.1}, >=5ms {:.1})",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms
+        s.longest as f64 / spans.ticks_per_ms,
+        s.max_idle as f64 / spans.ticks_per_ms,
+        s.gaps_1ms as f64 / frames,
+        s.gaps_5ms as f64 / frames
     );
 }
 
@@ -219,16 +239,16 @@ mod tests {
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {
         let mut s = Sums::default();
-        s.add(100, 150);
-        s.add(140, 200); // began before the last one ended
-        s.add(260, 270);
+        s.add(100, 150, 10.0);
+        s.add(140, 200, 10.0); // began before the last one ended
+        s.add(260, 270, 10.0);
         assert_eq!((s.count, s.busy, s.between, s.longest, s.last), (3, 110, 60, 50, 270));
         // Never written, or nonsense: nothing.
-        s.add(0, 0);
-        s.add(300, 290);
+        s.add(0, 0, 10.0);
+        s.add(300, 290, 10.0);
         assert_eq!(s.count, 3);
         // Whole inside the last one.
-        s.add(265, 268);
+        s.add(265, 268, 10.0);
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
     }
 }

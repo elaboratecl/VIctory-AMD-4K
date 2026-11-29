@@ -472,6 +472,18 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// Snapshot of `behind::LANE_STATE` for `CardClock` idle attribution.
+#[cfg(windows)]
+pub(crate) fn lane_state() -> u8 {
+    if behind::on() { behind::lane_state() } else { 0 }
+}
+
+/// Microseconds `victory-submit` spent inside `Job::Present` since last frame-rate line.
+#[cfg(windows)]
+pub(crate) fn take_present_us() -> u64 {
+    if behind::on() { behind::take_present_us() } else { 0 }
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

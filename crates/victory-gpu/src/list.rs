@@ -356,7 +356,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !ran.contains(&i) || host.is_poisoned() {
             continue;
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= cap {
@@ -366,6 +366,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay (or refresh under VICTORY_ALLOCATOR_TRIM=1).
         host.reset();
+        if host.is_poisoned() {
+            continue;
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < cap && idle.1 + bytes <= IDLE_MOST.1 {
@@ -778,6 +781,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.host.as_ref().is_some_and(|h| h.is_poisoned()) {
+            list.host = fresh_list();
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(pipeline);
+            crate::pipeline::bound(pipeline);
+            return S_OK;
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -2590,11 +2602,95 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
             sa |= D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
             aa |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
         }
-        BarrierPlan::EnhancedGlobal {
-            sync_before: sb,
-            sync_after: sa,
-            access_before: ab,
-            access_after: aa,
+        // Verify every D3D12 Enhanced Global Barrier access bit is legal for its
+        // paired sync scope; an incompatible Xbox barrier mask causes D3D12Core to
+        // fail Close() with E_INVALIDARG (0x80070057) (e.g. pause-menu postfx).
+        let sync_access_compatible = |sync: u32, access: u32| -> bool {
+            let all = D3D12_BARRIER_SYNC_ALL.0 as u32;
+            if (sync & all) != 0 {
+                return true;
+            }
+            let draw = D3D12_BARRIER_SYNC_DRAW.0 as u32;
+            let all_shading = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+            let non_pixel = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+            let vs = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
+            let ps = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+            let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+            let rt_sync = D3D12_BARRIER_SYNC_RAYTRACING.0 as u32;
+            let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+            let resolve = D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
+            let rtv = D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32;
+            let dsv = D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32;
+            let idx = D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32;
+            let ind = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
+            let clear_uav = D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
+
+            let mut allowed = 0u32;
+            if (sync & (draw | vs | non_pixel | all_shading)) != 0 {
+                allowed |= (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0) as u32;
+            }
+            if (sync & (draw | idx)) != 0 {
+                allowed |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32;
+            }
+            if (sync & (draw | ps | all_shading)) != 0 {
+                allowed |= (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
+            }
+            if (sync & (cs | rt_sync | non_pixel | all_shading)) != 0 {
+                allowed |= (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0) as u32;
+            }
+            if (sync & clear_uav) != 0 {
+                allowed |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+            }
+            if (sync & (draw | rtv)) != 0 {
+                allowed |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+            }
+            if (sync & (draw | dsv)) != 0 {
+                allowed |= (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0) as u32;
+            }
+            if (sync & copy) != 0 {
+                allowed |= (D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_COPY_DEST.0) as u32;
+            }
+            if (sync & resolve) != 0 {
+                allowed |= (D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0) as u32;
+            }
+            if (sync & (draw | ind)) != 0 {
+                allowed |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+            }
+            (access & !allowed) == 0
+        };
+        if sync_access_compatible(sb, ab) && sync_access_compatible(sa, aa) {
+            BarrierPlan::EnhancedGlobal {
+                sync_before: sb,
+                sync_after: sa,
+                access_before: ab,
+                access_after: aa,
+            }
+        } else {
+            static BAD_EB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = BAD_EB.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 {
+                tracing::warn!(
+                    count = n,
+                    sb = format_args!("{sb:#x}"),
+                    sa = format_args!("{sa:#x}"),
+                    ab = format_args!("{ab:#x}"),
+                    aa = format_args!("{aa:#x}"),
+                    "incompatible Enhanced Global Barrier sync/access pair downgraded to LegacyUav"
+                );
+            }
+            BarrierPlan::LegacyUav
         }
     } else {
         BarrierPlan::LegacyUav

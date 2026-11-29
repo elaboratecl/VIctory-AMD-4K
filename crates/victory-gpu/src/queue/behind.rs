@@ -45,11 +45,26 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::This;
+
+/// Live snapshot of what `victory-submit` (`LANE`) is doing right now, read
+/// lock-free by `CardClock` when the GPU queue runs dry:
+/// 0 = empty/sleeping, 1 = blocked on `Job::Wait` (fence), 2 = blocked on
+/// `Job::Value` (mem), 3 = blocked on `Job::Lists` (folded), 4 = active in `step`/`go`.
+static LANE_STATE: AtomicU8 = AtomicU8::new(0);
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn lane_state() -> u8 {
+    LANE_STATE.load(Relaxed)
+}
+
+pub(super) fn take_present_us() -> u64 {
+    PRESENT_US.swap(0, Relaxed)
+}
 
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
@@ -57,6 +72,10 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// Category of a blocking head for `LANE_STATE` telemetry (`1=fence`, `2=value`, `3=folded`).
+    fn wait_kind(&self) -> u8 {
+        1
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -270,8 +289,11 @@ impl<W: Work> Lane<W> {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        LANE_STATE.store(0, Relaxed);
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
+                        let kind = state.items.front().map_or(1, |e| e.what.wait_kind());
+                        LANE_STATE.store(kind, Relaxed);
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
@@ -282,6 +304,7 @@ impl<W: Work> Lane<W> {
                         }
                     }
                 }
+                LANE_STATE.store(4, Relaxed);
                 (state.asked, state.next)
             };
             self.look(limit);
@@ -486,6 +509,15 @@ impl Work for Job {
         }
     }
 
+    fn wait_kind(&self) -> u8 {
+        match self {
+            Job::Wait(..) => 1,
+            Job::Value(..) => 2,
+            Job::Lists(..) => 3,
+            _ => 4,
+        }
+    }
+
     fn folded(&self) -> bool {
         matches!(self, Job::Lists(..))
     }
@@ -663,6 +695,7 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                let p_began = Instant::now();
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -673,6 +706,7 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                PRESENT_US.fetch_add(p_began.elapsed().as_micros() as u64, Relaxed);
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }

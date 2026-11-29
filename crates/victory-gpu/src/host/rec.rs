@@ -69,6 +69,9 @@ pub(crate) struct Rec {
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// Last Enhanced Global Barrier masks `[sync_before, sync_after, access_before, access_after]`
+    /// queued or emitted on this list (lock-free diagnostic for `Close()` failure reports).
+    last_gb: [std::sync::atomic::AtomicU32; 4],
 }
 
 impl Rec {
@@ -82,7 +85,36 @@ impl Rec {
                 legacy: Vec::new(),
                 global: None,
             }),
+            last_gb: [const { std::sync::atomic::AtomicU32::new(0) }; 4],
         }
+    }
+
+    /// Discards any held barriers without flushing them to the underlying command list
+    /// (used on `HostList::reset` and `HostList::close` error recovery).
+    pub(crate) fn clear_held(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.legacy.clear();
+        held.global = None;
+        self.any.store(false, Relaxed);
+        for slot in &self.last_gb {
+            slot.store(0, Relaxed);
+        }
+    }
+
+    /// Returns the last Enhanced Global Barrier masks recorded on this list.
+    pub(crate) fn last_global(&self) -> [u32; 4] {
+        [
+            self.last_gb[0].load(Relaxed),
+            self.last_gb[1].load(Relaxed),
+            self.last_gb[2].load(Relaxed),
+            self.last_gb[3].load(Relaxed),
+        ]
+    }
+
+    /// Returns `(pending_legacy_barriers, has_pending_global_barrier)`.
+    pub(crate) fn held_counts(&self) -> (usize, bool) {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        (held.legacy.len(), held.global.is_some())
     }
 
     /// Raw command list handle WITHOUT flushing pending barriers.
@@ -124,6 +156,10 @@ impl Rec {
         let Some(list7) = self.list7.as_ref() else {
             return false;
         };
+        self.last_gb[0].store(sync_before, Relaxed);
+        self.last_gb[1].store(sync_after, Relaxed);
+        self.last_gb[2].store(access_before, Relaxed);
+        self.last_gb[3].store(access_after, Relaxed);
         if !on() {
             if self.any.load(Relaxed) {
                 self.flush();
@@ -134,10 +170,15 @@ impl Rec {
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         STATS[0].fetch_add(1, Relaxed);
-        held.global = Some(match held.global {
+        let merged = match held.global {
             Some([sb, sa, ab, aa]) => [sb | sync_before, sa | sync_after, ab | access_before, aa | access_after],
             None => [sync_before, sync_after, access_before, access_after],
-        });
+        };
+        held.global = Some(merged);
+        self.last_gb[0].store(merged[0], Relaxed);
+        self.last_gb[1].store(merged[1], Relaxed);
+        self.last_gb[2].store(merged[2], Relaxed);
+        self.last_gb[3].store(merged[3], Relaxed);
         self.any.store(true, Relaxed);
         true
     }
