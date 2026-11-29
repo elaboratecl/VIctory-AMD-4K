@@ -1222,9 +1222,17 @@ fn skip_view(first: usize, last: usize) -> bool {
     light() && (PROTECTED.any(first, last) || VIEWS.any(first, last))
 }
 
-/// The reservation holding page `page`: its end (in pages) and whether it is
-/// private memory (write watch is kept only there). `None` if Windows does not say.
-fn reservation_of(page: usize) -> Option<(usize, bool)> {
+/// Monotonic generation bumped whenever title virtual memory is remapped,
+/// unmapped, or freed, invalidating [`RES_CACHE`].
+static RES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Cached private/mapped reservation spans (`base_page -> (end_page, private)`)
+/// queried via `QueryVirtualMemoryInformation` inside [`ask_by_reservation`].
+static RES_CACHE: Mutex<(u64, BTreeMap<usize, (usize, bool)>)> = Mutex::new((0, BTreeMap::new()));
+
+/// The reservation holding page `page`: `(base_page, end_page, private)`.
+/// `None` if Windows does not say.
+fn reservation_of(page: usize) -> Option<(usize, usize, bool)> {
     use windows_sys::Win32::System::Memory::{
         MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
     };
@@ -1245,9 +1253,26 @@ fn reservation_of(page: usize) -> Option<(usize, bool)> {
     if !ok {
         return None;
     }
+    let base = (info.AllocationBase as usize) / PAGE;
     let end = (info.AllocationBase as usize).checked_add(info.RegionSize)? / PAGE;
     // SAFETY: filled by the query; bit 0 of the flags is "private".
     let private = unsafe { info.Anonymous.Flags } & 1 != 0;
+    Some((base, end, private))
+}
+
+fn cached_reservation_of(
+    cache: &mut BTreeMap<usize, (usize, bool)>,
+    page: usize,
+) -> Option<(usize, bool)> {
+    if let Some((_, &(end, private))) = cache.range(..=page).next_back()
+        && page < end
+    {
+        return Some((end, private));
+    }
+    let (base, end, private) = reservation_of(page)?;
+    if end > base {
+        cache.insert(base, (end, private));
+    }
     Some((end, private))
 }
 
@@ -1282,43 +1307,51 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
     }
     let mut jobs: Vec<ResJob> = Vec::new();
     let mut split_singles: Vec<(usize, usize)> = Vec::new();
-    let mut reservation: Option<(usize, bool)> = None;
-    let mut i = 0;
-    while i < pieces.len() {
-        let (first, end) = pieces[i];
-        if reservation.is_none_or(|(limit, _)| first >= limit) {
-            reservation = reservation_of(first);
+    {
+        let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != res_gen {
+            cache.1.clear();
+            cache.0 = res_gen;
         }
-        // Unknown reservation: ask the piece alone, as `writes` would.
-        let (limit, private) = reservation.unwrap_or((end, true));
-        let mut last = end;
-        let mut k = i + 1;
-        while k < pieces.len() {
-            let next = pieces[k];
-            if last > limit || next.1 > limit || !joins_in(first, last, next, max_span) {
-                break;
+        let mut reservation: Option<(usize, bool)> = None;
+        let mut i = 0;
+        while i < pieces.len() {
+            let (first, end) = pieces[i];
+            if reservation.is_none_or(|(limit, _)| first >= limit) {
+                reservation = cached_reservation_of(&mut cache.1, first);
             }
-            last = last.max(next.1);
-            k += 1;
-        }
-        if private {
-            if k - i == 1 && do_spread && last - first > max_span {
-                let sidx = split_singles.len();
-                split_singles.push((first, last));
-                let mut at = first;
-                while at < last {
-                    let next = (at + max_span).min(last);
-                    jobs.push(ResJob::Chunk(sidx, at, next));
-                    at = next;
+            // Unknown reservation: ask the piece alone, as `writes` would.
+            let (limit, private) = reservation.unwrap_or((end, true));
+            let mut last = end;
+            let mut k = i + 1;
+            while k < pieces.len() {
+                let next = pieces[k];
+                if last > limit || next.1 > limit || !joins_in(first, last, next, max_span) {
+                    break;
                 }
-            } else {
-                jobs.push(ResJob::Group(i..k, first, last));
+                last = last.max(next.1);
+                k += 1;
             }
+            if private {
+                if k - i == 1 && do_spread && last - first > max_span {
+                    let sidx = split_singles.len();
+                    split_singles.push((first, last));
+                    let mut at = first;
+                    while at < last {
+                        let next = (at + max_span).min(last);
+                        jobs.push(ResJob::Chunk(sidx, at, next));
+                        at = next;
+                    }
+                } else {
+                    jobs.push(ResJob::Group(i..k, first, last));
+                }
+            }
+            i = k;
         }
-        i = k;
     }
     enum ResOut {
-        Group(Vec<(usize, usize)>, Vec<(usize, u16)>),
+        Group(Option<(Vec<(usize, usize)>, Vec<(usize, u16)>)>),
         Chunk(usize, Option<Vec<(usize, u16)>>),
     }
     let answers = spread_each(jobs.len(), |r| match &jobs[r] {
@@ -1345,9 +1378,9 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                 if let Some(h) = held {
                     asked.push(h);
                 }
-                ResOut::Group(asked, pages)
+                ResOut::Group(Some((asked, pages)))
             } else {
-                ResOut::Group(Vec::new(), Vec::new())
+                ResOut::Group(None)
             }
         }
         &ResJob::Chunk(sidx, first, last) => {
@@ -1363,11 +1396,15 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
     let mut written = Vec::new();
     let mut split_ok = vec![true; split_singles.len()];
     let mut split_pages: Vec<Vec<(usize, u16)>> = vec![Vec::new(); split_singles.len()];
+    let mut any_refused = false;
     for ans in answers {
         match ans {
-            ResOut::Group(a, w) => {
+            ResOut::Group(Some((a, w))) => {
                 ahead.extend(a);
                 written.extend(w);
+            }
+            ResOut::Group(None) => {
+                any_refused = true;
             }
             ResOut::Chunk(sidx, Some(pages)) => {
                 if split_ok[sidx] {
@@ -1376,8 +1413,12 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
             }
             ResOut::Chunk(sidx, None) => {
                 split_ok[sidx] = false;
+                any_refused = true;
             }
         }
+    }
+    if any_refused {
+        RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     for (sidx, &(first, last)) in split_singles.iter().enumerate() {
         if split_ok[sidx] {
@@ -4170,6 +4211,7 @@ pub fn title_memory_reading_now_range(at: usize, len: usize) -> Option<Reading> 
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4180,6 +4222,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -4205,6 +4248,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

@@ -129,8 +129,22 @@ pub(crate) fn coarse_ms() -> u64 {
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start. Host copies of title memory, staging buffers and
 /// host textures note when they were last used with it.
+#[inline]
 pub(crate) fn moment() -> u64 {
-    (crate::frame::current() << 32) | ((coarse_ms() / 100) & 0xffff_ffff)
+    thread_local! {
+        static CACHED: std::cell::Cell<(u64, u8, u64)> = const { std::cell::Cell::new((u64::MAX, 0, 0)) };
+    }
+    let frame = crate::frame::current();
+    CACHED.with(|c| {
+        let (last_frame, left, val) = c.get();
+        if last_frame == frame && left > 0 {
+            c.set((last_frame, left - 1, val));
+            return val;
+        }
+        let now = (frame << 32) | ((coarse_ms() / 100) & 0xffff_ffff);
+        c.set((frame, 63, now));
+        now
+    })
 }
 
 /// Whether `moment` lies at least `ms` milliseconds and `frames` frames
@@ -1627,14 +1641,14 @@ pub(crate) struct HostList {
 }
 
 thread_local! {
-    /// Lock-free 128-slot direct-mapped cache of `(list_ptr, keep_gen, raw_com_ptr)`
+    /// Lock-free 1024-slot direct-mapped cache of `(list_ptr, keep_gen, raw_com_ptr)`
     /// already kept on the current command list recording.
-    static KEEP_TLS: std::cell::RefCell<[(usize, u64, usize); 128]> =
-        const { std::cell::RefCell::new([(0, 0, 0); 128]) };
-    /// Lock-free 64-slot direct-mapped cache of `(list_ptr, refresh_gen, shadow_ptr, addr, len)`
+    static KEEP_TLS: std::cell::RefCell<[(usize, u64, usize); 1024]> =
+        const { std::cell::RefCell::new([(0, 0, 0); 1024]) };
+    /// Lock-free 512-slot direct-mapped cache of `(list_ptr, refresh_gen, shadow_ptr, addr, len)`
     /// already queued in `defer_refresh` for the current recording epoch.
-    static REFRESH_TLS: std::cell::RefCell<[(usize, u64, usize, usize, usize); 64]> =
-        const { std::cell::RefCell::new([(0, 0, 0, 0, 0); 64]) };
+    static REFRESH_TLS: std::cell::RefCell<[(usize, u64, usize, usize, usize); 512]> =
+        const { std::cell::RefCell::new([(0, 0, 0, 0, 0); 512]) };
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -8790,7 +8804,7 @@ impl HostList {
         let rgen = self.refresh_gen.load(Ordering::Acquire);
         let tls_idx = ((list_ptr ^ shadow_ptr ^ address.rotate_left(17) ^ len.rotate_left(33))
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            >> 58) as usize;
+            >> 55) as usize;
         let hit = REFRESH_TLS.with(|c| c.borrow()[tls_idx] == (list_ptr, rgen, shadow_ptr, address, len));
         if hit {
             return;
@@ -9237,7 +9251,7 @@ impl HostList {
         }
         let list_ptr = std::ptr::from_ref(self) as usize;
         let kgen = self.keep_gen.load(Ordering::Acquire);
-        let tls_idx = ((list_ptr ^ raw).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize;
+        let tls_idx = ((list_ptr ^ raw).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
         let hit = KEEP_TLS.with(|c| c.borrow()[tls_idx] == (list_ptr, kgen, raw));
         if hit {
             return;

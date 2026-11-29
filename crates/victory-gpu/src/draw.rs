@@ -1802,15 +1802,23 @@ impl State {
         let mut staged: Few<(u64, u32), 8> = Few::default();
         let mut stage_tables_inline: [Option<Few<(u8, u32), 16>>; 6] = [const { None }; 6];
         let mut stage_tables_overflow: Vec<Few<(u8, u32), 16>> = Vec::new();
+        let mut stage_translated: [Option<&crate::pipeline::Translated>; 6] = [None; 6];
+        // One DescriptorCopyBatch across all stages and tables of this draw so
+        // every fresh descriptor copy flushes in a single CopyDescriptors call.
+        let mut copy_batch = crate::descriptor::host::DescriptorCopyBatch::new();
         for (idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
+            if let Some(slot) = stage_translated.get_mut(idx) {
+                *slot = Some(t);
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute, spans, &mut staged);
+            let made = self.tables(list, &t.tables, compute, spans, &mut staged, &mut copy_batch);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
+                copy_batch.flush();
                 once!("a draw whose descriptor table found no free slots is dropped");
                 #[cfg(feature = "diagnostics")]
                 crate::pipeline::note_why(format!("no free dynamic slots for a table of {}", p.name));
@@ -1826,6 +1834,7 @@ impl State {
                 stage_tables_overflow.push(made);
             }
         }
+        copy_batch.flush();
         if list.take_plane_clobbered() {
             self.restore_after_plane_pass(list);
         }
@@ -1901,7 +1910,10 @@ impl State {
             } else {
                 &stage_tables_overflow[idx - stage_tables_inline.len()]
             };
-            let t = stage.translated();
+            let t = stage_translated
+                .get(idx)
+                .and_then(|t| *t)
+                .unwrap_or_else(|| stage.translated());
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
@@ -1962,6 +1974,11 @@ impl State {
                     }
                 }
             }
+            let has_view_bias = !stage.root_srvs.is_empty()
+                && t.host
+                    .user_data
+                    .iter()
+                    .any(|u| u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS));
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2008,6 +2025,7 @@ impl State {
                     };
                     // The shader adds the bytes a raw view begins early by.
                     let biased = srv
+                        && has_view_bias
                         && t.host.user_data.iter().any(|u| {
                             u.slot == slot
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
@@ -3903,6 +3921,7 @@ impl State {
         compute: bool,
         spans: &[(u8, u32, u32)],
         staged: &mut Few<(u64, u32), 8>,
+        copy_batch: &mut crate::descriptor::host::DescriptorCopyBatch,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -4105,10 +4124,10 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            let mut copy_batch = crate::descriptor::host::DescriptorCopyBatch::new();
             let by_desc = &group.by_descriptor;
             let mut desc_cur = 0usize;
             let mut sel_cur = 0usize;
+            let mut list_epoch = list.epoch();
             // Hoist thread-local `LIST_VIEWS` borrow + freshness check ONCE per table
             // instead of per slot `k`, eliminating per-slot TLS/RefCell and `Arc` clones.
             crate::descriptor::host::with_list_views_mut(list_views, |mut views| {
@@ -4145,13 +4164,13 @@ impl State {
                             v,
                             frame,
                             list,
-                            &mut copy_batch,
+                            copy_batch,
                             recording,
                             words,
                             index,
                             used.map(|u| u.kind),
                             is_selected,
-                            list.epoch(),
+                            list_epoch,
                             tested.0,
                             title_first.map(|t| t + k),
                         ) {
@@ -4168,8 +4187,9 @@ impl State {
                                     readable(list, kind, view);
                                     let depth = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                    list_epoch = list.epoch();
                                     if kind == ResourceType::Srv {
-                                        v.set_ready(words, (list.epoch(), tested.0, depth));
+                                        v.set_ready(words, (list_epoch, tested.0, depth));
                                     }
                                 }
                             }
@@ -4234,7 +4254,7 @@ impl State {
                             }
                         }
                         None => {
-                            host.make_null_for(list, index);
+                            host.make_null_for_batched(list, index, copy_batch);
                             if used.is_some() {
                                 once!(slot, "a table entry without a view");
                             }
@@ -4242,7 +4262,6 @@ impl State {
                     }
                 }
             });
-            copy_batch.flush();
             made.push((slot, first * 32));
         }
         made

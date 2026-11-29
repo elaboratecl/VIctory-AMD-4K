@@ -77,9 +77,11 @@ pub(crate) struct Shadow {
     used: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     asked: [AtomicU64; 2],
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
@@ -6072,8 +6074,8 @@ pub(crate) fn copies_stamp() -> (u64, u64) {
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
 /// O(1) direct-mapped 4 MiB cell cache for non-overlapping loose windows and
-/// buffers contained in a single cell (zero linear scan on miss).
-const FOUND_CELLS_LEN: usize = 64;
+/// buffers contained in a single cell (512 cells = 16 KiB, fits in L1D and covers 2 GiB).
+const FOUND_CELLS_LEN: usize = 512;
 
 /// An ask (address, bytes, any), the count of changes it was answered at, and the
 /// answer.
@@ -6115,7 +6117,7 @@ fn found_at(address: u64, len: u64, any: bool) -> usize {
 #[inline]
 fn found_cell_at(address: u64) -> usize {
     let cell = address / WINDOW;
-    ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
+    ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize
 }
 
 #[inline]
@@ -6127,16 +6129,21 @@ fn note_found_window(shadow: &Shadow, address: u64, len: u64, touch_used: bool) 
                 shadow.used.store(now, Ordering::Relaxed);
             }
         }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            if shadow.asked[0].load(Ordering::Relaxed) > address {
+                shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+            }
+            let end = address.saturating_add(len.max(1));
+            if shadow.asked[1].load(Ordering::Relaxed) < end {
+                shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+            }
+            if len <= 1 {
+                shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        let end = address.saturating_add(len.max(1));
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if len <= 1 {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (address, len);
     }
 }
 
@@ -6144,22 +6151,24 @@ fn note_found_window(shadow: &Shadow, address: u64, len: u64, touch_used: bool) 
 #[inline]
 fn found(address: u64, len: u64, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let end = address.checked_add(len.max(1))?;
     let shadow = FOUND_CACHE.with(|c| {
         let c = c.borrow();
+        // Check L1-resident 512-entry 4 MiB cell cache first (avoids touching the 160 KiB exact Vec).
+        if !(any && fine()) {
+            let (start, r_end, at, weak) = &c.cells[found_cell_at(address)];
+            if *at == changed && address >= *start && end <= *r_end {
+                if let Some(shadow) = weak.upgrade() {
+                    return Some(shadow);
+                }
+            }
+        }
         if let Some((a, n, kind, at, shadow)) = c.exact.get(found_at(address, len, any))
             && (*a, *n, *kind, *at) == (address, len, any, changed)
-            && let Some(shadow) = shadow.upgrade()
         {
-            return Some(shadow);
+            return shadow.upgrade();
         }
-        if any && fine() {
-            return None;
-        }
-        let end = address.checked_add(len.max(1))?;
-        let (start, r_end, at, weak) = &c.cells[found_cell_at(address)];
-        (*at == changed && address >= *start && end <= *r_end)
-            .then(|| weak.upgrade())
-            .flatten()
+        None
     })?;
     // `Weak::upgrade` performs an AcqRel atomic RMW (full barrier on x86-64);
     // re-checking `BUFFERS_CHANGED` with Acquire verifies no eviction raced
@@ -6192,7 +6201,7 @@ fn remember_range(start: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
     FOUND_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         for cell in first_cell..=last_cell {
-            let idx = ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
+            let idx = ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize;
             c.cells[idx] = (start, end, changed, Arc::downgrade(shadow));
         }
     });
@@ -6706,14 +6715,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, touch_used: bool)
                 shadow.used.store(now, Ordering::Relaxed);
             }
         }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            if shadow.asked[0].load(Ordering::Relaxed) > address {
+                shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+            }
+            if shadow.asked[1].load(Ordering::Relaxed) < end {
+                shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+            }
+            if unsized_ask {
+                shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+            }
         }
     };
     // Compute target window bounds under shared read lock (or return hit immediately).

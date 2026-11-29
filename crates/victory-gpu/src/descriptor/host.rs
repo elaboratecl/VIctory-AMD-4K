@@ -3321,8 +3321,8 @@ impl HostHeap {
         if made.twin && twins {
             batch.push(self, self.raw + index, slot_of(made.at + 1));
             self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.clear_twin(index);
+        } else if twins {
+            self.clear_twin_batched(index, batch);
         }
         self.dynamic_keep(list, index, made.kept.as_ref());
         if made.listed.in_place_cbv {
@@ -3390,6 +3390,26 @@ impl HostHeap {
         self.dynamic_keep(list, index, None);
     }
 
+    /// Batched [`HostHeap::make_null_for`]: pushes pre-made null 2D and raw-twin
+    /// copies into `batch` instead of calling unbatched `CopyDescriptorsSimple(1)`.
+    pub(crate) fn make_null_for_batched(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        batch: &mut DescriptorCopyBatch,
+    ) {
+        if self.sampler {
+            self.null_sampler(index);
+        } else if let Some(null_2d) = null_made(0) {
+            batch.push(self, index, null_2d);
+        } else {
+            null_view(self.at(index));
+            self.put(index);
+        }
+        self.clear_twin_batched(index, batch);
+        self.dynamic_keep(list, index, None);
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -3415,6 +3435,22 @@ impl HostHeap {
         {
             null_buffer_view(self.at(self.raw + index));
             self.put(self.raw + index);
+        }
+    }
+
+    /// Batched [`HostHeap::clear_twin`]: pushes pre-made null buffer copy into
+    /// `batch` when available instead of unbatched `CopyDescriptorsSimple(1)`.
+    fn clear_twin_batched(&self, index: u32, batch: &mut DescriptorCopyBatch) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(null_buf) = null_made(1) {
+                batch.push(self, self.raw + index, null_buf);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -3610,7 +3646,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -4061,19 +4097,26 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let has_twin = if later {
+                self.keep_ref(index, None);
                 None
             } else {
-                made_view(key, &view, self.at(index), self.twin(index))
+                made_view_into(key, &view, self.at(index), self.twin(index), |res| {
+                    self.keep_ref(index, res);
+                })
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+            if has_twin.is_none() {
+                if !later {
+                    self.keep_ref(index, None);
+                }
+                if !self.sampler {
+                    null_for(&view, self.at(index));
+                }
             }
-            if kept.is_some() || !self.sampler {
+            if has_twin.is_some() || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.twin_made(index, has_twin == Some(true));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -7263,7 +7306,7 @@ pub(crate) struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 32768;
+    const SLOTS: u32 = 65536;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7385,7 +7428,7 @@ pub(crate) struct DescriptorCopyBatch {
 }
 
 impl DescriptorCopyBatch {
-    const CAP: usize = 64;
+    const CAP: usize = 256;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -7503,18 +7546,23 @@ fn mirror_cache_on() -> bool {
 }
 
 /// [`make_twinned`] for a title slot made from record `key`, copying from this
-/// thread's [`MirrorCache`] when `shadow::copies_stamp()` is unchanged.
-fn made_view(
+/// thread's [`MirrorCache`] when `shadow::copies_stamp()` is unchanged and
+/// invoking `keep` with a borrowed `&ID3D12Resource` (zero `AddRef`/`Release`
+/// on cache hits). Returns `Some(has_twin)` when a view was written.
+fn made_view_into(
     key: u64,
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+    keep: impl FnOnce(Option<&ID3D12Resource>),
+) -> Option<bool> {
     if !mirror_cache_on()
         || !view.is_buffer()
         || matches!(view, View::Constant(..) | View::Placed(..))
     {
-        return make_twinned(view, at, twin);
+        let kept = make_twinned(view, at, twin)?;
+        keep(kept.as_ref());
+        return Some(twinned(view));
     }
     let stamp = crate::shadow::copies_stamp();
     let host = host()?;
@@ -7531,21 +7579,21 @@ fn made_view(
             *cache = MirrorCache::new();
         }
         let Some(cache) = cache.as_mut() else {
-            return make_twinned(view, at, twin);
+            let kept = make_twinned(view, at, twin)?;
+            keep(kept.as_ref());
+            return Some(twinned(view));
         };
         if let Some((place, has_twin, made_at, kept)) = cache.made.get(&key)
             && *made_at == stamp
         {
             copy(cache.slot(*place), at);
-            if let Some(twin) = twin {
-                if *has_twin {
-                    copy(cache.slot(*place + 1), twin);
-                } else {
-                    null_buffer_view(twin);
-                }
+            if *has_twin
+                && let Some(twin) = twin
+            {
+                copy(cache.slot(*place + 1), twin);
             }
-            MIRROR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(kept.clone());
+            keep(kept.as_ref());
+            return Some(*has_twin);
         }
         let frame = crate::frame::current();
         if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS
@@ -7564,21 +7612,13 @@ fn made_view(
         let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
         let has_twin = twinned(view);
         copy(cache.slot(place), at);
-        if let Some(twin) = twin {
-            if has_twin {
-                copy(cache.slot(place + 1), twin);
-            } else {
-                null_buffer_view(twin);
-            }
+        if has_twin
+            && let Some(twin) = twin
+        {
+            copy(cache.slot(place + 1), twin);
         }
-        cache.made.insert(key, (place, has_twin, stamp, kept.clone()));
-        Some(kept)
+        keep(kept.as_ref());
+        cache.made.insert(key, (place, has_twin, stamp, kept));
+        Some(has_twin)
     })
-}
-
-static MIRROR_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[allow(dead_code)]
-pub(crate) fn mirror_hits() -> u64 {
-    MIRROR_HITS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
