@@ -5046,42 +5046,75 @@ impl Shadow {
             return 0;
         }
         let base = self.start as usize / PAGE;
-        let mut writes = written.iter().peekable();
+        let first_page = from / PAGE;
+        let last = (to - 1) / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
+        if ranged != 0 {
+            // Fast O(written.len()) path: every page in `from..to` already has
+            // `taken >= ranged > 0`, so only pages present in `written` with
+            // `write > taken` can be stale.
+            let mut run_end = 0usize;
+            for &(page, write) in written {
+                if page < first_page || page > last {
+                    continue;
                 }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                let again = taken != 0;
-                if again {
+                let at = &mut copied[page - base];
+                let taken = (*at).max(ranged);
+                if write > taken {
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
                     again_at.push((page, taken));
+                    if let Some((first_p, _)) = run {
+                        if page != run_end {
+                            runs.push(((first_p * PAGE).max(from), (run_end * PAGE).min(to), true));
+                            run = Some((page, true));
+                        }
+                    } else {
+                        run = Some((page, true));
+                    }
+                    run_end = page + 1;
                 }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
             }
-        }
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+            if let Some((first_p, _)) = run {
+                runs.push(((first_p * PAGE).max(from), (run_end * PAGE).min(to), true));
+            }
+        } else {
+            let mut writes = written.iter().peekable();
+            for page in first_page..=last {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = &mut copied[page - base];
+                let taken = *at;
+                if taken == 0 || write > taken {
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
+                    let again = taken != 0;
+                    if again {
+                        again_at.push((page, taken));
+                    }
+                    if let Some((first_p, known)) = run
+                        && known != again
+                    {
+                        runs.push(((first_p * PAGE).max(from), (page * PAGE).min(to), known));
+                        run = None;
+                    }
+                    run.get_or_insert((page, again));
+                } else if let Some((first_p, known)) = run.take() {
+                    runs.push(((first_p * PAGE).max(from), (page * PAGE).min(to), known));
+                }
+            }
+            if let Some((first_p, known)) = run {
+                runs.push(((first_p * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+            }
         }
         drop(copied);
         if runs.is_empty() {

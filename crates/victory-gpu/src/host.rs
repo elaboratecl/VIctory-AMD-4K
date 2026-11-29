@@ -6926,7 +6926,7 @@ impl Host {
         // When `refresh_front()` is also on, scan `runs` ONCE in parallel to
         // build `ask_ranges`, `pending_spans`, AND `pre_fronts` together,
         // eliminating the duplicate 20,000-step walk in `refresh_front`.
-        let mut pre_fronts: Option<Vec<ListFront>> = None;
+        let mut pre_fronts: Option<(Vec<ListFront>, Vec<bool>)> = None;
         if crate::watch::once() {
             let scan_began = std::time::Instant::now();
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
@@ -6965,6 +6965,7 @@ impl Host {
                             .collect()
                     };
                 let mut fronts = Vec::with_capacity(scans.len());
+                let mut list_non_refresh = Vec::with_capacity(scans.len());
                 for scan in scans {
                     for (key, a, b) in scan.ask_spans {
                         let span = spans.entry(key).or_insert((a, b));
@@ -6980,9 +6981,10 @@ impl Host {
                             (s.1, s.2) = (s.1.min(a), s.2.max(b));
                         }
                     }
+                    list_non_refresh.push(scan.has_non_refresh);
                     fronts.push(scan.front);
                 }
-                pre_fronts = Some(fronts);
+                pre_fronts = Some((fronts, list_non_refresh));
             } else {
                 let mut last_ask_key = 0usize;
                 let mut last_ask_ahead = false;
@@ -7054,6 +7056,10 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        let (pre_fronts, list_non_refresh) = match pre_fronts {
+            Some((f, nr)) => (Some(f), Some(nr)),
+            None => (None, None),
+        };
         if refresh_front() {
             batch.refresh_front_with(runs, &parts, pre_fronts);
         } else if ahead_of_writes() {
@@ -7064,9 +7070,19 @@ impl Host {
         let (mut steps_us, mut prelude_us) = (0u64, 0u64);
         let mut prelude_plans: Vec<PreludePlan> = Vec::new();
         let mut exact_cut_runs: Vec<usize> = Vec::new();
+        let mut any_non_refresh = false;
         for (run, list) in runs.iter().enumerate() {
             let t0 = std::time::Instant::now();
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let this_has_non_refresh = list_non_refresh
+                .as_ref()
+                .and_then(|v| v.get(run).copied())
+                .unwrap_or(true);
+            if this_has_non_refresh {
+                any_non_refresh = true;
+            }
+            if !batch.front || any_non_refresh || cfg!(feature = "diagnostics") {
+                list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            }
             steps_us += t0.elapsed().as_micros() as u64;
             firsts.push(lists.len());
             let t1 = std::time::Instant::now();
@@ -8471,46 +8487,52 @@ impl HostList {
         }
         let mut to_copy: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)> = Vec::new();
         let mut barriers: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)> = Vec::new();
-        let mut copying: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
-        let mut restore_real: std::collections::HashMap<usize, (std::sync::Arc<crate::resource::HostTexture>, u32)> =
-            std::collections::HashMap::new();
-        let mut stage_for_copy = |texture: &std::sync::Arc<crate::resource::HostTexture>, state: u32| {
-            let key = std::sync::Arc::as_ptr(texture) as usize;
-            let real = texture.state.load(Ordering::Relaxed);
-            let current = copying.get(&key).copied().unwrap_or(real);
-            if current != state {
-                to_copy.push((texture.clone(), current, state));
-                copying.insert(key, state);
-            }
-            if !states.contains_key(&key) {
-                restore_real.entry(key).or_insert_with(|| (texture.clone(), real));
-            }
-        };
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
+        if !syncs.is_empty() || !alias_runs.is_empty() {
+            let mut copying: ByCopy<u32> = ByCopy::default();
+            let mut restore_real: ByCopy<(std::sync::Arc<crate::resource::HostTexture>, u32)> = ByCopy::default();
+            let mut stage_for_copy = |texture: &std::sync::Arc<crate::resource::HostTexture>, state: u32| {
+                let key = std::sync::Arc::as_ptr(texture) as usize;
+                let real = texture.state.load(Ordering::Relaxed);
+                let current = copying.get(&key).copied().unwrap_or(real);
+                if current != state {
+                    to_copy.push((texture.clone(), current, state));
+                    copying.insert(key, state);
+                }
+                if !states.contains_key(&key) {
+                    restore_real.entry(key).or_insert_with(|| (texture.clone(), real));
+                }
             };
-            stage_for_copy(from, COPY_SOURCE);
-            stage_for_copy(to, COPY_DEST);
-        }
-        for (source, placed, _) in &alias_runs {
-            stage_for_copy(source, COPY_SOURCE);
-            stage_for_copy(placed, COPY_DEST);
-        }
-        for (key, (texture, real)) in restore_real {
-            if let Some(&state) = copying.get(&key)
-                && state != real
-            {
-                barriers.push((texture, state, real));
+            for (depth, twin, colour) in &syncs {
+                let (from, to) = if *colour {
+                    (depth, &twin.colour)
+                } else {
+                    (&twin.colour, depth)
+                };
+                stage_for_copy(from, COPY_SOURCE);
+                stage_for_copy(to, COPY_DEST);
             }
+            for (source, placed, _) in &alias_runs {
+                stage_for_copy(source, COPY_SOURCE);
+                stage_for_copy(placed, COPY_DEST);
+            }
+            for (key, (texture, real)) in restore_real {
+                if let Some(&state) = copying.get(&key)
+                    && state != real
+                {
+                    barriers.push((texture, state, real));
+                }
+            }
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copying.get(key).copied().unwrap_or(real);
+                (real != *first).then(|| (copy.clone(), real, *first))
+            }));
+        } else {
+            barriers.extend(states.iter().filter_map(|(_, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                (real != *first).then(|| (copy.clone(), real, *first))
+            }));
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first).then(|| (copy.clone(), real, *first))
-        }));
         let exact_syncs = self.deferred().exact_syncs.clone();
         if barriers.is_empty()
             && syncs.is_empty()
@@ -9845,7 +9867,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
-const WIDE_PLAN_STEPS: usize = 1024;
+const WIDE_PLAN_STEPS: usize = 256;
 
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
@@ -9856,21 +9878,26 @@ struct ListFront {
 }
 
 /// Combined single-pass scan of one list's deferred steps for BOTH
-/// `watch::ask_once` (`ask_spans`, `pending`) and `Batch::refresh_front` (`front`).
+/// `watch::ask_once` (`ask_spans`, `pending`) and `Batch::refresh_front` (`front`),
+/// with `fold_touches` fused in so each `Step::Refresh` does ONE `ByCopy` lookup.
 #[derive(Default)]
 struct ListScan {
     front: ListFront,
     ask_spans: Vec<(usize, usize, usize)>,
     pending: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    has_non_refresh: bool,
 }
 
 fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan {
     #[derive(Clone, Copy)]
     struct Seen {
+        copy_idx: u32,
         ask_idx: u32,
         pending_idx: u32,
     }
     const NONE: u32 = u32::MAX;
+    const UNSET: u32 = u32::MAX - 1;
+    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut seen: ByCopy<Seen> = ByCopy::default();
@@ -9878,56 +9905,114 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
     let mut pending: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     let mut last_key = 0usize;
     let mut last_seen = Seen {
+        copy_idx: NONE,
         ask_idx: NONE,
         pending_idx: NONE,
     };
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let end = *from + *len;
-            let entry = if key == last_key {
-                last_seen
-            } else {
-                let e = *seen.entry(key).or_insert_with(|| {
-                    shadows.push((key, shadow.clone()));
-                    let ask_idx = if shadow.asked_ahead() {
+    let mut has_non_refresh = false;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, from, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let end = *from + *len;
+                let mut entry = if key == last_key {
+                    last_seen
+                } else {
+                    let e = *seen.entry(key).or_insert_with(|| {
+                        let copy_idx = copies.len() as u32;
+                        copies.push((key, usize::MAX, 0, false));
+                        shadows.push((key, shadow.clone()));
+                        let ask_idx = if shadow.asked_ahead() {
+                            let idx = ask_spans.len() as u32;
+                            ask_spans.push((key, *from, end));
+                            idx
+                        } else {
+                            NONE
+                        };
+                        let pending_idx = if behind && shadow.writes_pending() {
+                            let idx = pending.len() as u32;
+                            pending.push((key, shadow.clone(), *from, end));
+                            idx
+                        } else {
+                            NONE
+                        };
+                        Seen {
+                            copy_idx,
+                            ask_idx,
+                            pending_idx,
+                        }
+                    });
+                    last_key = key;
+                    last_seen = e;
+                    e
+                };
+                if entry.ask_idx == UNSET {
+                    // Created by an earlier `Step::GpuWrite` on the same shadow:
+                    // still populate `ask_spans` and `pending` for this refresh.
+                    entry.ask_idx = if shadow.asked_ahead() {
                         let idx = ask_spans.len() as u32;
                         ask_spans.push((key, *from, end));
                         idx
                     } else {
                         NONE
                     };
-                    let pending_idx = if behind && shadow.writes_pending() {
+                    entry.pending_idx = if behind && shadow.writes_pending() {
                         let idx = pending.len() as u32;
                         pending.push((key, shadow.clone(), *from, end));
                         idx
                     } else {
                         NONE
                     };
-                    Seen { ask_idx, pending_idx }
-                });
-                last_key = key;
-                last_seen = e;
-                e
-            };
-            if entry.ask_idx != NONE {
-                let s = &mut ask_spans[entry.ask_idx as usize];
-                (s.1, s.2) = (s.1.min(*from), s.2.max(end));
+                    if let Some(slot) = seen.get_mut(&key) {
+                        *slot = entry;
+                    }
+                    last_seen = entry;
+                }
+                let c = &mut copies[entry.copy_idx as usize];
+                if !c.3 {
+                    (c.1, c.2) = (c.1.min(*from), c.2.max(end));
+                }
+                if entry.ask_idx != NONE {
+                    let s = &mut ask_spans[entry.ask_idx as usize];
+                    (s.1, s.2) = (s.1.min(*from), s.2.max(end));
+                }
+                if entry.pending_idx != NONE {
+                    let s = &mut pending[entry.pending_idx as usize];
+                    (s.2, s.3) = (s.2.min(*from), s.3.max(end));
+                }
             }
-            if entry.pending_idx != NONE {
-                let s = &mut pending[entry.pending_idx as usize];
-                (s.2, s.3) = (s.2.min(*from), s.3.max(end));
+            Step::GpuWrite(shadow, ..) => {
+                has_non_refresh = true;
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let entry = if key == last_key {
+                    last_seen
+                } else {
+                    let e = *seen.entry(key).or_insert_with(|| {
+                        let copy_idx = copies.len() as u32;
+                        copies.push((key, usize::MAX, 0, true));
+                        Seen {
+                            copy_idx,
+                            ask_idx: UNSET,
+                            pending_idx: UNSET,
+                        }
+                    });
+                    last_key = key;
+                    last_seen = e;
+                    e
+                };
+                copies[entry.copy_idx as usize].3 = true;
             }
-            Some(Touch::Refresh(key, *from, end))
+            Step::Texture(staging) => {
+                has_non_refresh = true;
+                if textures {
+                    staged.push(staging.clone());
+                }
+            }
+            _ => {
+                has_non_refresh = true;
+            }
         }
-        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(staging) if textures => {
-            staged.push(staging.clone());
-            None
-        }
-        _ => None,
-    });
-    let copies = fold_touches(touches);
+    }
     ListScan {
         front: ListFront {
             copies,
@@ -9936,6 +10021,7 @@ fn list_front_and_ask(steps: &[Step], textures: bool, behind: bool) -> ListScan 
         },
         ask_spans,
         pending,
+        has_non_refresh,
     }
 }
 

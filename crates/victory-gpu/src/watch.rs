@@ -171,22 +171,33 @@ impl Notes {
     }
 
     /// The notes of pages `[first, last)` in page order, `each` of them
-    /// until it says no: whether it never did. A part at a time.
+    /// until it says no: whether it never did. A part at a time, zero heap
+    /// allocation when spanning fewer than `SHARDS` chunks.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
-                let s = self.read(shard_of(from));
-                s.written.range(from..to).all(|(&p, &w)| each(p, w))
-            }),
-            None => {
-                let mut all: Vec<(usize, u64)> = Vec::new();
-                for shard in 0..SHARDS {
-                    all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
-                }
-                all.sort_unstable();
-                all.into_iter().all(|(p, w)| each(p, w))
-            }
+        if first >= last {
+            return true;
         }
+        let first_chunk = first >> SHARD_SHIFT;
+        let last_chunk = (last - 1) >> SHARD_SHIFT;
+        if last_chunk - first_chunk < SHARDS {
+            let mut cur = first;
+            while cur < last {
+                let next = ((cur >> SHARD_SHIFT) + 1) << SHARD_SHIFT;
+                let to = next.min(last);
+                let s = self.read(shard_of(cur));
+                if !s.written.range(cur..to).all(|(&p, &w)| each(p, w)) {
+                    return false;
+                }
+                cur = to;
+            }
+            return true;
+        }
+        let mut all: Vec<(usize, u64)> = Vec::new();
+        for shard in 0..SHARDS {
+            all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
+        }
+        all.sort_unstable();
+        all.into_iter().all(|(p, w)| each(p, w))
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
@@ -617,6 +628,52 @@ impl Drop for Asking {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
             held.swap_remove(i);
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
+/// Multiple disjoint page ranges held atomically in [`ASKING`] until dropped:
+/// lets [`ask_by_reservation`] hold ONLY its private buffer spans instead of
+/// `0..usize::MAX`, so unrelated texture refreshes and `VICTORY_HEAP_SYNC` on
+/// view memory never stall `victory-submit` (nor vice versa).
+struct AskingMany(Vec<(usize, usize)>);
+
+impl AskingMany {
+    fn hold(spans: Vec<(usize, usize)>) -> AskingMany {
+        if spans.is_empty() {
+            return AskingMany(spans);
+        }
+        let overlaps = |held: &[(usize, usize)]| {
+            held.iter()
+                .any(|&(a, b)| spans.iter().any(|&(f, l)| a < l && f < b))
+        };
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if overlaps(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while overlaps(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&spans);
+        AskingMany(spans)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &span in &self.0 {
+            if let Some(i) = held.iter().position(|&r| r == span) {
+                held.swap_remove(i);
+            }
         }
         drop(held);
         ASKING.1.notify_all();
@@ -1301,7 +1358,6 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
         pieces.sort_unstable();
         pieces.dedup();
     }
-    let _all = Asking::hold_all();
     let do_spread = spread();
     let max_span = if do_spread { ask_split_pages() } else { AHEAD_MAX };
     enum ResJob {
@@ -1311,6 +1367,7 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
     }
     let mut jobs: Vec<ResJob> = Vec::new();
     let mut split_singles: Vec<(usize, usize)> = Vec::new();
+    let mut held_spans: Vec<(usize, usize)> = Vec::new();
     let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
     {
         let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1338,6 +1395,10 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
                 k += 1;
             }
             if watched {
+                match held_spans.last_mut() {
+                    Some((_, e)) if first <= *e => *e = (*e).max(last),
+                    _ => held_spans.push((first, last)),
+                }
                 if k - i == 1 && do_spread && last - first > max_span {
                     let sidx = split_singles.len();
                     split_singles.push((first, last));
@@ -1354,6 +1415,7 @@ fn ask_by_reservation(ranges: &[(usize, usize)]) {
             i = k;
         }
     }
+    let _held = AskingMany::hold(held_spans);
     enum ResOut {
         /// `(asked_spans, written_pages, non_watched_res_base)`
         Group(Vec<(usize, usize)>, Vec<(usize, u16)>, Option<usize>),
@@ -1935,11 +1997,12 @@ pub(crate) fn writes_if_needed(
     let mut dirty = !all_copied;
     let mut out = Vec::new();
     j.notes.each(first, last, |page, write| {
-        if !dirty && write > taken[page - first].max(ranged) {
+        let page_dirty = write > taken[page - first].max(ranged);
+        if page_dirty {
             dirty = true;
-        }
-        if dirty && ahead {
-            out.push((page, write));
+            if ahead {
+                out.push((page, write));
+            }
         }
         !dirty || ahead
     });
