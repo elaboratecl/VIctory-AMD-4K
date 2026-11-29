@@ -1883,6 +1883,8 @@ static EXACT_SYNC_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Release-mode Host::submit phase timers in microseconds:
 /// `[0: pre, 1: ask, 2: stale, 3: front_plan, 4: front_small, 5: front_large, 6: steps, 7: prelude, 8: fill+flush, 9: snap, 10: card+heaps, 11: exec]`.
 static SUBMIT_PHASES_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// Sub-breakdown of `SUBMIT_PHASES_US[1]` (`ask`): `[0]` = `list_front_and_ask` scan+merge, `[1]` = `watch::ask_once`.
+static ASK_SPLIT_US: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Sub-breakdown of `SUBMIT_PHASES_US[10]` (`card+heaps`) in microseconds:
 /// `[0: decl+dirty, 1: send+before, 2: rec+exec, 3: heaps+wait]`.
 static CARD_PHASE_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -4693,10 +4695,11 @@ fn late_line(frames: f64) {
     }
     let sp: [f64; 12] = std::array::from_fn(|i| SUBMIT_PHASES_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames.max(1e-9));
     let cp: [f64; 4] = std::array::from_fn(|i| CARD_PHASE_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames.max(1e-9));
+    let [ask_scan, ask_ww] = [0, 1].map(|i| ASK_SPLIT_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames.max(1e-9));
     let sp_sum: f64 = sp.iter().sum();
     if sp_sum > 0.1 {
         tracing::info!(
-            "submit phases per frame ({sp_sum:.1} ms): pre={:.1} ask={:.1} stale={:.1} front={:.1}(plan={:.1} sm={:.1} lg={:.1}) steps={:.1} prel={:.1} fill={:.1} snap={:.1} card={:.1}(d={:.1} s={:.1} r={:.1} w={:.1}) exec={:.1}",
+            "submit phases per frame ({sp_sum:.1} ms): pre={:.1} ask={:.1} stale={:.1} front={:.1}(plan={:.1} sm={:.1} lg={:.1}) steps={:.1} prel={:.1} fill={:.1} snap={:.1} card={:.1}(d={:.1} s={:.1} r={:.1} w={:.1}) exec={:.1} (ask_scan={ask_scan:.1} ask_ww={ask_ww:.1})",
             sp[0], sp[1], sp[2], sp[3] + sp[4] + sp[5], sp[3], sp[4], sp[5], sp[6], sp[7], sp[8], sp[9], sp[10], cp[0], cp[1], cp[2], cp[3], sp[11]
         );
     }
@@ -7216,10 +7219,13 @@ impl Host {
             }
             let scan_elapsed = scan_began.elapsed();
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            ASK_SPLIT_US[0].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            let ww_began = std::time::Instant::now();
             crate::watch::ask_once(&ranges);
+            ASK_SPLIT_US[1].fetch_add(ww_began.elapsed().as_micros() as u64, Ordering::Relaxed);
             SUBMIT_PHASES_US[1].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
             phase_t = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]

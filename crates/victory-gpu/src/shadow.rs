@@ -5101,8 +5101,11 @@ impl Shadow {
         big_parts: &mut Vec<(usize, usize, usize, bool)>,
         deferred_ranged: &mut Vec<(usize, usize, usize, u64)>,
     ) -> usize {
-        const LONG: usize = 256 << 10;
-        const PART: usize = 128 << 10;
+        // Split >=128 KiB dirty shadows into 64 KiB parallel chunks so mid-sized
+        // constant/instance buffers fan out across all 4 `wide_each` workers instead
+        // of creating a serial tail inside `front sm` (Stage 45).
+        const LONG: usize = 128 << 10;
+        const PART: usize = 64 << 10;
         if written.is_empty() && ranged != 0 {
             drop(copied);
             if ranged < now {
