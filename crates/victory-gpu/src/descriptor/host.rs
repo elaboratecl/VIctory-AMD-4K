@@ -3262,7 +3262,10 @@ impl HostHeap {
                 batch.flush();
                 views.frame = frame;
                 views.index.clear();
-                views.entries.clear();
+                let old = std::mem::take(&mut views.entries);
+                if !old.is_empty() {
+                    crate::host::retire(old);
+                }
             }
             let cur_tex_epoch = TEXTURE_VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let entry_idx = views.entries.len() as u32;
@@ -3332,10 +3335,10 @@ impl HostHeap {
         let mut mirror_after = false;
         if let Some(title) = title_slot
             && made.listed.texture
-            && (made.listed.tabled != Some((title, kind.is_some()))
+            && (made.listed.tabled != Some((self.id, title, kind.is_some()))
                 || (tabled_reread() && kind.is_some() && self.texture_slot_queued(title)))
         {
-            made.listed.tabled = Some((title, kind.is_some()));
+            made.listed.tabled = Some((self.id, title, kind.is_some()));
             self.texture_slot_tabled(title, kind.is_some());
             mirror_after = kind.is_some();
         }
@@ -7405,8 +7408,8 @@ pub(crate) struct Listed {
     /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
     /// this depth target tested: up to date; and whether it is that target's.
     pub(crate) ready: (u64, usize, bool),
-    /// The title's slot last noted for it, and whether the draw read it.
-    pub(crate) tabled: Option<(u32, bool)>,
+    /// The host heap id, title's slot last noted for it, and whether the draw read it.
+    pub(crate) tabled: Option<(u64, u32, bool)>,
 }
 
 struct ListView {
@@ -7425,7 +7428,6 @@ struct ListView {
 pub(crate) struct ListViews {
     frame: u64,
     buffers_gen: u64,
-    heap_id: u64,
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -7456,7 +7458,6 @@ impl ListViews {
             Some(ListViews {
                 frame: u64::MAX,
                 buffers_gen: u64::MAX,
-                heap_id: 0,
                 _heap: heap,
                 step,
                 start,
@@ -7467,19 +7468,19 @@ impl ListViews {
     }
 
     #[inline]
-    pub(crate) fn is_stale(&self, heap_id: u64, frame: u64, buffers_gen: u64) -> bool {
-        self.buffers_gen != buffers_gen
-            || self.heap_id != heap_id
-            || frame.saturating_sub(self.frame) >= 16
+    pub(crate) fn is_stale(&self, frame: u64, buffers_gen: u64) -> bool {
+        self.buffers_gen != buffers_gen || frame.saturating_sub(self.frame) >= 16
     }
 
     #[inline]
-    pub(crate) fn reset(&mut self, heap_id: u64, frame: u64, buffers_gen: u64) {
+    pub(crate) fn reset(&mut self, frame: u64, buffers_gen: u64) {
         self.frame = frame;
         self.buffers_gen = buffers_gen;
-        self.heap_id = heap_id;
         self.index.clear();
-        self.entries.clear();
+        let old = std::mem::take(&mut self.entries);
+        if !old.is_empty() {
+            crate::host::retire(old);
+        }
     }
 
     #[inline]
@@ -7502,17 +7503,24 @@ thread_local! {
     /// readable without borrowing `LIST_VIEWS` so `move_raw` can safely patch unaligned raw twins
     /// built in `make_listed` instead of zeroing them to `null_buffer_view`.
     static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// `(start, end)` CPU handle range of this thread's non-shader-visible `MirrorCache` heap.
+    static MIRROR_CACHE_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// True when `at` belongs to one of this thread's private CPU-only descriptor heaps
-/// (`staged(false, 1)` or `ListViews`), where `move_raw` may safely patch the AMD descriptor.
+/// (`staged(false, 1)`, `ListViews`, or `MirrorCache`), where `CopyDescriptorsSimple`
+/// and `move_raw` may safely read/patch the AMD descriptor.
 #[inline]
 fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
         return true;
     }
     let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
-    start != 0 && at.ptr >= start && at.ptr < end
+    if start != 0 && at.ptr >= start && at.ptr < end {
+        return true;
+    }
+    let (mstart, mend) = MIRROR_CACHE_RANGE.with(std::cell::Cell::get);
+    mstart != 0 && at.ptr >= mstart && at.ptr < mend
 }
 
 /// Action returned by [`HostHeap::make_listed_step_in`] borrowing cached buffer/view
@@ -7622,7 +7630,7 @@ struct MirrorCache {
     step: usize,
     made: std::collections::HashMap<
         u64,
-        (u32, bool, (u64, u64), Kept),
+        (u32, bool, u64, Kept),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     begun: u64,
@@ -7630,7 +7638,7 @@ struct MirrorCache {
 
 impl MirrorCache {
     const SLOTS: u32 = 65536;
-    const FRAMES: u64 = 240;
+    const FRAMES: u64 = 60;
 
     fn new() -> Option<Self> {
         let host = host()?;
@@ -7649,6 +7657,7 @@ impl MirrorCache {
                 .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
                 as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            MIRROR_CACHE_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
             Some(MirrorCache {
                 heap,
                 start,
@@ -7694,7 +7703,7 @@ fn made_view_direct(
         keep(kept.as_ref());
         return Some((twinned(view), false));
     }
-    let stamp = crate::shadow::copies_stamp();
+    let removed = crate::shadow::buffers_removed();
     let has_twin_slot = index < heap.twins.len() as u32;
     MIRROR_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -7707,7 +7716,7 @@ fn made_view_direct(
             return Some((twinned(view), false));
         };
         if let Some((place, has_twin, made_at, kept)) = cache.made.get(&key)
-            && *made_at == stamp
+            && *made_at == removed
         {
             heap.put_direct(index, cache.slot(*place));
             if *has_twin && has_twin_slot {
@@ -7737,7 +7746,7 @@ fn made_view_direct(
             heap.put_direct(heap.raw + index, cache.slot(place + 1));
         }
         keep(kept.as_ref());
-        cache.made.insert(key, (place, has_twin, stamp, kept));
+        cache.made.insert(key, (place, has_twin, removed, kept));
         Some((has_twin, true))
     })
 }

@@ -6094,16 +6094,6 @@ pub(crate) fn buffers_removed() -> u64 {
     BUFFERS_REMOVED.load(Ordering::Acquire)
 }
 
-/// Monotonic stamp `(changed, removed)` of host shadow buffers/windows for
-/// thread-local descriptor mirroring caches (`MirrorCache`).
-#[inline]
-pub(crate) fn copies_stamp() -> (u64, u64) {
-    (
-        BUFFERS_CHANGED.load(Ordering::Acquire),
-        BUFFERS_REMOVED.load(Ordering::Acquire),
-    )
-}
-
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
 /// O(1) direct-mapped 4 MiB cell cache for non-overlapping loose windows and
@@ -6996,9 +6986,10 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     if !inserted {
         drop(candidate);
     }
-    if !evicted.is_empty() {
-        BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
-    }
+    // Evicted entries had `Arc::strong_count == 1 && references(&buffer) == 1`,
+    // so no `ListViews`, `MirrorCache`, or `HostList` holds any of them — do NOT
+    // bump `BUFFERS_REMOVED` (which used to wipe every thread's descriptor cache
+    // ~once per frame).
     for old in evicted {
         crate::host::retire(old);
     }

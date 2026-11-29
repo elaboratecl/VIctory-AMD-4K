@@ -4134,9 +4134,9 @@ impl State {
                 let frame = if views.is_some() { crate::frame::current() } else { 0 };
                 if let Some(v) = views.as_deref_mut() {
                     let buffers_gen = crate::shadow::buffers_removed();
-                    if v.is_stale(host.id(), frame, buffers_gen) {
+                    if v.is_stale(frame, buffers_gen) {
                         copy_batch.flush();
-                        v.reset(host.id(), frame, buffers_gen);
+                        v.reset(frame, buffers_gen);
                     }
                 }
                 for k in 0..n {
