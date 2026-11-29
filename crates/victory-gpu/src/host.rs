@@ -1050,7 +1050,9 @@ static IDLE_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 fn idle_split_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_SPLIT").is_none_or(|v| v != "0"))
+    // Opt-in only: Stage 43 live A/B showed splitting @sub#8 added +1.5 ms `card`
+    // overhead without reducing the pre-submit `lane_empty` gap.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_SPLIT").is_some_and(|v| v == "1"))
 }
 
 /// Of the thread that holds the submission lock: the microseconds it has

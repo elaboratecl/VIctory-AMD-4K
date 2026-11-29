@@ -1234,9 +1234,10 @@ impl State {
             }
             t => t,
         };
-        // SAFETY: an open list.
+        // SAFETY: an open list; pure IA state does not require flushing held barriers.
         unsafe {
             list.list
+                .raw()
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
     }
@@ -1690,7 +1691,9 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
-        let l = &list.list;
+        // Pure IA state (`IASetVertexBuffers`/`IASetIndexBuffer`) via `raw()`
+        // keeps held barriers coalescing until the actual draw flushes them.
+        let l = list.list.raw();
         // Vertex buffers the input layout reads (skipped completely for mesh
         // pipelines where `p.slots == 0` — avoids 768 B stack zero + 32 iters).
         if p.slots != 0 {

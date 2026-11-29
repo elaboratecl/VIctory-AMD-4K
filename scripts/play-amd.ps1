@@ -243,7 +243,9 @@ $envMap = [ordered]@{
     VICTORY_PORT_PRIVATE_MAX_MB    = '16'
     VICTORY_PORT_DESCRIPTORS       = '1'
     VICTORY_PORT_CONSTANTS_ORDER   = '1'
-    VICTORY_PORT_CONSTANTS_ORDER_ALONE = '1'
+    # Batch consecutive in-place indirect draws after the last buffer-writing shader
+    # instead of 386 individual compute->graphics clamp flushes/frame (Option B).
+    VICTORY_PORT_CONSTANTS_ORDER_ALONE = '0'
     VICTORY_LOG_TOP_COPIES         = '1'
     VICTORY_SYNC_FINE              = '1'
     VICTORY_HEAP_SYNC_EARLY        = '4'

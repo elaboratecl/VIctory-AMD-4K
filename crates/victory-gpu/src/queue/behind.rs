@@ -755,7 +755,7 @@ static IDLE_UNJOINED: AtomicU64 = AtomicU64::new(0);
 
 fn join_idle_skip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_IDLE_SKIP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_IDLE_SKIP").is_some_and(|v| v == "1"))
 }
 
 /// How many submissions may be in the line when a submit call returns
