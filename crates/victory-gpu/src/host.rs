@@ -5428,10 +5428,16 @@ impl Host {
         taking.end();
         CARD_PHASE_US[1].fetch_add(t_send.elapsed().as_micros() as u64, Ordering::Relaxed);
         let t_rec = std::time::Instant::now();
-        // Build `plan_ranges` BEFORE recording `sync` so `sync` and `check`
-        // command lists can be recorded in parallel across two threads.
+        // Build `plan_ranges` and coalesced GPU `check_items` BEFORE recording
+        // `sync` so `sync` and `check` command lists can be recorded in parallel
+        // across two threads. Coalescing per-shadow declared spans at 64 KiB
+        // piece granularity (`joined_piece_runs`) eliminates duplicate/adjacent
+        // GPU compare dispatches, redundant VRAM reads, and `mode == 2` hash
+        // races on shared pieces while preserving exact per-range byte spans.
         let mut plan_ranges: Vec<CardRange> = Vec::new();
+        let mut check_items: Vec<(u64, u64, crate::shadow::CardSpan, u32, u32, u32)> = Vec::new();
         let mut at = work.taken;
+        let declared_mode = if flown { 2 } else { 1 };
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -5442,31 +5448,73 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let mut raw_spans: Vec<(usize, usize, crate::shadow::CardSpan)> = Vec::with_capacity(spans.len());
             for (from, to) in spans {
-                let Some(span) = shadow.card_span(from, to) else {
-                    continue;
-                };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan_ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
+                if let Some(span) = shadow.card_span(from, to) {
+                    raw_spans.push((from, to, span));
+                }
+            }
+            if raw_spans.is_empty() {
+                continue;
+            }
+            let card_before_va = shadow.card_sides().and_then(|(_, before, _)| {
+                let before = before?;
+                // SAFETY: `shadow` and `before` are live committed D3D12 buffers.
+                Some(unsafe { (shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress()) })
+            });
+            if let Some((buf_va, before_va)) = card_before_va {
+                let size = shadow.card_hash_size() as u32;
+                let runs = crate::shadow::joined_piece_runs(raw_spans.iter().map(|&(_, _, s)| s).collect());
+                let mut run_ats: Vec<Option<u32>> = Vec::with_capacity(runs.len());
+                for run in &runs {
+                    if u64::from(at + run.pieces) * 4 <= work.differs.2 {
+                        run_ats.push(Some(at));
+                        check_items.push((buf_va, before_va, *run, size, at, declared_mode));
+                        at += run.pieces;
+                    } else {
+                        run_ats.push(None);
+                    }
+                }
+                for (from, to, span) in raw_spans {
+                    let idx = runs.partition_point(|r| r.first + r.pieces <= span.first);
+                    let (range_at, compared) = match run_ats.get(idx).copied().flatten() {
+                        Some(base) => (base + (span.first - runs[idx].first), true),
+                        None => (0, false),
+                    };
+                    plan_ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (from, to),
+                        span,
+                        at: range_at,
+                        compared,
+                        picked: false,
+                    });
+                }
+            } else {
+                for (from, to, span) in raw_spans {
+                    plan_ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (from, to),
+                        span,
+                        at: 0,
+                        compared: false,
+                        picked: false,
+                    });
                 }
             }
         }
         for (shadow, from, len) in looked {
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let card_before_va = shadow.card_sides().and_then(|(_, before, _)| {
+                let before = before?;
+                // SAFETY: `shadow` and `before` are live committed D3D12 buffers.
+                Some(unsafe { (shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress()) })
+            });
             if let Some(span) = shadow.card_span(*from, from + len)
-                && twin
+                && let Some((buf_va, before_va)) = card_before_va
                 && u64::from(at + span.pieces) * 4 <= work.differs.2
             {
+                let size = shadow.card_hash_size() as u32;
+                check_items.push((buf_va, before_va, span, size, at, 1));
                 plan_ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (*from, from + len),
@@ -5479,19 +5527,6 @@ impl Host {
             }
         }
         work.taken = at;
-        let check_items: Vec<(u64, u64, crate::shadow::CardSpan, u32, u32, u32)> = plan_ranges
-            .iter()
-            .filter(|r| r.compared)
-            .filter_map(|r| {
-                let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                    return None;
-                };
-                // SAFETY: `r.shadow` and `before` are live committed D3D12 buffers.
-                let (buf_va, before_va) = unsafe { (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress()) };
-                let mode = if flown && !r.picked { 2 } else { 1 };
-                Some((buf_va, before_va, r.span, size as u32, r.at, mode))
-            })
-            .collect();
         let has_check = !check_items.is_empty();
         let sync_slot = if !dirty.is_empty() {
             Some(work.sync.pop().or_else(|| self.make_prelude()).unwrap_or_else(|| {
@@ -5525,9 +5560,17 @@ impl Host {
                 list.SetComputeRootSignature(root);
                 list.SetPipelineState(pso);
                 list.SetComputeRootUnorderedAccessView(3, differs_va);
+                let mut last_buf = 0u64;
+                let mut last_before = 0u64;
                 for &(buf_va, before_va, span, size, at, mode) in items {
-                    list.SetComputeRootShaderResourceView(1, buf_va);
-                    list.SetComputeRootUnorderedAccessView(2, before_va);
+                    if buf_va != last_buf {
+                        list.SetComputeRootShaderResourceView(1, buf_va);
+                        last_buf = buf_va;
+                    }
+                    if before_va != last_before {
+                        list.SetComputeRootUnorderedAccessView(2, before_va);
+                        last_before = before_va;
+                    }
                     card_pass(list, &span, size, at, mode);
                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                 }

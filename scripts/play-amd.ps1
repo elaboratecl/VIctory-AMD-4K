@@ -219,6 +219,9 @@ Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Na
 # Auto-scale worker pools conservatively to avoid CPU oversubscription (proven on Ryzen 5 5600 6c/12t!).
 $wideThreads = if ($cpus -ge 24) { '8' } elseif ($cpus -ge 16) { '6' } else { '4' }
 $landThreads = if ($cpus -ge 24) { '8' } elseif ($cpus -ge 16) { '6' } else { '4' }
+# On <=6c/12t CPUs, pinning victory-submit to its own physical core reserves 16.7% of total CPU
+# while victory-submit uses ~41% of 1 thread, crowding the 5 title workers + wide/relay onto 5 cores.
+$laneCore    = if ($cpus -ge 16) { '1' } else { '0' }
 
 # Battle-tested AMD Radeon RX 6800 / RDNA2+ baseline (Stages 1-15).
 $envMap = [ordered]@{
@@ -271,7 +274,7 @@ $envMap = [ordered]@{
     VICTORY_EXACT_SYNC             = '1'
     VICTORY_SHADOW_POOL            = '1'
     VICTORY_DEFER_RESIDENT         = '1'
-    VICTORY_LANE_CORE              = '1'
+    VICTORY_LANE_CORE              = $laneCore
     VICTORY_JOIN_PARTS             = '8'
     VICTORY_CARD_STEPS             = '2'
     VICTORY_PLACED_ORDER           = '1'

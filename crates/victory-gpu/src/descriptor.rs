@@ -1346,22 +1346,57 @@ fn shape_hash(shape: &Shape) -> usize {
 const TLS_ID_SLOTS: usize = 256;
 const TLS_VAL_SLOTS: usize = 64;
 
+/// Compact `Copy` subset of [`View`] cached in [`VIEW_BY_SLOT`] for `kind == 0`
+/// table entries (excludes `View::Placed` [128 B] and `View::ConsoleSampler`
+/// [112 B]). Shrinks each TLS slot from 144 bytes to 80 bytes with zero `Drop`
+/// glue so 1024 slots (80 KiB) stay L2-resident and cut `VIEWS` RwLock bounces.
+#[derive(Clone, Copy)]
+enum CachedView {
+    Constant(u64, u32),
+    Shader(usize, Option<[u32; 10]>),
+    Unordered(usize, usize, Option<[u32; 10]>),
+    Sampler([u32; 13]),
+}
+
+impl CachedView {
+    #[inline]
+    fn from_view(view: &View) -> Option<Self> {
+        match *view {
+            View::Constant(a, s) => Some(Self::Constant(a, s)),
+            View::Shader(r, d) => Some(Self::Shader(r, d)),
+            View::Unordered(r, c, d) => Some(Self::Unordered(r, c, d)),
+            View::Sampler(d) => Some(Self::Sampler(d)),
+            View::ConsoleSampler(_) | View::Placed(..) => None,
+        }
+    }
+
+    #[inline]
+    fn into_view(self) -> View {
+        match self {
+            Self::Constant(a, s) => View::Constant(a, s),
+            Self::Shader(r, d) => View::Shader(r, d),
+            Self::Unordered(r, c, d) => View::Unordered(r, c, d),
+            Self::Sampler(d) => View::Sampler(d),
+        }
+    }
+}
+
 thread_local! {
     static SHAPE_BY_ID: std::cell::RefCell<Vec<(u32, Shape)>> = const { std::cell::RefCell::new(Vec::new()) };
     static SHAPE_BY_VAL: std::cell::RefCell<Vec<(u32, Shape)>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Direct-mapped 256-slot TLS cache for `kind == 0` `view_at(i, generation)`,
+    /// Direct-mapped 1024-slot TLS cache for `kind == 0` `view_at(i, generation)`,
     /// validated by `FORGET_GEN` so `HostHeap::mirror` / `sync_heaps` skip `VIEWS.read()`.
-    static VIEW_BY_SLOT: std::cell::RefCell<Vec<(u32, u32, u64, View)>> =
+    static VIEW_BY_SLOT: std::cell::RefCell<Vec<(u32, u32, u64, CachedView)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-const TLS_VIEW_SLOTS: usize = 256;
+const TLS_VIEW_SLOTS: usize = 1024;
 
 #[inline]
 fn tls_view_idx(i: u32, generation: u32) -> usize {
     let h = (i ^ generation.rotate_left(13)).wrapping_mul(0x9E37_79B9);
-    ((h >> 24) as usize) & (TLS_VIEW_SLOTS - 1)
+    ((h >> 22) as usize) & (TLS_VIEW_SLOTS - 1)
 }
 
 fn tls_shape_get(id: u32) -> Option<Shape> {
@@ -1607,7 +1642,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             let cached = VIEW_BY_SLOT.with(|cell| {
                 let map = cell.borrow();
                 let entry = map.get(idx)?;
-                (entry.0 == i && entry.1 == generation && entry.2 == fgen).then(|| entry.3.clone())
+                (entry.0 == i && entry.1 == generation && entry.2 == fgen).then(|| entry.3.into_view())
             });
             if let Some(view) = cached {
                 return Some(view);
@@ -1618,13 +1653,15 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
                 (*current == generation).then(|| view.clone())?
             };
             let fgen_after = FORGET_GEN.load(std::sync::atomic::Ordering::Acquire);
-            if fgen_after == fgen {
+            if fgen_after == fgen
+                && let Some(cached_view) = CachedView::from_view(&view)
+            {
                 VIEW_BY_SLOT.with(|cell| {
                     let mut map = cell.borrow_mut();
                     if map.is_empty() {
-                        map.resize_with(TLS_VIEW_SLOTS, || (0, 0, 0, View::Constant(0, 0)));
+                        map.resize_with(TLS_VIEW_SLOTS, || (0, 0, 0, CachedView::Constant(0, 0)));
                     }
-                    map[idx] = (i, generation, fgen, view.clone());
+                    map[idx] = (i, generation, fgen, cached_view);
                 });
             }
             Some(view)
