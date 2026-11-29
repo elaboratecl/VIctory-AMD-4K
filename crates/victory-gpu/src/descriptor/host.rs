@@ -3417,6 +3417,7 @@ impl HostHeap {
         used_kind: Option<victory_shader::ResourceType>,
         is_selected: bool,
         list_epoch: u64,
+        list_refresh_gen: u64,
         tested_depth_id: usize,
         title_slot: Option<u32>,
     ) -> Option<(ListedStep<'a>, bool)> {
@@ -3524,13 +3525,16 @@ impl HostHeap {
                     if is_exact {
                         LV_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // Copy directly from `slot_of(at)` without flushing the
-                        // entire 256-slot `batch` (preserves batching for normal views).
-                        self.put_direct(index, slot_of(at));
+                        // entire 256-slot `batch` (preserves batching for normal views);
+                        // fuse main + raw twin into one `CopyDescriptors(2)` call.
                         if twin && twins {
-                            self.put_direct(self.raw + index, slot_of(at + 1));
+                            self.put_pair_direct(index, slot_of(at), slot_of(at + 1));
                             self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                        } else if twins {
-                            self.clear_twin_batched(index, batch);
+                        } else {
+                            self.put_direct(index, slot_of(at));
+                            if twins {
+                                self.clear_twin_batched(index, batch);
+                            }
                         }
                         self.dynamic_keep(list, index, kept.as_ref());
                         let kind = used_kind.or_else(|| is_selected.then_some(crate::draw::view_kind(&view)).flatten());
@@ -3609,8 +3613,8 @@ impl HostHeap {
             None => ListedStep::Done,
             Some(k) => {
                 if k == victory_shader::ResourceType::Srv
-                    && made.listed.ready.0 == list_epoch
-                    && made.listed.ready.1 == tested_depth_id
+                    && ((made.listed.ready.1 == usize::MAX && made.listed.ready.0 == list_refresh_gen)
+                        || (made.listed.ready.0 == list_epoch && made.listed.ready.1 == tested_depth_id))
                 {
                     if made.listed.ready.2 {
                         ListedStep::ReadyDepth
@@ -3621,7 +3625,11 @@ impl HostHeap {
                     && let Some(resolved) = made.buffer_info.as_ref()
                 {
                     if k == victory_shader::ResourceType::Srv {
-                        made.listed.ready = (list_epoch, tested_depth_id, false);
+                        if resolved.1.is_none() {
+                            made.listed.ready = (list_refresh_gen, usize::MAX, false);
+                        } else {
+                            made.listed.ready = (list_epoch, tested_depth_id, false);
+                        }
                     }
                     ListedStep::ReadBuffer(k, resolved)
                 } else {
@@ -8094,6 +8102,19 @@ impl ListViews {
         }
         let idx = self.lookup_ref(Self::key(words))?;
         self.entries[idx as usize].buffer_info.as_ref()
+    }
+
+    /// Returns `(&view, buffer_info, is_tex)` for a cached `ListViews` entry
+    /// in one lookup so `fresh_tables` hits skip `descriptor::view` and
+    /// `buffer_copy_with_parent` on textures.
+    #[inline]
+    pub(crate) fn entry_ref(&self, words: [u32; 3]) -> Option<(&View, Option<&ResolvedBuffer>, bool)> {
+        if words[0] != super::VIEW_TAG {
+            return None;
+        }
+        let idx = self.lookup_ref(Self::key(words))?;
+        let e = &self.entries[idx as usize];
+        Some((&e.view, e.buffer_info.as_ref(), e.listed.texture))
     }
 
     #[inline]
