@@ -906,21 +906,20 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range). Overridable via `VICTORY_ASK_GAP_MB` (default 32 MiB inside a
-/// single private write-watched reservation).
+/// Ranges of one submission closer than this are asked about together inside
+/// one private reservation. Larger gaps (8–32 MiB) sweep unrelated hot title
+/// pages into `ResetWriteWatch`, triggering `MiMakePteClean` + `KiPageFault` /
+/// `MiValidFault` storms on title threads. Default 256 KiB (`VICTORY_ASK_GAP_KB`).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 fn ahead_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
-        let mb = std::env::var("VICTORY_ASK_GAP_MB")
+        let kb = std::env::var("VICTORY_ASK_GAP_KB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(32)
-            .clamp(1, 256);
-        (mb << 20) / PAGE
+            .unwrap_or(256)
+            .min(64 << 10);
+        (kb << 10) / PAGE
     })
 }
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
@@ -1430,8 +1429,7 @@ fn cached_reservation_of(
 /// close enough by [`AHEAD_GAP`] or by the smaller of the two's sizes, and not
 /// over `max_span` in all.
 fn joins_in(first: usize, last: usize, next: (usize, usize), max_span: usize) -> bool {
-    last.max(next.1) - first <= max_span
-        && next.0.saturating_sub(last) <= ahead_gap().max((last - first).min(next.1 - next.0))
+    last.max(next.1) - first <= max_span && next.0.saturating_sub(last) <= ahead_gap()
 }
 
 /// [`ask_once`] grouped per private write-watched reservation so no
