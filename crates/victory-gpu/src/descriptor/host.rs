@@ -3202,6 +3202,38 @@ impl HostHeap {
         if self.sampler {
             return Vec::new();
         }
+        // Fast path for `View::Constant`: never a texture, never a placed view,
+        // never a bindless buffer stride/address. Skip PCIe WC writes to `self.strides`
+        // unless this slot previously held a buffer view (`self.buffers.remove(index)`).
+        if matches!(view, Some(View::Constant(..))) {
+            let frame = crate::frame::current();
+            if self.queued.may(index) {
+                self.queue_texture(index, false, seen, frame);
+            }
+            let in_spans = {
+                let bit = 1u64 << (index % 64);
+                self.spanned
+                    .0
+                    .get(index as usize / 64)
+                    .is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+            };
+            if in_spans || !spans_quick() {
+                let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                placed.forget(index);
+                self.spanned.remove(index);
+            }
+            if self.buffers.remove(index) {
+                if let Some((_, _, data)) = &self.strides
+                    && index < victory_shader::emit::SLOT_STRIDES_COUNT
+                {
+                    // SAFETY: inside the mapping.
+                    unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+                    write_view_address(*data, index, None);
+                }
+                self.changed.put(index);
+            }
+            return Vec::new();
+        }
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
@@ -4311,7 +4343,7 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw).map(|(view, ..)| view)
+        self.mirror_inner(index, handle, for_draw, false).map(|(view, ..)| view)
     }
 
     /// Draw-time [`HostHeap::mirror`] returning `(view, resolved_buffer, is_tex)`
@@ -4321,8 +4353,9 @@ impl HostHeap {
         &self,
         index: u32,
         handle: u64,
+        sample_sub: bool,
     ) -> Option<(View, Option<ResolvedBuffer>, bool)> {
-        self.mirror_inner(index, handle, true)
+        self.mirror_inner(index, handle, true, sample_sub)
     }
 
     fn mirror_inner(
@@ -4330,6 +4363,7 @@ impl HostHeap {
         index: u32,
         handle: u64,
         for_draw: bool,
+        sample_sub: bool,
     ) -> Option<(View, Option<ResolvedBuffer>, bool)> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
@@ -4361,9 +4395,13 @@ impl HostHeap {
             let is_tex = is_texture_view(&view);
             return Some((view, None, is_tex));
         }
+        let mt0 = sample_sub.then(std::time::Instant::now);
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        if let Some(t0) = mt0 {
+            MIRROR_SUB_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -4388,7 +4426,11 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
+            let nt0 = sample_sub.then(std::time::Instant::now);
             let stale = self.note_buffer(index, Some(&view), for_draw);
+            if let Some(t0) = nt0 {
+                MIRROR_SUB_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -4490,6 +4532,7 @@ impl HostHeap {
             if shown != next_key {
                 self.made.set(index, next_key);
             }
+            let mkt0 = sample_sub.then(std::time::Instant::now);
             let mirrored = if later {
                 self.keep_ref(index, None);
                 None
@@ -4498,8 +4541,22 @@ impl HostHeap {
                     self.keep_ref(index, res);
                 })
             };
+            if let Some(t0) = mkt0 {
+                MIRROR_SUB_NS[2].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let cpt0 = sample_sub.then(std::time::Instant::now);
             match mirrored {
                 Some((has_twin, already_put, resolved, is_tex)) => {
+                    if for_draw {
+                        let cat = if matches!(view, View::Constant(..)) {
+                            0
+                        } else if is_tex {
+                            2
+                        } else {
+                            1
+                        };
+                        MIRROR_CHG_CNT[cat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     resolved_out = resolved;
                     is_tex_out = Some(is_tex);
                     if !already_put {
@@ -4537,6 +4594,9 @@ impl HostHeap {
                     }
                     self.clear_twin(index);
                 }
+            }
+            if let Some(t0) = cpt0 {
+                MIRROR_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -8196,6 +8256,19 @@ static LV_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 pub(crate) fn take_list_views_stats() -> [u64; 8] {
     std::array::from_fn(|i| LV_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 1-in-64 sampled `mirror_for_draw` sub-phase timers in nanoseconds:
+/// `[0: lock+view_at, 1: note_buffer, 2: made_view_direct, 3: put/copy]`.
+static MIRROR_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Exact per-frame counts of `mirror_for_draw` descriptor creations: `[0: cbv, 1: buf, 2: tex]`.
+static MIRROR_CHG_CNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn take_mirror_stats() -> ([u64; 4], [u64; 3]) {
+    (
+        std::array::from_fn(|i| MIRROR_SUB_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed)),
+        std::array::from_fn(|i| MIRROR_CHG_CNT[i].swap(0, std::sync::atomic::Ordering::Relaxed)),
+    )
 }
 
 /// Flushes any pending descriptor copies recorded on this thread before a

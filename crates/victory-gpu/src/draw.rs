@@ -661,9 +661,15 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// 1-in-16 sampled `State::bind` sub-phase timers in nanoseconds (extrapolated x16)
 /// across all recording threads: `[0: early, 1: t_check_direct, 2: t_hash_hit, 3: t_miss, 4: pso_heaps, 5: roots_ud]`.
 static BIND_PHASE_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-/// Sub-breakdown of `miss` (`BIND_PHASE_NS[3]`, 1-in-16 sampled):
+/// Sub-breakdown of `miss` (`BIND_PHASE_NS[3]`, 1-in-64 sampled):
 /// `[0: make_listed_step_in, 1: readable_step, 2: null_fast, 3: fallback_view]`.
 static MISS_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Sub-breakdown of `chk` (`BIND_PHASE_NS[1]`, 1-in-64 sampled):
+/// `[0: scan_groups, 1: direct_hits, 2: mirror_call, 3: post_mirror_rd]`.
+static CHK_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Exact per-frame direct-entry counters:
+/// `[0: cbv_fast_hit, 1: direct_ready_hit, 2: direct_meta_hit, 3: mirror_calls]`.
+static CHK_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MISS_NULL_SLOTS: AtomicU64 = AtomicU64::new(0);
 static MISS_FALLBACK_SLOTS: AtomicU64 = AtomicU64::new(0);
 static BIND_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -682,6 +688,13 @@ pub(crate) fn bind_phase_line(frames: f64) {
     let ms: [f64; 4] = std::array::from_fn(|i| {
         MISS_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 * 64.0 / 1e6 / f
     });
+    let cs: [f64; 4] = std::array::from_fn(|i| {
+        CHK_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 * 64.0 / 1e6 / f
+    });
+    let cc: [f64; 4] = std::array::from_fn(|i| CHK_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / f);
+    let (m_ns, m_cnt) = crate::descriptor::host::take_mirror_stats();
+    let m_ms: [f64; 4] = std::array::from_fn(|i| m_ns[i] as f64 * 64.0 / 1e6 / f);
+    let m_c: [f64; 3] = std::array::from_fn(|i| m_cnt[i] as f64 / f);
     let lv = crate::descriptor::host::take_list_views_stats();
     let lv_f: [f64; 8] = std::array::from_fn(|i| lv[i] as f64 / f);
     let nulls = MISS_NULL_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
@@ -694,6 +707,12 @@ pub(crate) fn bind_phase_line(frames: f64) {
              lv hit={:.0} cbv={:.0} tex={:.0} buf={:.0} exact={:.0} null={:.0} fb={:.0} rst(age={:.1} full={:.1} buf={:.1})",
             bp[0], bp[1], bp[2], bp[3], ms[0], ms[1], ms[2], ms[3], bp[4], bp[5],
             lv_f[0], lv_f[1], lv_f[2], lv_f[7], lv_f[6], nulls, fbs, lv_f[3], lv_f[4], lv_f[5]
+        );
+        tracing::info!(
+            "chk detail per frame: scan={:.1} hits={:.1} mir={:.1}(lk={:.1} note={:.1} make={:.1} copy={:.1}) rd={:.1} | \
+             cnt cbv_h={:.0} dr_h={:.0} dm_h={:.0} mir={:.0} chg(cbv={:.0} buf={:.0} tex={:.0})",
+            cs[0], cs[1], cs[2], m_ms[0], m_ms[1], m_ms[2], m_ms[3], cs[3],
+            cc[0], cc[1], cc[2], cc[3], m_c[0], m_c[1], m_c[2]
         );
     }
 }
@@ -4128,7 +4147,10 @@ impl State {
         table: u64,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
+        sample_sub: bool,
+        chk_ns: &mut [u64; 4],
     ) {
+        let t_entry = sample_sub.then(std::time::Instant::now);
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(index) = heap.index(handle) else {
             return;
@@ -4140,7 +4162,11 @@ impl State {
         let quick_hit = has_tag && host.quick_matches(index, rec_key);
         // Fast path 1: already-mirrored CBVs need neither `readable` nor `list.epoch()`.
         if u.kind == ResourceType::Cbv && quick_hit {
+            CHK_COUNTS[0].fetch_add(1, Ordering::Relaxed);
             host.slot_tabled(index);
+            if let Some(t0) = t_entry {
+                chk_ns[1] += t0.elapsed().as_nanos() as u64;
+            }
             return;
         }
         let cache_ok = has_tag && u.kind != ResourceType::Uav;
@@ -4165,8 +4191,12 @@ impl State {
                     && ((e.4 == usize::MAX && e.3 == refresh_gen)
                         || (e.4 == tested.0 && e.3 == epoch))
                 {
+                    CHK_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                     if e.6 {
                         TESTED_DEPTH.set((tested.0, true));
+                    }
+                    if let Some(t0) = t_entry {
+                        chk_ns[1] += t0.elapsed().as_nanos() as u64;
                     }
                     return;
                 }
@@ -4176,26 +4206,45 @@ impl State {
             let buf_gen = crate::shadow::buffers_removed();
             let frame = crate::frame::current();
             if let Some(handled) = direct_meta_run(list, u.kind, buf_gen, frame, rec_key, tested, host, index) {
+                CHK_COUNTS[2].fetch_add(1, Ordering::Relaxed);
                 if cache_ok {
                     let (stamp, depth_key, depth_hit) = match handled {
                         DirectHandled::BufNoParent => (refresh_gen, usize::MAX, false),
                         DirectHandled::BufRedirected => (list.epoch(), tested.0, false),
                         DirectHandled::Tex(dh) => (list.epoch(), tested.0, dh),
-                        DirectHandled::Const => return,
+                        DirectHandled::Const => {
+                            if let Some(t0) = t_entry {
+                                chk_ns[1] += t0.elapsed().as_nanos() as u64;
+                            }
+                            return;
+                        }
                     };
                     let cache = self
                         .direct_ready
                         .get_or_insert_with(|| Box::new([(0, 0, 0, 0, 0, 0, false); 1024]));
                     cache[slot_idx] = (ready_gen, handle, rec_key, stamp, depth_key, kind_u8, depth_hit);
                 }
+                if let Some(t0) = t_entry {
+                    chk_ns[1] += t0.elapsed().as_nanos() as u64;
+                }
                 return;
             }
         }
-        if let Some((view, resolved, is_tex)) = host.mirror_for_draw(index, handle) {
+        CHK_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        let t_mir = sample_sub.then(std::time::Instant::now);
+        let mirrored = host.mirror_for_draw(index, handle, sample_sub);
+        if let Some(t0) = t_mir {
+            chk_ns[2] += t0.elapsed().as_nanos() as u64;
+        }
+        let t_rd = sample_sub.then(std::time::Instant::now);
+        if let Some((view, resolved, is_tex)) = mirrored {
             let (stamp, depth_key, depth_hit, meta) = if matches!(view, View::Constant(..)) {
                 host.slot_tabled(index);
                 if has_tag {
                     direct_meta_insert(crate::shadow::buffers_removed(), crate::frame::current(), rec_key, DirectMeta::Const);
+                }
+                if let Some(t0) = t_rd {
+                    chk_ns[3] += t0.elapsed().as_nanos() as u64;
                 }
                 return;
             } else if !is_tex {
@@ -4235,6 +4284,9 @@ impl State {
                 cache[slot_idx] = (ready_gen, handle, rec_key, stamp, depth_key, kind_u8, depth_hit);
             }
         }
+        if let Some(t0) = t_rd {
+            chk_ns[3] += t0.elapsed().as_nanos() as u64;
+        }
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4260,6 +4312,8 @@ impl State {
         sample_sub: bool,
     ) -> Few<(u8, u32), 16> {
         let mut tt = sample.then(std::time::Instant::now);
+        let mut chk_ns = [0u64; 4];
+        let t_scan = sample_sub.then(std::time::Instant::now);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         let direct_cbv = crate::livecfg::get_bool(crate::livecfg::Key::ExpDirectCbv).unwrap_or(false)
@@ -4299,6 +4353,9 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        if let Some(t0) = t_scan {
+            chk_ns[0] += t0.elapsed().as_nanos() as u64;
+        }
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
@@ -4310,7 +4367,14 @@ impl State {
                     None
                 };
                 if let Some((table, heap, host)) = resolved {
-                    self.table_entry_in(list, &group.entries[e], table, heap, host);
+                    self.table_entry_in(list, &group.entries[e], table, heap, host, sample_sub, &mut chk_ns);
+                }
+            }
+        }
+        if sample_sub {
+            for i in 0..4 {
+                if chk_ns[i] != 0 {
+                    CHK_SUB_NS[i].fetch_add(chk_ns[i], Ordering::Relaxed);
                 }
             }
         }
@@ -5930,11 +5994,11 @@ fn direct_meta_run(
 
 /// Returns `true` when every `ResourceType::Cbv` entry in `entries` at `table`
 /// points to an in-place Port-5 constant buffer (`shadow.in_place() && raw_ok(offset)`),
-/// using a 512-slot per-thread direct-mapped cache invalidated by `buffers_removed()`.
+/// using a 4096-slot per-thread direct-mapped cache invalidated by `buffers_removed()`.
 fn all_cbvs_in_place(table: u64, entries: &[UsedResource]) -> bool {
     thread_local! {
-        static CBV_INPLACE_CACHE: std::cell::RefCell<Box<[(u64, u64, u8); 512]>> =
-            std::cell::RefCell::new(Box::new([(0, 0, 0); 512]));
+        static CBV_INPLACE_CACHE: std::cell::RefCell<Box<[(u64, u64, u8); 4096]>> =
+            std::cell::RefCell::new(Box::new([(0, 0, 0); 4096]));
     }
     let buf_gen = crate::shadow::buffers_removed().wrapping_add(1);
     CBV_INPLACE_CACHE.with(|cell| {
@@ -5950,7 +6014,7 @@ fn all_cbvs_in_place(table: u64, entries: &[UsedResource]) -> bool {
                 return false;
             }
             let rec_key = (u64::from(words[2]) << 32) | u64::from(words[1]);
-            let slot = ((rec_key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize;
+            let slot = ((rec_key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 52) as usize;
             let entry = cache[slot];
             let ok = if entry.0 == buf_gen && entry.1 == rec_key && entry.2 != 0 {
                 entry.2 == 2
