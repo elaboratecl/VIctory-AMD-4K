@@ -1031,6 +1031,15 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// the newest signal and notes the moment the card reached it with nothing
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Lock-free mirror of whether the GPU direct queue currently has zero queued
+/// submissions (`CardClock` saw the latest fence signal complete).
+static CARD_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn card_is_idle() -> bool {
+    CARD_IDLE.load(Ordering::Relaxed)
+}
+
 /// Breakdown of `title_idle` (`idle - behind`) by `victory-submit`'s `LANE_STATE`
 /// at the moment the GPU queue ran dry: `[0=lane_empty, 1=wait_fence, 2=wait_value, 3=wait_folded, 4=lane_active_outside_submit]`.
 static CARD_IDLE_BY_LANE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -1105,6 +1114,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
+            CARD_IDLE.store(true, Ordering::Relaxed);
             state.1 = Some((std::time::Instant::now(), worked(), crate::queue::lane_state()));
         }
     }
@@ -5308,6 +5318,7 @@ impl Host {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        CARD_IDLE.store(false, Ordering::Relaxed);
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
@@ -7387,7 +7398,7 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
-            if let Some([front, behind]) = self.span_lists() {
+            if let Some([front, behind]) = self.span_lists(runs.len() as u32) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
@@ -8149,25 +8160,31 @@ impl HostList {
         let held_before = self.list.held_counts();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            static CLOSE_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let fail_n = CLOSE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+            let log_it = fail_n <= 4 || fail_n.is_multiple_of(64);
             let (copies, uploads, kept, backs) = {
                 let d = self.deferred();
                 (d.copies.len(), d.uploads.len(), d.kept.len(), d.backs.len())
             };
             let states = self.states.lock().unwrap_or_else(|e| e.into_inner()).len();
             let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner()).len();
-            tracing::error!(
-                error = %e,
-                copies,
-                uploads,
-                kept,
-                backs,
-                states,
-                twins,
-                held_legacy = held_before.0,
-                held_global = held_before.1,
-                last_gb = ?last_gb.map(|v| format!("{v:#x}")),
-                "a host command list did not close; attempting fresh-allocator recovery"
-            );
+            if log_it {
+                tracing::error!(
+                    count = fail_n,
+                    error = %e,
+                    copies,
+                    uploads,
+                    kept,
+                    backs,
+                    states,
+                    twins,
+                    held_legacy = held_before.0,
+                    held_global = held_before.1,
+                    last_gb = ?last_gb.map(|v| format!("{v:#x}")),
+                    "a host command list did not close; attempting fresh-allocator recovery"
+                );
+            }
             // Discard any queued work/barriers on this list so recovery never re-emits them.
             self.list.clear_held();
             self.deferred().clear_keep_cap();
@@ -8198,22 +8215,30 @@ impl HostList {
             });
             match recovered {
                 Some(Ok(())) => {
-                    tracing::warn!("recovered failed-Close host command list via fresh allocator");
+                    if log_it {
+                        tracing::warn!(count = fail_n, "recovered failed-Close host command list via fresh allocator");
+                    }
                 }
                 Some(Err(re)) => {
                     self.poisoned.store(true, Ordering::Release);
-                    tracing::error!(
-                        error = %e,
-                        recovery_error = %re,
-                        "host command list could not be reset after Close() failure; marking poisoned and skipping instead of crashing"
-                    );
+                    if log_it {
+                        tracing::error!(
+                            count = fail_n,
+                            error = %e,
+                            recovery_error = %re,
+                            "host command list could not be reset after Close() failure; marking poisoned and skipping instead of crashing"
+                        );
+                    }
                 }
                 None => {
                     self.poisoned.store(true, Ordering::Release);
-                    tracing::error!(
-                        error = %e,
-                        "could not allocate fresh allocator for Close() recovery; marking poisoned and skipping instead of crashing"
-                    );
+                    if log_it {
+                        tracing::error!(
+                            count = fail_n,
+                            error = %e,
+                            "could not allocate fresh allocator for Close() recovery; marking poisoned and skipping instead of crashing"
+                        );
+                    }
                 }
             }
         }
@@ -12418,6 +12443,7 @@ impl Host {
             let presented = p.meter.record_present(p.hwnd, status);
             showing.end();
             if !presented { return None; }
+            spans::on_present();
             gpu_prof::on_present();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

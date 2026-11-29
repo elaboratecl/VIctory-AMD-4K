@@ -20,17 +20,24 @@ fn now_us() -> u64 {
 /// `[1]`: total microseconds from registration until `fence::set` wakes the event,
 /// `[2]`: longest single fence wait in microseconds since the last report line.
 static WAIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// `[0]`: total `GetCompletedValue()` polls from title CPU threads,
+/// `[1]`: of those, polls that happened while the host GPU queue was idle.
+static POLL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(crate) fn line(frames: f64) {
     let n = WAIT_STATS[0].swap(0, Ordering::Relaxed);
     let total_us = WAIT_STATS[1].swap(0, Ordering::Relaxed);
     let max_us = WAIT_STATS[2].swap(0, Ordering::Relaxed);
-    if n > 0 {
+    let polls = POLL_STATS[0].swap(0, Ordering::Relaxed);
+    let idle_polls = POLL_STATS[1].swap(0, Ordering::Relaxed);
+    if n > 0 || polls > 0 {
         tracing::info!(
-            "title CPU fence waits per frame (SetEventOnCompletion): {:.1} blocking waits, {:.2} ms total wait (avg {:.2} ms, max {:.2} ms)",
+            "title CPU fence sync per frame: GetCompletedValue polls={:.0} ({:.0} while GPU idle); SetEventOnCompletion blocking={:.1} ({:.2} ms total, avg {:.2} ms, max {:.2} ms)",
+            polls as f64 / frames,
+            idle_polls as f64 / frames,
             n as f64 / frames,
             total_us as f64 / 1000.0 / frames,
-            total_us as f64 / 1000.0 / n as f64,
+            if n > 0 { total_us as f64 / 1000.0 / n as f64 } else { 0.0 },
             max_us as f64 / 1000.0
         );
     }
@@ -115,6 +122,11 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
     let value = completed(this);
+    POLL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    #[cfg(windows)]
+    if crate::host::card_is_idle() {
+        POLL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
     value

@@ -2485,21 +2485,20 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
         | D3D12_BARRIER_SYNC_ALL_SHADING.0
         | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
         | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0) as u32;
+    // Only global-legal D3D12_GLOBAL_BARRIER accesses stay in EnhancedGlobal;
+    // texture/layout-specific accesses (RENDER_TARGET, DEPTH_STENCIL_WRITE/READ,
+    // RESOLVE_*, SHADING_RATE_SOURCE) are rejected by D3D12Core on GlobalBarrier
+    // with E_INVALIDARG (0x80070057) (observed on pause-menu [0x20,0x1000,0x20,0x10])
+    // and cleanly downgrade to LegacyUav instead.
     let valid_global_access: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
         | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
         | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
-        | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
         | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
-        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
         | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
         | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
         | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
         | D3D12_BARRIER_ACCESS_COPY_DEST.0
-        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
-        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
-        | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32;
 
     static SHAPES: std::sync::Mutex<Vec<(u32, u32, u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
     // 0: skipped_non_uav, 1: legacy_uav, 2: enhanced_global

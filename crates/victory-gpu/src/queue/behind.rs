@@ -588,6 +588,16 @@ impl Work for Job {
         if most < 2 {
             return Err(next);
         }
+        // When the GPU direct queue is idle, flush the first ready submission
+        // immediately instead of holding it behind an 8-part join (~5.9 ms
+        // submit_idle on the critical path); subsequent parts join in parallel
+        // once the GPU is busy again (`VICTORY_JOIN_IDLE_SKIP=0` disables).
+        if join_idle_skip() && crate::host::card_is_idle() {
+            if matches!(next, Job::Run(..)) {
+                IDLE_UNJOINED.fetch_add(1, Relaxed);
+            }
+            return Err(next);
+        }
         // Nothing but waits and signals that a submission may follow.
         let (count, lists, signals) = match self {
             Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
@@ -740,6 +750,13 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// Submissions intentionally NOT joined because the GPU queue was idle.
+static IDLE_UNJOINED: AtomicU64 = AtomicU64::new(0);
+
+fn join_idle_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_IDLE_SKIP").is_none_or(|v| v != "0"))
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -963,11 +980,12 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    let unjoined = IDLE_UNJOINED.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
+         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS; {unjoined:.1} unjoined while GPU idle)",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),

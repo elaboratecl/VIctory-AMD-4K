@@ -16,6 +16,13 @@ use super::Host;
 /// Submissions stamped before the first stamps are read and used again.
 const SPANS: usize = 512;
 
+/// Submission index within the current frame (reset on `on_present`).
+static SUB_IN_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn on_present() {
+    SUB_IN_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The stamps of one queue's submissions.
 pub(super) struct Spans {
     _allocator: ID3D12CommandAllocator,
@@ -24,6 +31,8 @@ pub(super) struct Spans {
     /// The mapped results, two a submission.
     data: usize,
     lists: Vec<ID3D12CommandList>,
+    /// Per-slot `(sub_in_frame, host_lists_count)` paired with the timestamp slot.
+    meta: Vec<(u32, u32)>,
     ticks_per_ms: f64,
     next: usize,
     sums: Sums,
@@ -39,9 +48,12 @@ struct Sums {
     count: u64,
     busy: u64,
     between: u64,
-    /// Ticks of the longest submission, the longest single idle gap, and the last one's end.
+    /// Ticks of the longest submission, the longest single idle gap (with its
+    /// post-gap submission index and host-list count), and the last one's end.
     longest: u64,
     max_idle: u64,
+    max_idle_sub: u32,
+    max_idle_lists: u32,
     gaps_1ms: u64,
     gaps_5ms: u64,
     last: u64,
@@ -51,7 +63,7 @@ impl Sums {
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
     /// part before that end is the last one's.
-    fn add(&mut self, start: u64, end: u64, ticks_per_ms: f64) {
+    fn add(&mut self, start: u64, end: u64, ticks_per_ms: f64, meta: (u32, u32)) {
         if start == 0 || end < start {
             return;
         }
@@ -62,6 +74,8 @@ impl Sums {
             self.between += gap;
             if gap > self.max_idle {
                 self.max_idle = gap;
+                self.max_idle_sub = meta.0;
+                self.max_idle_lists = meta.1;
             }
             if ticks_per_ms > 0.0 {
                 let t1 = ticks_per_ms as u64;
@@ -90,10 +104,11 @@ static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.
-    pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
+    pub(super) fn span_lists(&self, host_lists: u32) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
         }
+        let sub_idx = SUB_IN_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
         let spans = made
             .get_or_insert_with(|| {
@@ -115,7 +130,9 @@ impl Host {
             read
         };
         let tpm = spans.ticks_per_ms;
-        spans.sums.add(start, end, tpm);
+        let old_meta = spans.meta[i];
+        spans.meta[i] = (sub_idx, host_lists);
+        spans.sums.add(start, end, tpm, old_meta);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -154,6 +171,7 @@ impl Host {
                 _back: back,
                 data: data as usize,
                 lists,
+                meta: vec![(0, 0); SPANS],
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 sums: Sums::default(),
@@ -221,12 +239,14 @@ pub(super) fn line(frames: f64) {
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms (max_gap {:.1} ms, gaps>=1ms {:.1}, >=5ms {:.1})",
+        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms (max_gap {:.1} ms @sub#{} [{}L], gaps>=1ms {:.1}, >=5ms {:.1})",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms,
         s.max_idle as f64 / spans.ticks_per_ms,
+        s.max_idle_sub,
+        s.max_idle_lists,
         s.gaps_1ms as f64 / frames,
         s.gaps_5ms as f64 / frames
     );
@@ -239,16 +259,16 @@ mod tests {
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {
         let mut s = Sums::default();
-        s.add(100, 150, 10.0);
-        s.add(140, 200, 10.0); // began before the last one ended
-        s.add(260, 270, 10.0);
+        s.add(100, 150, 10.0, (0, 1));
+        s.add(140, 200, 10.0, (1, 1)); // began before the last one ended
+        s.add(260, 270, 10.0, (2, 1));
         assert_eq!((s.count, s.busy, s.between, s.longest, s.last), (3, 110, 60, 50, 270));
         // Never written, or nonsense: nothing.
-        s.add(0, 0, 10.0);
-        s.add(300, 290, 10.0);
+        s.add(0, 0, 10.0, (3, 1));
+        s.add(300, 290, 10.0, (4, 1));
         assert_eq!(s.count, 3);
         // Whole inside the last one.
-        s.add(265, 268, 10.0);
+        s.add(265, 268, 10.0, (5, 1));
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
     }
 }
