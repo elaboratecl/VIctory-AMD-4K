@@ -1071,9 +1071,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             return None;
         }
         let view = host.mirror(index, heap.handle(index)?, true)?;
-        // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // The copy the slot shows (`buffer_copy_quiet`), without falsely
+        // bumping `Shadow::used` during background heap sweeps.
+        let (shadow, address, len) = crate::descriptor::host::buffer_copy_quiet(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -3231,7 +3231,14 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
-        // The ray-tracing structure builder's stages run all or none.
+        // The ray-tracing structure builder's stages and RT-only skinning run
+        // only when ray tracing is enabled.
+        if crate::pipeline::skips_rt_skin(self.pipeline as This) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("RT-only CSComputeSkinning skipped while BVH builder is off".to_owned());
+            return;
+        }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4749,7 +4756,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+        if crate::pipeline::skips_rt_skin(self.pipeline as This)
+            || crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs()
+        {
             return false;
         }
         if crate::pipeline::is_idle_without_rays(self.pipeline as This)

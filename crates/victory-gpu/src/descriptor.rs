@@ -1046,7 +1046,7 @@ impl View {
     /// of resources or of memory) or memory the title placed a texture in:
     /// such views get host slots only for draws.
     #[cfg(windows)]
-    fn is_buffer(&self) -> bool {
+    pub(crate) fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
@@ -1703,6 +1703,57 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
     }
 }
 
+/// Whether views are recorded with the raw stack-garbage filler words the title
+/// passes (`VICTORY_PLACED_FILLER=1`) instead of [`canonical_view`] / [`canonical_placed`].
+fn filler_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1"))
+}
+
+/// Number of leading 32-bit words of a host SRV (`unordered == false`) or UAV
+/// (`unordered == true`) description used by `dimension` (`None` if unknown).
+fn view_words_used(unordered: bool, dimension: u32) -> Option<usize> {
+    const SHADER: [usize; 11] = [5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+    const UNORDERED: [usize; 8] = [7, 1, 3, 2, 4, 0, 2, 3];
+    let (start, members): (usize, &[usize]) = if unordered { (2, &UNORDERED) } else { (4, &SHADER) };
+    let member = members.get((dimension as usize).checked_sub(1)?)?;
+    Some(start + member)
+}
+
+/// Zeroes every padding/unused union tail word of a view description so stack
+/// garbage from the title cannot split identical views into distinct shapes
+/// (flamingo `c1a23288`).
+fn canonical_view(unordered: bool, mut words: [u32; 10]) -> [u32; 10] {
+    if !unordered {
+        words[3] = 0;
+    }
+    if let Some(used) = view_words_used(unordered, words[1]) {
+        words[used..].fill(0);
+    }
+    words
+}
+
+/// Canonicalizes a placed view's resource description (clearing filler words 1 & 13)
+/// and view description (clearing padding, union tail, and unused console words 12..16).
+fn canonical_placed(
+    unordered: bool,
+    mut resource: [u32; 14],
+    mut desc: [u32; 16],
+) -> ([u32; 14], [u32; 16]) {
+    if filler_kept() {
+        return (resource, desc);
+    }
+    (resource[1], resource[13]) = (0, 0);
+    let view: [u32; 10] = desc[..10].try_into().expect("10 words");
+    desc[..10].copy_from_slice(&canonical_view(unordered, view));
+    desc[12..].fill(0);
+    (resource, desc)
+}
+
+fn resource_view(unordered: bool, desc: *const [u32; 10]) -> Option<[u32; 10]> {
+    words(desc).map(|d| if filler_kept() { d } else { canonical_view(unordered, d) })
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_srv(
     _: This,
@@ -1710,7 +1761,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    record(handle, View::Shader(resource as usize, words(desc)));
+    record(handle, View::Shader(resource as usize, resource_view(false, desc)));
 }
 
 /// Device method.
@@ -1721,7 +1772,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    let view = View::Unordered(resource as usize, counter as usize, resource_view(true, desc));
     record(handle, view);
 }
 
@@ -1735,6 +1786,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1746,6 +1798,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }

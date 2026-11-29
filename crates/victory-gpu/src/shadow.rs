@@ -1098,7 +1098,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -3448,7 +3448,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -3472,7 +3472,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -3718,7 +3718,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -6059,6 +6059,16 @@ pub(crate) fn buffers_removed() -> u64 {
     BUFFERS_REMOVED.load(Ordering::Acquire)
 }
 
+/// Monotonic stamp `(changed, removed)` of host shadow buffers/windows for
+/// thread-local descriptor mirroring caches (`MirrorCache`).
+#[inline]
+pub(crate) fn copies_stamp() -> (u64, u64) {
+    (
+        BUFFERS_CHANGED.load(Ordering::Acquire),
+        BUFFERS_REMOVED.load(Ordering::Acquire),
+    )
+}
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
 /// O(1) direct-mapped 4 MiB cell cache for non-overlapping loose windows and
@@ -6109,11 +6119,13 @@ fn found_cell_at(address: u64) -> usize {
 }
 
 #[inline]
-fn note_found_window(shadow: &Shadow, address: u64, len: u64) {
+fn note_found_window(shadow: &Shadow, address: u64, len: u64, touch_used: bool) {
     if shadow.window {
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
+        if touch_used {
+            let now = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != now {
+                shadow.used.store(now, Ordering::Relaxed);
+            }
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -6130,7 +6142,7 @@ fn note_found_window(shadow: &Shadow, address: u64, len: u64) {
 
 /// What this thread remembers of an ask, if nothing changed since.
 #[inline]
-fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn found(address: u64, len: u64, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
     let shadow = FOUND_CACHE.with(|c| {
         let c = c.borrow();
@@ -6155,7 +6167,7 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if BUFFERS_CHANGED.load(Ordering::Acquire) != changed {
         return None;
     }
-    note_found_window(&shadow, address, len);
+    note_found_window(&shadow, address, len, touch_used);
     Some(shadow)
 }
 
@@ -6265,7 +6277,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -6274,7 +6286,13 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, true)
+}
+
+/// Non-touching [`find`] used by background heap sweeps (`heap_buffer_pass`)
+/// so scanning idle descriptor slots does not falsely bump `Shadow::used`.
+pub(crate) fn find_quiet(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup(address, len, false, false)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6299,7 +6317,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, true)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -6308,9 +6326,9 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len, any) {
+    if quick && let Some(shadow) = found(address, len, any, touch_used) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -6350,7 +6368,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                             .all(|(_, e)| e.end <= cell)
                 };
                 drop(map);
-                let shadow = loose(address, end, len <= 1, any)?;
+                let shadow = loose(address, end, len <= 1, any, touch_used)?;
                 if quick {
                     remember(address, len, any, changed, &shadow);
                     if cell_clear && shadow.window && shadow.len == WINDOW {
@@ -6370,7 +6388,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, touch_used);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -6571,7 +6589,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -6676,15 +6694,17 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
+        if touch_used {
+            let now = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != now {
+                shadow.used.store(now, Ordering::Relaxed);
+            }
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -6930,6 +6950,9 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     };
     if !inserted {
         drop(candidate);
+    }
+    if !evicted.is_empty() {
+        BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
     }
     for old in evicted {
         crate::host::retire(old);

@@ -1068,6 +1068,11 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let spent = crate::timeline::span("asking: ahead");
     ask_once_end();
+    if ask_reservation() {
+        ask_by_reservation(ranges);
+        spent.end();
+        return;
+    }
     // Fused single-pass ask_once: merges nearby runs AND asks standalone/split
     // ranges in ONE `spread_each` dispatch, ONE `note_shared`, and ONE
     // `journal_mut()` under a single `Asking::hold_all()` guard.
@@ -1202,6 +1207,204 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
     spent.end();
+}
+
+/// Whether [`ask_once`] asks once per memory reservation (`VICTORY_ASK_RESERVATION=0`
+/// restores the legacy gap-merged asking). Ported from ScarlettPort #710 and fused
+/// with parallel [`spread_each`] execution.
+pub(crate) fn ask_reservation() -> bool {
+    crate::toggled!("VICTORY_ASK_RESERVATION")
+}
+
+/// View memory the guards hold already, read-only by our hand or known a view:
+/// the kernel keeps no written pages of it and would refuse.
+fn skip_view(first: usize, last: usize) -> bool {
+    light() && (PROTECTED.any(first, last) || VIEWS.any(first, last))
+}
+
+/// The reservation holding page `page`: its end (in pages) and whether it is
+/// private memory (write watch is kept only there). `None` if Windows does not say.
+fn reservation_of(page: usize) -> Option<(usize, bool)> {
+    use windows_sys::Win32::System::Memory::{
+        MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain old data, filled by the query below.
+    let mut info: WIN32_MEMORY_REGION_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the query reads an address and fills our structure.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            (page * PAGE) as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !ok {
+        return None;
+    }
+    let end = (info.AllocationBase as usize).checked_add(info.RegionSize)? / PAGE;
+    // SAFETY: filled by the query; bit 0 of the flags is "private".
+    let private = unsafe { info.Anonymous.Flags } & 1 != 0;
+    Some((end, private))
+}
+
+/// Whether `next` (pages) is asked in one call with the group `[first, last)`:
+/// close enough by [`AHEAD_GAP`] or by the smaller of the two's sizes, and not
+/// over `max_span` in all.
+fn joins_in(first: usize, last: usize, next: (usize, usize), max_span: usize) -> bool {
+    last.max(next.1) - first <= max_span
+        && next.0.saturating_sub(last) <= AHEAD_GAP.max((last - first).min(next.1 - next.0))
+}
+
+/// [`ask_once`] grouped per private reservation so no `GetWriteWatch` call crosses
+/// a reservation boundary or asks mapped/view memory, executed in parallel via
+/// [`spread_each`]. Only requested ranges (not gaps) stand as answered in `Ahead`.
+fn ask_by_reservation(ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !skip_view(first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK)))
+        .collect();
+    if pieces.len() > 1 {
+        pieces.sort_unstable();
+        pieces.dedup();
+    }
+    let _all = Asking::hold_all();
+    let do_spread = spread();
+    let max_span = if do_spread { ask_split_pages() } else { AHEAD_MAX };
+    enum ResJob {
+        Group(std::ops::Range<usize>, usize, usize),
+        Chunk(usize, usize, usize),
+    }
+    let mut jobs: Vec<ResJob> = Vec::new();
+    let mut split_singles: Vec<(usize, usize)> = Vec::new();
+    let mut reservation: Option<(usize, bool)> = None;
+    let mut i = 0;
+    while i < pieces.len() {
+        let (first, end) = pieces[i];
+        if reservation.is_none_or(|(limit, _)| first >= limit) {
+            reservation = reservation_of(first);
+        }
+        // Unknown reservation: ask the piece alone, as `writes` would.
+        let (limit, private) = reservation.unwrap_or((end, true));
+        let mut last = end;
+        let mut k = i + 1;
+        while k < pieces.len() {
+            let next = pieces[k];
+            if last > limit || next.1 > limit || !joins_in(first, last, next, max_span) {
+                break;
+            }
+            last = last.max(next.1);
+            k += 1;
+        }
+        if private {
+            if k - i == 1 && do_spread && last - first > max_span {
+                let sidx = split_singles.len();
+                split_singles.push((first, last));
+                let mut at = first;
+                while at < last {
+                    let next = (at + max_span).min(last);
+                    jobs.push(ResJob::Chunk(sidx, at, next));
+                    at = next;
+                }
+            } else {
+                jobs.push(ResJob::Group(i..k, first, last));
+            }
+        }
+        i = k;
+    }
+    enum ResOut {
+        Group(Vec<(usize, usize)>, Vec<(usize, u16)>),
+        Chunk(usize, Option<Vec<(usize, u16)>>),
+    }
+    let answers = spread_each(jobs.len(), |r| match &jobs[r] {
+        ResJob::Group(range, first, last) => {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(*first, *last);
+            #[cfg(feature = "diagnostics")]
+            alone(*first * PAGE, *last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            if let Some(pages) = found {
+                let mut asked = Vec::new();
+                let mut held: Option<(usize, usize)> = None;
+                for &(a, b) in &pieces[range.clone()] {
+                    match &mut held {
+                        Some((_, e)) if a <= *e => *e = (*e).max(b),
+                        _ => {
+                            if let Some(h) = held {
+                                asked.push(h);
+                            }
+                            held = Some((a, b));
+                        }
+                    }
+                }
+                if let Some(h) = held {
+                    asked.push(h);
+                }
+                ResOut::Group(asked, pages)
+            } else {
+                ResOut::Group(Vec::new(), Vec::new())
+            }
+        }
+        &ResJob::Chunk(sidx, first, last) => {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(first, last);
+            #[cfg(feature = "diagnostics")]
+            alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            ResOut::Chunk(sidx, found)
+        }
+    });
+    let mut ahead = Vec::new();
+    let mut written = Vec::new();
+    let mut split_ok = vec![true; split_singles.len()];
+    let mut split_pages: Vec<Vec<(usize, u16)>> = vec![Vec::new(); split_singles.len()];
+    for ans in answers {
+        match ans {
+            ResOut::Group(a, w) => {
+                ahead.extend(a);
+                written.extend(w);
+            }
+            ResOut::Chunk(sidx, Some(pages)) => {
+                if split_ok[sidx] {
+                    split_pages[sidx].extend(pages);
+                }
+            }
+            ResOut::Chunk(sidx, None) => {
+                split_ok[sidx] = false;
+            }
+        }
+    }
+    for (sidx, &(first, last)) in split_singles.iter().enumerate() {
+        if split_ok[sidx] {
+            ahead.push((first, last));
+            written.extend(std::mem::take(&mut split_pages[sidx]));
+        }
+    }
+    note_hot(&written);
+    let kept = !ranges.is_empty();
+    if port_journal() {
+        let now = note_shared(&written);
+        let mut j = journal_mut();
+        j.ahead_asked = now;
+        j.kept = kept;
+        ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+        j.ahead.set(ahead);
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.notes.note(page, parts, now);
+    }
+    j.kept = kept;
+    ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    j.ahead.set(ahead);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -1530,7 +1733,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // (View memory read-only by our hand: the kernel would refuse. With
     // renderer port #6 also view memory known as such, [`VIEWS`].)
     let protected = guarded && light() && PROTECTED.any(first, last);
-    let viewed = guarded && !protected && known_views(first, last);
+    let viewed = guarded
+        && !protected
+        && (known_views(first, last)
+            || ask_reservation() && skip_view(start / BLOCK, end.div_ceil(BLOCK)));
     if viewed {
         port6_count(P6_NOT_ASKED, 1);
     }
@@ -3040,11 +3246,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
-    if port_guard() {
-        // (Renderer port #6: known for a view from now on.)
+    if port_guard() || ask_reservation() {
+        // (Renderer port #6, or asking by reservation: known for a view from now on.)
         if !VIEWS.all(first, last) {
             (first..last).for_each(|block| VIEWS.set(block));
         }
+    }
+    if port_guard() {
         return Some(guard_shared(first, last, &came, rest));
     }
     let mut g = guards_timed();

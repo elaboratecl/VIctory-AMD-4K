@@ -79,6 +79,27 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// When this run last serialized the whole pipeline library (`crate::host::now_ms`;
+/// 0 until the first write, so the interval counts from process start).
+static WRITTEN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a periodic save writes the whole multi-GB pipeline library
+/// (`now`: clean-exit flush; `added`: new pipelines stored since the last
+/// library write; `since_ms`: elapsed ms since the last write). Batches by
+/// count (64 new pipelines) or time (10 minutes), while always flushing on
+/// clean exit (`now == true`).
+fn library_due(now: bool, added: u64, since_ms: u64) -> bool {
+    const MANY: u64 = 64;
+    const WAIT_MS: u64 = 10 * 60 * 1000;
+    added > 0 && (now || added >= MANY || since_ms >= WAIT_MS)
+}
+
+/// Batch full pipeline library disk writes to 64 new pipelines or 10 minutes
+/// (`VICTORY_LIBRARY_SAVE_BATCH=0`: write every 20 s on any new pipeline).
+fn save_batch_on() -> bool {
+    crate::toggled!("VICTORY_LIBRARY_SAVE_BATCH")
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
@@ -648,10 +669,16 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        let since = crate::host::now_ms().saturating_sub(WRITTEN_AT.load(Ordering::Relaxed));
+        let due = if save_batch_on() {
+            library_due(now, added, since)
+        } else {
+            added > 0
+        };
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && !due {
             return;
         }
-        if added == 0 {
+        if !due {
             0
         } else {
             // SAFETY: a plain query.
@@ -664,6 +691,7 @@ pub(crate) fn save(now: bool) {
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
+            WRITTEN_AT.store(crate::host::now_ms(), Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             size
         }

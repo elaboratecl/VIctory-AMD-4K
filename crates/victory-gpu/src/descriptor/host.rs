@@ -199,6 +199,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free shadow of each `kept[i]` raw COM pointer (`0` if `None`) so
+    /// `keep`/`keep_ref` skip the per-slot mutex whenever a slot already holds
+    /// the same host resource.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Compact 1-bit-per-slot mask of non-empty `kept` entries (~32 KiB, L1/L2 resident)
     /// so `keep(index, None)` on an empty slot skips the 21 MB `kept` mutex array.
     kept_any: Slots,
@@ -2031,6 +2035,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             kept_any: Slots::new((count + extra) as usize),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -3415,19 +3420,26 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
         if resource.is_none() && !self.kept_any.has(index) {
             return;
         }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let want = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+        if self.kept_raw[index as usize].load(Acquire) == want {
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+                self.kept_raw[index as usize].store(want, Release);
                 return;
             }
+            self.kept_raw[index as usize].store(want, Release);
             if resource.is_some() {
                 self.kept_any.put(index);
             } else {
@@ -3443,20 +3455,27 @@ impl HostHeap {
     }
 
     /// Like [`HostHeap::keep`], borrowing `resource` so unchanged slots skip
-    /// COM `AddRef`/`Release` completely.
+    /// both the per-slot mutex and COM `AddRef`/`Release`.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
         if resource.is_none() && !self.kept_any.has(index) {
             return;
         }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let want = resource.map_or(0, |r| Interface::as_raw(r) as usize);
+        if self.kept_raw[index as usize].load(Acquire) == want {
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                self.kept_raw[index as usize].store(want, Release);
                 return;
             }
+            self.kept_raw[index as usize].store(want, Release);
             if resource.is_some() {
                 self.kept_any.put(index);
             } else {
@@ -4045,7 +4064,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                made_view(key, &view, self.at(index), self.twin(index))
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -4361,8 +4380,17 @@ fn view_extent() -> bool {
 /// part's one), and for buffer objects, a part that also lies in a smaller
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
+#[allow(dead_code)]
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    let (home, _, address, len) = buffer_copy_with_parent(view)?;
+    let (home, _, address, len) = buffer_copy_with_parent_impl(view, true)?;
+    Some((home, address, len))
+}
+
+/// Non-touching variant of [`buffer_copy`] for background heap sweeps
+/// (`heap_buffer_pass`) so scanning idle descriptor slots does not falsely
+/// reset `Shadow::used` every 0.5 seconds.
+pub(crate) fn buffer_copy_quiet(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    let (home, _, address, len) = buffer_copy_with_parent_impl(view, false)?;
     Some((home, address, len))
 }
 
@@ -4378,20 +4406,37 @@ pub(crate) fn buffer_copy_with_parent(
     u64,
     u64,
 )> {
+    buffer_copy_with_parent_impl(view, true)
+}
+
+fn buffer_copy_with_parent_impl(
+    view: &View,
+    touch_used: bool,
+) -> Option<(
+    std::sync::Arc<crate::shadow::Shadow>,
+    Option<std::sync::Arc<crate::shadow::Shadow>>,
+    u64,
+    u64,
+)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
+    let find_fn = if touch_used {
+        crate::shadow::find
+    } else {
+        crate::shadow::find_quiet
+    };
     let parent = if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = find_fn(base, width)
     {
         shadow
     } else {
-        crate::shadow::find(address, len)?
+        find_fn(address, len)?
     };
     let home = view_home(parent.clone(), address, len, view_elements(view)?);
     let redirected_from = (!std::sync::Arc::ptr_eq(&home, &parent)).then_some(parent);
@@ -5763,9 +5808,75 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
+/// Pre-made null descriptors (`0` = 2D texture, `1` = raw buffer) copied with
+/// `CopyDescriptorsSimple` instead of creating through the driver every time
+/// (`VICTORY_NULL_COPY=0` disables).
+fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    struct Nulls {
+        _heap: ID3D12DescriptorHeap,
+        at: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
+    }
+    // SAFETY: descriptor heaps are free-threaded; both slots are written once
+    // during init before any copy reads them.
+    unsafe impl Send for Nulls {}
+    // SAFETY: as above.
+    unsafe impl Sync for Nulls {}
+    static NULLS: std::sync::OnceLock<Option<Nulls>> = std::sync::OnceLock::new();
+    NULLS
+        .get_or_init(|| {
+            if !crate::toggled!("VICTORY_NULL_COPY") {
+                return None;
+            }
+            let host = host()?;
+            // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let step = host
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let at = [
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start },
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step },
+                ];
+                null_view_made(at[0]);
+                null_buffer_view_made(at[1]);
+                Some(Nulls { _heap: heap, at })
+            }
+        })
+        .as_ref()
+        .map(|nulls| nulls.at[which])
+}
+
+fn null_copied(which: usize, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let (Some(from), Some(host)) = (null_made(which), host()) else {
+        return false;
+    };
+    // SAFETY: `from` is a static CPU-only descriptor slot and `at` is ours.
+    unsafe {
+        host.device
+            .CopyDescriptorsSimple(1, at, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    true
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !null_copied(1, at) {
+        null_buffer_view_made(at);
+    }
+}
+
+fn null_buffer_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -5818,6 +5929,12 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !null_copied(0, at) {
+        null_view_made(at);
+    }
+}
+
+fn null_view_made(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -7320,4 +7437,148 @@ impl DescriptorCopyBatch {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Per-thread cache of mirrored buffer views (up to 32,768 views + twins) in a
+/// non-shader-visible CPU descriptor heap (`VICTORY_MIRROR_CACHE=0` disables).
+/// Rotates every 240 frames (or when full) and retires old resources onto the
+/// background `victory-bury` reaper.
+struct MirrorCache {
+    heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    made: std::collections::HashMap<
+        u64,
+        (u32, bool, (u64, u64), Kept),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    begun: u64,
+}
+
+impl MirrorCache {
+    const SLOTS: u32 = 65536;
+    const FRAMES: u64 = 240;
+
+    fn new() -> Option<Self> {
+        let host = host()?;
+        // SAFETY: plain non-shader-visible descriptor heap creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(MirrorCache {
+                heap,
+                start,
+                step,
+                made: Default::default(),
+                begun: crate::frame::current(),
+            })
+        }
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let _ = &self.heap;
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.start + i as usize * self.step,
+        }
+    }
+}
+
+thread_local! {
+    static MIRROR_CACHE: std::cell::RefCell<Option<MirrorCache>> = const { std::cell::RefCell::new(None) };
+}
+
+fn mirror_cache_on() -> bool {
+    crate::toggled!("VICTORY_MIRROR_CACHE")
+}
+
+/// [`make_twinned`] for a title slot made from record `key`, copying from this
+/// thread's [`MirrorCache`] when `shadow::copies_stamp()` is unchanged.
+fn made_view(
+    key: u64,
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    if !mirror_cache_on()
+        || !view.is_buffer()
+        || matches!(view, View::Constant(..) | View::Placed(..))
+    {
+        return make_twinned(view, at, twin);
+    }
+    let stamp = crate::shadow::copies_stamp();
+    let host = host()?;
+    let copy = |from: D3D12_CPU_DESCRIPTOR_HANDLE, to: D3D12_CPU_DESCRIPTOR_HANDLE| {
+        // SAFETY: CPU-only MirrorCache slot copied into our host descriptor heap.
+        unsafe {
+            host.device
+                .CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    };
+    MIRROR_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_none() {
+            *cache = MirrorCache::new();
+        }
+        let Some(cache) = cache.as_mut() else {
+            return make_twinned(view, at, twin);
+        };
+        if let Some((place, has_twin, made_at, kept)) = cache.made.get(&key)
+            && *made_at == stamp
+        {
+            copy(cache.slot(*place), at);
+            if let Some(twin) = twin {
+                if *has_twin {
+                    copy(cache.slot(*place + 1), twin);
+                } else {
+                    null_buffer_view(twin);
+                }
+            }
+            MIRROR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(kept.clone());
+        }
+        let frame = crate::frame::current();
+        if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS
+            || frame >= cache.begun + MirrorCache::FRAMES
+        {
+            let old = std::mem::take(&mut cache.made);
+            cache.begun = frame;
+            if !old.is_empty() {
+                crate::host::retire(old);
+            }
+        }
+        let place = cache
+            .made
+            .get(&key)
+            .map_or(2 * cache.made.len() as u32, |e| e.0);
+        let kept = make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))?;
+        let has_twin = twinned(view);
+        copy(cache.slot(place), at);
+        if let Some(twin) = twin {
+            if has_twin {
+                copy(cache.slot(place + 1), twin);
+            } else {
+                null_buffer_view(twin);
+            }
+        }
+        cache.made.insert(key, (place, has_twin, stamp, kept.clone()));
+        Some(kept)
+    })
+}
+
+static MIRROR_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn mirror_hits() -> u64 {
+    MIRROR_HITS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }

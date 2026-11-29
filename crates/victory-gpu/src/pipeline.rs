@@ -435,6 +435,48 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Whether a compute container is one of the title's `bvh_skinning` programs,
+/// which pose every animated mesh (and its motion) once more only for the
+/// ray-tracing structures (`CSComputeSkinning*`). Visible skinning uses
+/// `CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*` and `computeclothSkinning`.
+#[cfg(windows)]
+fn skins_for_rays(bytes: &[u8]) -> bool {
+    const NAME: &[u8] = b"CSComputeSkinning";
+    bytes.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Dispatches left out by [`skips_rt_skin`] since the last look.
+#[cfg(windows)]
+pub(crate) static RT_SKIN_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether RT-only skinning passes are skipped (`VICTORY_RT_SKIN_SKIP=0` to run;
+/// automatically disabled when `VICTORY_BVH_BUILDER=1`).
+#[cfg(windows)]
+fn rt_skin_skip_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RT_SKIN_SKIP").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1");
+        if on {
+            tracing::info!(
+                "skipping RT-only CSComputeSkinning* passes while BVH builder is off (VICTORY_RT_SKIN_SKIP=0 to run)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a dispatch of `this` is left out because it only feeds the
+/// ray-tracing structures while the BVH builder is off.
+#[cfg(windows)]
+pub(crate) fn skips_rt_skin(this: This) -> bool {
+    let skips = !this.is_null() && pipeline(this).rt_skin && rt_skin_skip_on();
+    if skips {
+        RT_SKIN_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    skips
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -597,6 +639,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of the title's RT-only `CSComputeSkinning*` passes ([`skins_for_rays`]).
+    #[cfg(windows)]
+    rt_skin: bool,
     /// Skipped when ray tracing is off (`CS_ScreenProbes_ActivateRays`).
     #[cfg(windows)]
     idle_without_rays: bool,
@@ -759,7 +804,11 @@ fn hand_out(
     #[cfg(windows)]
     let idle_without_rays = shaders.iter().any(|s| s.idle_without_rays);
     #[cfg(windows)]
-    if !(idle_without_rays && !builder_runs()) {
+    let rt_skin = shaders
+        .iter()
+        .any(|s| s.stage == "compute" && skins_for_rays(&s.container));
+    #[cfg(windows)]
+    if !(idle_without_rays && !builder_runs()) && !(rt_skin && rt_skin_skip_on()) {
         make::early(&host);
     }
     #[cfg(windows)]
@@ -778,6 +827,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        rt_skin,
         #[cfg(windows)]
         idle_without_rays,
         #[cfg(windows)]

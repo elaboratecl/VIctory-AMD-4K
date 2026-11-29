@@ -3035,6 +3035,9 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Post-GPU callbacks run when the list finishes (`(dst_addr, bytes, work)`),
+    /// e.g. real occlusion query readbacks landing into title memory.
+    after: Vec<(usize, usize, Box<dyn FnOnce() + Send>)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3099,6 +3102,7 @@ impl Deferred {
         self.backs.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
+        self.after.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
     }
@@ -4021,6 +4025,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.after.iter().filter(|&&(_, bytes, _)| bytes > 0).map(|&(at, bytes, _)| (at, at + bytes)));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4925,6 +4930,10 @@ fn read_backs(list: &HostList) {
         }
     }
     spent(stat::RB_BUFFERS, textures_done);
+    let after = std::mem::take(&mut list.deferred().after);
+    for (_, _, work) in after {
+        work();
+    }
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
@@ -7933,8 +7942,12 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let (copies, uploads, kept, backs) = {
+                let d = self.deferred();
+                (d.copies.len(), d.uploads.len(), d.kept.len(), d.backs.len())
+            };
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid (copies={copies} uploads={uploads} kept={kept} backs={backs})"
             ));
         }
     }
@@ -8654,7 +8667,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.after.is_empty())
             {
                 return false;
             }
@@ -8853,6 +8867,12 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    /// Runs `work` once the list has finished on the GPU, noting that
+    /// `[dst, dst + bytes)` in title memory will be written when it runs.
+    pub(crate) fn defer_after(&self, dst: usize, bytes: usize, work: impl FnOnce() + Send + 'static) {
+        self.deferred().after.push((dst, bytes, Box::new(work)));
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -9509,8 +9529,17 @@ impl std::hash::Hasher for AddressHash {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+        // Eight bytes a round instead of one byte per multiply (El1xr #405 / klbf-lab #241),
+        // with the remainder length folded into the top byte so trailing zeros still count.
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_u64(u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(last) ^ ((rest.len() as u64) << 56));
         }
     }
     fn write_usize(&mut self, n: usize) {
