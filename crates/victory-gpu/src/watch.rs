@@ -2079,23 +2079,37 @@ pub(crate) fn writes_if_needed(
     ranged: u64,
 ) -> WritesCheck {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
     let j = journal();
     let ahead = j.ahead.holds(first, last);
-    if !known && !ahead {
-        return WritesCheck::AskKernel;
+    if !ahead {
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !known {
+            return WritesCheck::AskKernel;
+        }
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return WritesCheck::AskKernel;
     };
     let min_taken = if ranged != 0 {
         ranged
+    } else if taken.is_empty() {
+        0
     } else {
-        taken.iter().copied().min().unwrap_or(0)
+        let mut m = u64::MAX;
+        for &t in taken {
+            if t == 0 {
+                m = 0;
+                break;
+            }
+            if t < m {
+                m = t;
+            }
+        }
+        m
     };
     let mut dirty = min_taken == 0;
     let mut out = Vec::new();

@@ -5890,29 +5890,46 @@ impl Host {
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = std::collections::HashSet::<
+                (usize, usize, usize),
+                std::hash::BuildHasherDefault<AddressHash>,
+            >::default();
+            let picked_lands = crate::picked::lands();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .filter(|r| !r.picked)
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
-                            let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
+                // Stage 36 coalesces every shadow's declared pieces via `joined_piece_runs`,
+                // so when every range in `plan` was compared (and `picked::lands()` is off),
+                // every range sharing a piece reads the exact same `differs` dword directly
+                // without allocating `flags`, sorting `flagged_pieces`, or binary-searching.
+                let direct = !picked_lands && !plan.ranges.iter().any(|r| !r.picked && !r.compared);
+                let fetched = (!direct).then(|| {
+                    let flags: Vec<(usize, u32, bool)> = plan
+                        .ranges
+                        .iter()
+                        .filter(|r| !r.picked)
+                        .flat_map(|r| {
+                            (0..r.span.pieces).map(move |p| {
+                                let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                                let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
+                                (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
+                            })
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                        .collect();
+                    flagged_pieces(&flags)
+                });
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
                     for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
+                        let want = if let Some(fetched) = fetched.as_ref() {
+                            fetched.binary_search(&(copy, r.span.first + p)).is_ok()
+                        } else {
+                            let flagged = differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                            suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged))
+                        };
+                        if !want {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
@@ -7202,10 +7219,18 @@ impl Host {
         }
         if !prelude_plans.is_empty() {
             let t_rec = std::time::Instant::now();
-            let unique = {
-                let mut seen = std::collections::HashSet::with_capacity(prelude_plans.len());
-                prelude_plans.iter().all(|p| seen.insert(p.list_ptr))
-            };
+            let unique = prelude_plans.len() <= 16
+                && prelude_plans
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| prelude_plans[..i].iter().all(|q| q.list_ptr != p.list_ptr))
+                || {
+                    let mut seen = std::collections::HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::with_capacity_and_hasher(
+                        prelude_plans.len(),
+                        Default::default(),
+                    );
+                    prelude_plans.iter().all(|p| seen.insert(p.list_ptr))
+                };
             if prelude_plans.len() >= 2 && unique {
                 struct SendCmd(Option<ID3D12CommandList>);
                 // SAFETY: D3D12 closed command lists are free-threaded; each slot is written once by one worker.
@@ -8637,6 +8662,10 @@ impl HostList {
         }
         let mut to_copy: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)> = Vec::new();
         let mut barriers: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)> = Vec::new();
+        const GENERIC_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
+        let is_read_superset = |real: u32, first: u32, last: u32| -> bool {
+            first == last && real != 0 && (real & !GENERIC_READ) == 0 && first != 0 && (first & !real) == 0
+        };
         if !syncs.is_empty() || !alias_runs.is_empty() {
             let mut copying: ByCopy<u32> = ByCopy::default();
             let mut restore_real: ByCopy<(std::sync::Arc<crate::resource::HostTexture>, u32)> = ByCopy::default();
@@ -8673,13 +8702,21 @@ impl HostList {
                 }
             }
             barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-                let real = copy.state.swap(*last, Ordering::Relaxed);
-                let real = copying.get(key).copied().unwrap_or(real);
+                let current = copying.get(key).copied();
+                let real = current.unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                if current.is_none() && is_read_superset(real, *first, *last) {
+                    return None;
+                }
+                copy.state.store(*last, Ordering::Relaxed);
                 (real != *first).then(|| (copy.clone(), real, *first))
             }));
         } else {
             barriers.extend(states.iter().filter_map(|(_, (first, last, copy))| {
-                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copy.state.load(Ordering::Relaxed);
+                if is_read_superset(real, *first, *last) {
+                    return None;
+                }
+                copy.state.store(*last, Ordering::Relaxed);
                 (real != *first).then(|| (copy.clone(), real, *first))
             }));
         }
@@ -8760,8 +8797,14 @@ impl HostList {
                     for s in &plan.exact_syncs {
                         list.CopyBufferRegion(&s.exact.buffer, 0, &s.parent.buffer, s.src_offset, s.len);
                     }
-                    let mut seen_src = std::collections::HashSet::with_capacity(plan.exact_syncs.len());
-                    let mut seen_dst = std::collections::HashSet::with_capacity(plan.exact_syncs.len());
+                    let mut seen_src = std::collections::HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::with_capacity_and_hasher(
+                        plan.exact_syncs.len(),
+                        Default::default(),
+                    );
+                    let mut seen_dst = std::collections::HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::with_capacity_and_hasher(
+                        plan.exact_syncs.len(),
+                        Default::default(),
+                    );
                     let mut buf_barriers: Vec<D3D12_RESOURCE_BARRIER> =
                         Vec::with_capacity(plan.exact_syncs.len() * 2);
                     for s in &plan.exact_syncs {
