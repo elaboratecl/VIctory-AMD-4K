@@ -43,6 +43,12 @@ mod gpudetile;
 mod heap_worker;
 #[cfg(windows)]
 mod host;
+
+/// Initializes the shared host GPU before the title starts.
+#[cfg(windows)]
+pub fn init_host() -> Result<(), String> {
+    host::init_host()
+}
 /// True while the in-game F1 AMD settings overlay is open so HLE keyboard
 /// input does not leak into the title.
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

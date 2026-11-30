@@ -111,6 +111,12 @@ pub fn run(
         cfg.cache_subdir("images")?
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if execute && std::env::var_os("VICTORY_EARLY_DEVICE").is_none_or(|v| v != "0") {
+        let started = std::time::Instant::now();
+        victory_hle::modules::d3d12x::init_host()
+            .map_err(|e| anyhow::anyhow!("early host D3D12 device initialization failed: {e}"))?;
+        tracing::info!("host D3D12 device ready in {} ms (early)", started.elapsed().as_millis());
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
