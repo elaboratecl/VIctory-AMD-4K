@@ -539,6 +539,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Shared read-only dynamic tables pinned by this list (`VICTORY_SHARE_TABLES=1`),
+    /// released on `tables_done()` or `Drop`.
+    shared_held: Vec<std::sync::Arc<SharedTable>>,
     /// Per-list bump slab of dynamic descriptor slots `(heap_ptr, next_slot, remaining)`
     /// carved from `HostHeap::dynamic` in 128-slot chunks to avoid taking the
     /// global `HostHeap::next` mutex on every table (~9.5k/frame -> ~500/frame).
@@ -607,7 +610,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared_held.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -619,6 +622,7 @@ impl State {
             crate::descriptor::release_dynamic_batch(&self.dynamic);
             self.dynamic.clear();
         }
+        self.shared_held.clear();
         self.fresh_tables.clear();
         self.cbv_pages.clear();
         self.cbv_refresh_epoch = (0, 0);
@@ -4464,6 +4468,49 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let share = share_tables() && group.indexed.is_empty() && !group.has_uav && n <= 64;
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let mut share_gens = (0u64, 0u64, 0u64);
+            if share && !self.fresh_tables.contains_key(&key) {
+                share_gens = (
+                    crate::descriptor::forget_gen(),
+                    crate::shadow::buffers_removed(),
+                    crate::descriptor::host::texture_view_epoch(),
+                );
+                let cache_key = (host.heap.as_raw() as usize, (key.1, key.2));
+                if let Some(shared) = shared_tables(cache_key, |tables| {
+                    tables.get(&cache_key).and_then(std::sync::Weak::upgrade)
+                })
+                .filter(|s| s.matches(&cached_words[..n as usize], share_gens.0, share_gens.1, share_gens.2))
+                {
+                    SHARE_TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    if let Some(title) = title_first {
+                        let frame = crate::frame::current();
+                        host.slots_tabled(title, n, frame);
+                        let mut m = shared.tex_mask;
+                        while m != 0 {
+                            let k = m.trailing_zeros();
+                            m &= m - 1;
+                            let read = group.entry(k).is_some();
+                            host.texture_slot_tabled(title + k, read);
+                            if read {
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            }
+                        }
+                    }
+                    self.fresh_tables.insert(
+                        key,
+                        FreshTable {
+                            first: shared.first,
+                            epoch: 0,
+                            ready: Vec::new(),
+                        },
+                    );
+                    self.shared_held.push(shared);
+                } else {
+                    SHARE_TABLE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
@@ -4563,9 +4610,14 @@ impl State {
                 continue;
             }
             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_MISS);
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
             let first = {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
-                let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n) else {
+                let Some(first) = (if share {
+                    host.dynamic(n)
+                } else {
+                    self.alloc_dynamic(heap_ptr, host, n)
+                }) else {
                     // No room: the draw must not run with the title's own
                     // offsets (slots never made for it); `bind` drops it.
                     made.push((slot, u32::MAX));
@@ -4576,7 +4628,6 @@ impl State {
             };
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -4599,6 +4650,8 @@ impl State {
             let recording = self.recording;
             let mut copy_batch = crate::descriptor::host::CopyBatch::new();
             let port_cbv_on = crate::port_cbv::on();
+            let mut shareable = share;
+            let mut share_tex_mask = 0u64;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4614,6 +4667,7 @@ impl State {
                 if !port_cbv_on
                     && let Some((address, size)) = crate::descriptor::inline_constant(words)
                 {
+                    shareable = false;
                     let _p2_cbv = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_CBV_DEFER);
                     crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
                     crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
@@ -4664,6 +4718,7 @@ impl State {
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
                             crate::port_cbv::in_place(listed.cbv_size);
                         } else {
+                            shareable = false;
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_SHADOW_DIRECT);
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
                             crate::phase2_prof::inc_by(crate::phase2_prof::c::CBV_OK_SHADOW_BYTES, u64::from(listed.cbv_size));
@@ -4714,6 +4769,9 @@ impl State {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
+                    if listed.texture && k < 64 {
+                        share_tex_mask |= 1u64 << k;
+                    }
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
@@ -4721,6 +4779,7 @@ impl State {
                 }
                 match crate::descriptor::view_from_words(words) {
                     Some(View::Constant(address, size)) => {
+                        shareable = false;
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_FALLBACK);
                         // Renderer port 5: read table constant buffers directly
                         // through their raw SRV twin without per-draw scratch
@@ -4801,6 +4860,7 @@ impl State {
                         host.constant_at_known(index, &buffer, gpu, gpu.saturating_sub(base), size);
                     }
                     Some(view) => {
+                        shareable = false;
                         {
                             let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
                             host.make_at(index, &view);
@@ -4839,6 +4899,37 @@ impl State {
             {
                 let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
                 host.flush_copy_batch(&mut copy_batch);
+            }
+            if share {
+                if shareable
+                    && share_gens
+                        == (
+                            crate::descriptor::forget_gen(),
+                            crate::shadow::buffers_removed(),
+                            crate::descriptor::host::texture_view_epoch(),
+                        )
+                {
+                    let shared = std::sync::Arc::new(SharedTable {
+                        heap_ptr,
+                        first,
+                        n,
+                        forget_gen: share_gens.0,
+                        shadow_gen: share_gens.1,
+                        tex_epoch: share_gens.2,
+                        tex_mask: share_tex_mask,
+                        words: cached_words[..n as usize].into(),
+                    });
+                    let cache_key = (host.heap.as_raw() as usize, (key.1, key.2));
+                    shared_tables(cache_key, |tables| {
+                        if tables.len() < 512 {
+                            tables.insert(cache_key, std::sync::Arc::downgrade(&shared));
+                        }
+                    });
+                    SHARE_TABLE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    self.shared_held.push(shared);
+                } else {
+                    self.dynamic.push((heap_ptr, first, n));
+                }
             }
             made.push((slot, first * 32));
         }
@@ -5656,6 +5747,74 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Read-only dynamic descriptor table shared across command lists within one frame
+/// (`VICTORY_SHARE_TABLES=1`). Owns its `[first, first + n)` dynamic range in
+/// `HostHeap` (whose `kept` table keeps referenced D3D12 resources alive until drop).
+struct SharedTable {
+    heap_ptr: usize,
+    first: u32,
+    n: u32,
+    forget_gen: u64,
+    shadow_gen: u64,
+    tex_epoch: u64,
+    tex_mask: u64,
+    words: Box<[[u32; 3]]>,
+}
+
+impl SharedTable {
+    fn matches(&self, words: &[[u32; 3]], forget_gen: u64, shadow_gen: u64, tex_epoch: u64) -> bool {
+        self.forget_gen == forget_gen
+            && self.shadow_gen == shadow_gen
+            && self.tex_epoch == tex_epoch
+            && self.words.as_ref() == words
+            && forget_gen == crate::descriptor::forget_gen()
+            && shadow_gen == crate::shadow::buffers_removed()
+            && tex_epoch == crate::descriptor::host::texture_view_epoch()
+    }
+}
+
+impl Drop for SharedTable {
+    fn drop(&mut self) {
+        crate::descriptor::release_dynamic_batch(&[(self.heap_ptr, self.first, self.n)]);
+    }
+}
+
+type SharedKey = (usize, (u32, u64));
+type SharedTables = std::collections::HashMap<SharedKey, std::sync::Weak<SharedTable>>;
+
+fn shared_tables<T>(key: SharedKey, visit: impl FnOnce(&mut SharedTables) -> T) -> T {
+    static SHARDS: [std::sync::Mutex<Option<(u64, SharedTables)>>; 16] =
+        [const { std::sync::Mutex::new(None) }; 16];
+    let frame = crate::frame::current();
+    let mut shard = SHARDS[(key.1.1 as usize) % SHARDS.len()]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (old, tables) = shard.get_or_insert_with(Default::default);
+    if *old != frame {
+        tables.clear();
+        *old = frame;
+    }
+    visit(tables)
+}
+
+fn share_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARE_TABLES").is_some_and(|v| v == "1"))
+}
+
+static SHARE_TABLE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn share_tables_line(frames: f64) {
+    if !share_tables() {
+        return;
+    }
+    let [hits, misses, published] =
+        [0, 1, 2].map(|i| SHARE_TABLE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "shared fresh descriptor tables per frame (VICTORY_SHARE_TABLES=1): {hits:.0} cross-list hits, {misses:.0} misses, {published:.0} published"
+    );
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

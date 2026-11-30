@@ -115,7 +115,13 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Async texture read-backs: waiting for title memory lock, tiling/copying,
+    /// written count, coalesced/replaced count.
+    pub(crate) const TB_WAIT: usize = 26;
+    pub(crate) const TB_WORK: usize = 27;
+    pub(crate) const TB_WRITTEN: usize = 28;
+    pub(crate) const TB_REPLACED: usize = 29;
+    pub(crate) const COUNT: usize = 30;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -193,6 +199,17 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
     );
+    if s[stat::TB_WRITTEN] > 0.0 || s[stat::TB_REPLACED] > 0.0 {
+        tracing::info!(
+            "texture read-backs per frame (VICTORY_TEXBACK_ASYNC={}): {:.1} written ({:.2} ms waiting, {:.2} ms tiling/writing), \
+             {:.1} superseded before write",
+            u8::from(crate::texback::asynchronous()),
+            s[stat::TB_WRITTEN],
+            ms(stat::TB_WAIT),
+            ms(stat::TB_WORK),
+            s[stat::TB_REPLACED],
+        );
+    }
 }
 
 /// Threads kept for landing, and the work they are at.

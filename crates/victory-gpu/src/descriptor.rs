@@ -785,6 +785,25 @@ pub(crate) fn sync_line(frames: f64) {
             lost as f64 / frames
         );
     }
+    let [amd_moved, amd_refused] = [0, 1].map(|i| host::AMD_MOVES[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if amd_moved + amd_refused > 0 {
+        tracing::info!(
+            "raw twins moved in AMD's descriptor record (VICTORY_RAW_MOVE_AMD) per frame: {:.1} moved, {:.1} refused by guard",
+            amd_moved as f64 / frames,
+            amd_refused as f64 / frames
+        );
+    }
+    let [lv_hits, lv_misses, lv_clears, lv_content] =
+        [0, 1, 2, 3].map(|i| host::LIST_VIEWS_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if lv_hits + lv_misses > 0 {
+        tracing::info!(
+            "ListViews per-frame cache (VICTORY_LIST_VIEWS_FRAME): {:.0} hits, {:.0} misses ({:.0} content hits), {:.1} clears/frame",
+            lv_hits as f64 / frames,
+            lv_misses as f64 / frames,
+            lv_content as f64 / frames,
+            lv_clears as f64 / frames,
+        );
+    }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
@@ -1390,6 +1409,7 @@ impl Views {
         let next_gen = ((generation + 1) & GENERATIONS).max(1);
         self.list[i as usize].1 = next_gen;
         entry_gen_store(i, next_gen);
+        FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.free.push(i);
     }
 
@@ -1912,6 +1932,16 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic generation bumped whenever `forget` or `free_ownerless` invalidates
+/// a table view entry.
+#[inline]
+pub(crate) fn forget_gen() -> u64 {
+    FORGET_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Lock-free liveness check for a descriptor record `(i, generation)`.

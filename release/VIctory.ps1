@@ -10,7 +10,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Exe = Join-Path $Root 'victory.exe'
 $Ini = Join-Path $Root 'victory.ini'
-$Repo = 'eikkapine/victory-amd'
+$Repo = 'elaboratecl/VIctory-AMD-4K'
 $GameExeName = 'game_scarlett_master.exe'
 $TitleId = '7952987A'
 $Version = if (Test-Path "$Root\version.txt") { (Get-Content "$Root\version.txt" -Raw).Trim() } else { '' }
@@ -67,8 +67,8 @@ function Save-Settings($s) { $s.GetEnumerator() | ForEach-Object { "$($_.Key)=$(
 $Base = [ordered]@{
     VICTORY_FSR_PC = 1; VICTORY_AMBIENT = 0.75; VICTORY_AMBIENT_AIR = 1.5; VICTORY_AMBIENT_REFLECT = 1.0; VICTORY_SCALAR_SPLITS = 0
     VICTORY_FRAMEGEN_AHEAD = 1; VICTORY_FRAMEGEN_HUDLESS = 1; VICTORY_COMPUTE_WAIT_MS = 5000; VICTORY_COMPUTE_LATE_WAIT_MS = 400
-    VICTORY_HELPER_PRIORITY = 1; VICTORY_SUBMIT_FRAMES = 2; VICTORY_CARD_STEPS = 2; VICTORY_PLACED_ORDER = 1; VICTORY_FETCH_CHECK = 1
-    VICTORY_TEXTURE_NO_WAIT = 1; VICTORY_TEXTURE_LOOK_MS = 350; VICTORY_RELAY = 2; VICTORY_WIDE_BACK = 1; VICTORY_WIDE_SPIN = 100
+    VICTORY_HELPER_PRIORITY = 1; VICTORY_SUBMIT_FRAMES = 2; VICTORY_SUBMIT_DEPTH = 128; VICTORY_CARD_STEPS = 2; VICTORY_PLACED_ORDER = 1; VICTORY_FETCH_CHECK = 1
+    VICTORY_TEXTURE_NO_WAIT = 1; VICTORY_TEXTURE_LOOK_MS = 1000; VICTORY_TEXTURE_STAGE_MS = 12; VICTORY_RELAY = 2; VICTORY_WIDE_BACK = 1; VICTORY_WIDE_SPIN = 100
     VICTORY_CARD_REHASH_RUNS = 1; VICTORY_JOIN_COPIES = 1; VICTORY_JOIN_BARRIERS = 1; VICTORY_UP_QUEUE = 1; VICTORY_INDIRECT_WINDOW = 0
     VICTORY_RELAY_COPY = 1; VICTORY_INDIRECT_BATCH = 1; VICTORY_MAP_THREADS = 1; VICTORY_CARD_AWAKE = 1; VICTORY_SHOW_AFTER = 1
     VICTORY_KEEP_SHOWN = 2; VICTORY_TEXTURE_AWAY_MS = 10000; VICTORY_THIN = 1; VICTORY_THIN_THREADS = 4; VICTORY_LAND_THREADS = 3
@@ -91,12 +91,14 @@ $Base = [ordered]@{
     # time per frame), FSR 4 Performance, title-thread fill.
     VICTORY_PORT_CONSTANTS = 1; VICTORY_PORT_ALL = 1; VICTORY_CARD_BUFFERS_MIN_MB = 1; VICTORY_WINDOW_KB = 512
     # Constant views read in place, not copied into each list's scratch (less shared memory).
-    VICTORY_PORT_CBV = 1
+    VICTORY_PORT_CBV = 1; VICTORY_PORT_CBV_SHADOW = 2
     VICTORY_FSR_4K = 'performance'; VICTORY_FILL_TITLE = 2
     # mimalloc gives freed memory back at once instead of holding it: steadier frames, lower peak RAM.
     MIMALLOC_PURGE_DELAY = 0; MIMALLOC_ARENA_EAGER_COMMIT = 0
     # Windows in CPU-mapped card memory: the default policy lets them grow until the GPU slows down; capped.
     VICTORY_WINDOWS_BAR_MB = 1024; VICTORY_CARD_WINDOWS_MB = 2560
+    # RDNA2/3/4 indirect raw twin move (fixes unaligned raw twins on RX 6800 without nulling them).
+    VICTORY_RAW_MOVE_AMD = 1; VICTORY_SHARE_TABLES = 0
 }
 
 # Tier: what this PC gets. Returns env overrides and a one-line summary.
@@ -122,8 +124,8 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # PCs under 24 GB (less commit, at the cost of disk reads): on 32 GB it went out to disk and came
     # back while the world streamed in, frames of 200+ ms while moving.
     if ($hw.RamGB -lt 24) { $e.VICTORY_FILE_PHYSICAL = 1 } else { $e.VICTORY_FILE_PHYSICAL = 0 }
-    $e.VICTORY_LIST_IDLE_MOST = 128; $e.VICTORY_LIST_IDLE_TRIM_S = 30
-    $e.VICTORY_LATE_WAIT_LISTS = 128; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
+    $e.VICTORY_LIST_IDLE_MOST = 384; $e.VICTORY_LIST_IDLE_TRIM_S = 30
+    $e.VICTORY_LATE_WAIT_LISTS = 384; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
     $e.VICTORY_STAGING_IDLE_MS = 1000; $e.VICTORY_WINDOW_IDLE_MS = 2000
     # Copies of title memory in the card's memory nothing read for 30 s go (they were kept ten minutes): beach
     # save, RX 9070 XT, VRAM 11.7-11.8 -> 11.1 GB and 0.3 GB less RAM, fps the same (2 runs).
@@ -139,7 +141,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     if ($t -ge 16) { $e.VICTORY_THIN_THREADS = 8; $e.VICTORY_LAND_THREADS = 4 }
     elseif ($t -ge 12) { $e.VICTORY_THIN_THREADS = 6 }
     if ($t -lt 12) { $e.VICTORY_THIN_THREADS = 4; $e.VICTORY_LAND_THREADS = 2; $e.VICTORY_JOIN_PARTS = 12 }
-    if ($t -le 12) { $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 1 }
+    if ($t -le 12) { $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 2 }
 
     # Console profile: Series X (less flicker, fuller LODs) needs 32 GB RAM and a 16 GB card;
     # Series S makes the title itself use less memory (16 GB RAM PCs).

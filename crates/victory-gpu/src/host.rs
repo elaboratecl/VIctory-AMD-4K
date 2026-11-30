@@ -4867,19 +4867,17 @@ pub(crate) fn walls_trace() -> bool {
 /// (user's run 2026-11-29 02:17), the frames waiting.
 fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
     let lists: Vec<&HostList> = lists.collect();
-    let deferred: Vec<_> = lists.iter().map(|l| l.deferred()).collect();
-    let mut last: std::collections::HashMap<(usize, usize), &crate::texback::Back> = std::collections::HashMap::new();
-    for d in &deferred {
-        for back in &d.texture_backs {
+    let mut last: std::collections::HashMap<(usize, usize), crate::texback::Back> =
+        std::collections::HashMap::new();
+    for list in &lists {
+        let backs = std::mem::take(&mut list.deferred().texture_backs);
+        for back in backs {
             last.insert(back.range(), back);
         }
     }
-    // One after another on this thread: the kept threads' pool takes one
-    // batch at a time, and the submitting thread's refreshes would wait.
     for back in last.into_values() {
-        crate::texback::land(back);
+        crate::texback::land_owned(back);
     }
-    drop(deferred);
     for list in lists {
         read_backs(list, false);
     }
@@ -11112,6 +11110,7 @@ impl Meter {
             );
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
+            crate::draw::share_tables_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);

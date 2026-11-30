@@ -118,6 +118,9 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// Self weak handle for O(dirty) enrollment into [`DIRTY_CARDED`].
     self_weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// Set once removed from `BUFFERS` / `LOOSE` / `EXACT` so `ListViews`
+    /// hits verify liveness per-shadow without wiping the whole thread cache.
+    removed: std::sync::atomic::AtomicBool,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM.
@@ -3628,6 +3631,12 @@ pub(crate) fn let_go_idle() {
         card_window_idle_ms()
     };
     let max_vram_evict: usize = if vram_critical { 32 } else { 8 };
+    if tight || vram_emergency {
+        // Unpin stale `Arc<Shadow>` / `kept` refs held in cross-frame `ListViews`
+        // so `Arc::strong_count(s) == 1` succeeds and old LOOSE windows can evict
+        // instead of ballooning `shared_copies_mb[1]` under 16 GB RAM pressure.
+        crate::descriptor::host::request_list_views_drain_throttled(if vram_critical { 4_000 } else { 8_000 });
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3674,6 +3683,10 @@ pub(crate) fn let_go_idle() {
         gone_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     if !gone.is_empty() {
+        for shadow in &gone {
+            shadow.mark_removed();
+        }
+        BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -3851,7 +3864,18 @@ impl Shadow {
             mapped: false,
             place: None,
             self_weak: std::sync::OnceLock::new(),
+            removed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_removed(&self) -> bool {
+        self.removed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_removed(&self) {
+        self.removed.store(true, Ordering::Release);
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -5838,6 +5862,13 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+static BUFFERS_REMOVED: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic generation bumped only when a shadow buffer/window is removed or evicted.
+#[inline]
+pub(crate) fn buffers_removed() -> u64 {
+    BUFFERS_REMOVED.load(Ordering::Acquire)
+}
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
@@ -5906,7 +5937,12 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    if let Some(entry) = buffers().remove(&(start, resource)) {
+        if let Some(shadow) = entry.shadow {
+            shadow.mark_removed();
+        }
+        BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5947,6 +5983,12 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if n > 0 {
+        for shadow in &gone {
+            shadow.mark_removed();
+        }
+        BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -6590,11 +6632,21 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // kept, it was a fifth of the list threads' time in CPU profiling.
     // Now only once the map has doubled since the last sweep.
     if map.len() >= EXACT_SWEEP_AT.load(Ordering::Relaxed).max(MANY) {
+        let before = map.len();
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || used.load(Ordering::Relaxed) + LATELY > now
+            let keep = Arc::strong_count(shadow) > 1
+                || crate::host::references(&shadow.buffer) > 1
+                || used.load(Ordering::Relaxed) + LATELY > now;
+            if !keep {
+                shadow.mark_removed();
+            }
+            keep
         });
+        if map.len() < before {
+            BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
+        }
         EXACT_SWEEP_AT.store((map.len() * 2).max(MANY), Ordering::Relaxed);
     }
     // The host buffer is made without the lock (a driver call), and the

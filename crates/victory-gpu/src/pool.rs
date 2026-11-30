@@ -86,6 +86,7 @@ fn spares_for(memory: Option<[u64; 4]>, keep: bool, reclaim_pct: u64, spare_kept
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * u128::from(reclaim_pct) => {
             spare_kept.min(SPARE_KEPT)
         }
+        Some([budget, used, ..]) if u128::from(used) * 100 >= u128::from(budget) * 90 => 0,
         _ => SPARE,
     }
 }
