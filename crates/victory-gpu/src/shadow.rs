@@ -3439,8 +3439,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
-        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+        let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
@@ -3624,18 +3623,21 @@ pub(crate) fn let_go_idle() {
     // already >=85% full with stale windows from prior districts, allow rotating
     // out idle (`card_window_idle_ms`) VRAM windows even under `ram_tight()` so
     // newly active windows fit in VRAM instead of spilling 2+ GB into 16 GB RAM.
+    let vram_windows_bytes =
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     let card_quota_full = {
         let c_most = window_card_most();
         let m_most = window_mapped_most();
-        (c_most > 0 && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= c_most / 100 * 85)
-            || (m_most > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >= m_most / 100 * 85)
+        vram_windows_bytes >= (1024 << 20)
+            || (c_most > 0 && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= c_most / 100 * 80)
+            || (m_most > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >= m_most / 100 * 80)
     };
     let keep_card_windows = ram_tight() && !card_over && !card_quota_full;
     // Separate VRAM-resident windows (direct card windows / BAR windows) from
     // NON_LOCAL Shared-RAM windows: the RAM window budget only governs
     // Shared-RAM windows, while VRAM windows stay resident until local VRAM
-    // crosses (keep_pct + 5)% and are then evicted incrementally (max 8 per
-    // 1-second sweep) so there are zero burst-eviction frame spikes.
+    // crosses (keep_pct + 5)% and are then evicted incrementally so there are
+    // zero burst-eviction frame spikes.
     let vram_critical = vmem.is_some_and(|[v_budget, v_used, ..]| {
         let line = crate::residency::vram_policy().texture_room_percent.min(96);
         v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
@@ -3652,12 +3654,15 @@ pub(crate) fn let_go_idle() {
     } else {
         card_window_idle_ms()
     };
-    let max_vram_evict: usize = if vram_critical { 32 } else { 8 };
-    if tight || vram_emergency {
-        // Unpin stale `Arc<Shadow>` / `kept` refs held in cross-frame `ListViews`
-        // so `Arc::strong_count(s) == 1` succeeds and old LOOSE windows can evict
-        // instead of ballooning `shared_copies_mb[1]` under 16 GB RAM pressure.
-        crate::descriptor::host::request_list_views_drain_throttled(if vram_critical { 4_000 } else { 8_000 });
+    let max_vram_evict: usize = if vram_critical { 128 } else { 64 };
+    // Always periodically wrap the ephemeral ring in `ListViews` (every 6 s)
+    // so cross-frame cached `View::Placed` / `View::Constant` descriptors do
+    // not permanently pin thousands of idle `LOOSE` windows (`Arc::strong_count > 1`).
+    if vram_windows_bytes >= (256 << 20) || tight || vram_emergency {
+        crate::descriptor::host::request_ephemeral_views_drain_throttled(if vram_critical { 3_000 } else { 6_000 });
+    }
+    if tight || vram_emergency || vram_windows_bytes >= (1024 << 20) {
+        crate::descriptor::host::request_list_views_drain_throttled(if vram_critical { 4_000 } else { 12_000 });
     }
     let mut to_unpin: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
         Default::default();
@@ -3671,6 +3676,7 @@ pub(crate) fn let_go_idle() {
         let mut eligible_shared: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
         let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
         let mut gone_keys: Vec<(u64, u64)> = Vec::new();
+        let mut unmapped_checks = 0usize;
         for (&key, s) in map.iter() {
             if Arc::strong_count(s) != 1 {
                 continue;
@@ -3679,24 +3685,35 @@ pub(crate) fn let_go_idle() {
             let vram_only = s.card_direct() || s.mapped;
             let refs = crate::host::references(&s.buffer);
             if refs != 1 {
-                if refs > 1 && to_unpin.len() < 128 {
+                if refs > 1 && to_unpin.len() < 128 && unmapped_checks < 256 {
                     let idle_here = if vram_only {
-                        !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
+                        crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
                     } else {
                         crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES)
                     };
                     // Only unpin `LOOSE` windows whose title memory is unmapped
                     // so live bindless buffers are never nulled out mid-scene.
-                    if idle_here && !crate::texture::committed(s.start as *const u8, 1) {
-                        use windows::core::Interface;
-                        to_unpin.insert(s.buffer.as_raw() as usize);
+                    if idle_here {
+                        unmapped_checks += 1;
+                        if !crate::texture::committed(s.start as *const u8, 1) {
+                            use windows::core::Interface;
+                            to_unpin.insert(s.buffer.as_raw() as usize);
+                        }
                     }
                 }
                 continue;
             }
             if vram_only {
-                if !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
-                    eligible_vram.push((used, key));
+                let is_idle = crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES);
+                if is_idle {
+                    if !keep_card_windows {
+                        eligible_vram.push((used, key));
+                    } else if unmapped_checks < 256 {
+                        unmapped_checks += 1;
+                        if !crate::texture::committed(s.start as *const u8, 1) {
+                            eligible_vram.push((used, key));
+                        }
+                    }
                 }
             } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 eligible_shared.push((used, key, Arc::as_ptr(s) as usize, s.len));

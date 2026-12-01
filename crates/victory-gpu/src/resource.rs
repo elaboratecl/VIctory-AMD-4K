@@ -1537,6 +1537,31 @@ pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
 static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Placed textures indexed by their title virtual address so `note_unmapped_range`
+/// can evict unmapped VRAM copies in O(log N + K) instead of polling 50k+ textures.
+#[cfg(windows)]
+static PLACED_BY_ADDR: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Bounded queue of `(start, end)` title address ranges recently unmapped or freed
+/// by `xmem` / `VirtualFree`, drained by `let_go_idle` to immediately reclaim dead
+/// VRAM texture copies.
+#[cfg(windows)]
+static UNMAPPED_RANGES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+pub(crate) fn note_unmapped_range(at: usize, len: usize) {
+    if at == 0 || len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    let mut q = UNMAPPED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 4096 {
+        q.push((start, end));
+    }
+}
+
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
@@ -2418,7 +2443,7 @@ pub(crate) fn idle_census() -> [u64; 3] {
 const STALE_MS: u64 = 5_000;
 /// The most such textures whose memory is asked about per sweep (one
 /// `VirtualQuery` each); kept bounded so `victory-sweep` never stalls on VAD locks.
-const STALE_CHECKS: usize = 32;
+const STALE_CHECKS: usize = 256;
 /// Since the start: placed textures let go because their title memory went,
 /// and their bytes.
 pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2439,6 +2464,127 @@ pub(crate) fn let_go_idle() {
         drop(replaced);
         for (_, made) in gone {
             crate::host::retire(made);
+        }
+    }
+    // Event-driven eviction of placed textures whose title pages were unmapped
+    // by `xmem`: runs unconditionally (even below VRAM keep watermark) so dead
+    // city blocks never bloat VRAM/WDDM commit or fragment 64 MiB pool blocks.
+    let unmapped_ranges: Vec<(u64, u64)> = {
+        let mut q = UNMAPPED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *q)
+        }
+    };
+    if !unmapped_ranges.is_empty() {
+        crate::descriptor::host::request_list_views_drain_throttled(15_000);
+        let mut candidates: Vec<usize> = Vec::new();
+        {
+            let by_addr = PLACED_BY_ADDR.lock().unwrap_or_else(|e| e.into_inner());
+            for &(start, end) in &unmapped_ranges {
+                for (_, list) in by_addr.range(start..end) {
+                    candidates.extend_from_slice(list);
+                    if candidates.len() >= 1024 {
+                        break;
+                    }
+                }
+                if candidates.len() >= 1024 {
+                    break;
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            candidates.sort_unstable();
+            candidates.dedup();
+            let evict_began = std::time::Instant::now();
+            let mut stale_retire = Vec::new();
+            let mut stale_unpin: std::collections::HashSet<
+                usize,
+                std::hash::BuildHasherDefault<crate::host::AddressHash>,
+            > = Default::default();
+            let mut stale_went = 0u64;
+            let mut stale_bytes = 0u64;
+            for batch in candidates.chunks(128) {
+                if evict_began.elapsed().as_millis() >= 12 {
+                    break;
+                }
+                let all = textures();
+                for &at in batch {
+                    if !all.contains(&at) {
+                        continue;
+                    }
+                    // SAFETY: `at` is live while `all` (`textures()`) is locked.
+                    let r = unsafe { &*(at as *const Resource) };
+                    if !fills(&r.desc) || crate::texture::host_wrote(at) {
+                        continue;
+                    }
+                    if r.host.used.load(Relaxed) == 0 {
+                        continue;
+                    }
+                    if crate::texture::committed(r.data().cast_const(), 1) {
+                        continue;
+                    }
+                    let gone = {
+                        let Ok(mut made) = r.host.made.try_write() else {
+                            continue;
+                        };
+                        let mut evict_now = false;
+                        if let Some((host, _)) = made.as_ref()
+                            && std::sync::Arc::strong_count(host) == 1
+                        {
+                            let refs = crate::host::references(&host.texture);
+                            if refs == 1 {
+                                evict_now = true;
+                            } else if refs > 1 && stale_unpin.len() < 256 {
+                                use windows::core::Interface;
+                                stale_unpin.insert(host.texture.as_raw() as usize);
+                            }
+                        }
+                        if evict_now && crate::texture::try_unstage(at as This) {
+                            r.host.wanted.store(u32::MAX, Relaxed);
+                            r.host.used.store(0, Relaxed);
+                            r.host.pool_block.store(u32::MAX, Relaxed);
+                            RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            made.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((host, _)) = gone {
+                        r.host.gone.store(true, Relaxed);
+                        STALE_GONE[0].fetch_add(1, Relaxed);
+                        STALE_GONE[1].fetch_add(host.bytes, Relaxed);
+                        KINDS[2].fetch_add(1, Relaxed);
+                        KINDS[3].fetch_add(host.bytes, Relaxed);
+                        stale_went += 1;
+                        stale_bytes += host.bytes;
+                        stale_retire.push(host);
+                    }
+                }
+            }
+            for host in stale_retire {
+                crate::host::retire(host);
+            }
+            let unpinned = if !stale_unpin.is_empty() {
+                crate::descriptor::unpin_host_resources(&stale_unpin)
+            } else {
+                0
+            };
+            if stale_went > 0 || unpinned > 0 {
+                crate::descriptor::host::bump_texture_view_epoch();
+                if unpinned > 0 {
+                    UNPINNED_SLOTS.fetch_add(unpinned as u64, Relaxed);
+                }
+                if stale_went > 0 {
+                    crate::host::trail(|| {
+                        format!(
+                            "sweep: event-evicted {stale_went} unmapped placed textures ({} KiB), unpinned {unpinned} slots",
+                            stale_bytes >> 10
+                        )
+                    });
+                }
+            }
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
@@ -3513,6 +3659,16 @@ impl Drop for Resource {
             crate::texback::released(address);
             crate::texlate::gone(address);
             textures().remove(&address);
+            if self.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut by_addr = PLACED_BY_ADDR.lock().unwrap_or_else(|e| e.into_inner());
+                let key = self.data() as u64;
+                if let Some(list) = by_addr.get_mut(&key) {
+                    list.retain(|&p| p != address);
+                    if list.is_empty() {
+                        by_addr.remove(&key);
+                    }
+                }
+            }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -3938,6 +4094,12 @@ fn lookup_placed_texture(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    PLACED_BY_ADDR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(address)
+        .or_default()
+        .push(out as usize);
     Some(out)
 }
 

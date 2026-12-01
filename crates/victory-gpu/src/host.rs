@@ -875,10 +875,11 @@ fn sweep() {
         send::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
-        crate::list::trim_idle(128);
-        crate::list::thin::trim_backs(64);
+        crate::list::trim_idle(if crate::residency::critical_commit() { 64 } else { 224 });
+        crate::list::thin::trim_backs(32);
     } else {
         trim_upload_pool(upload_pool_budget());
+        crate::list::trim_idle_periodic();
     }
     if let Some([_, _, s_budget, s_used]) = mem
         && s_budget > 0

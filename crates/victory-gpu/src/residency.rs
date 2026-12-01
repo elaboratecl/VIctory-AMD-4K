@@ -422,7 +422,13 @@ pub(crate) fn compute_vram_policy(
             dedicated_bytes,
             local_budget_bytes,
             shared_budget_bytes,
-            texture_keep_percent: if series_s { 84 } else { 80 },
+            texture_keep_percent: if tight_host_ram {
+                if series_s { 76 } else { 74 }
+            } else if series_s {
+                84
+            } else {
+                80
+            },
             texture_room_percent: 91,
             targets_room_mb: 1280,
             card_buffers_min_kb: 128,
@@ -446,18 +452,18 @@ pub(crate) fn compute_vram_policy(
             // card_room_kept on top of raw VRAM) to latch `false` at 2.3 GB
             // textures (432k `card has no room` refusals -> black world).
             texture_keep_percent: if tight_host_ram {
-                if series_s { 86 } else { 82 }
+                if series_s { 78 } else { 76 }
             } else if series_s {
                 91
             } else {
                 88
             },
-            texture_room_percent: if tight_host_ram { 94 } else { 95 },
+            texture_room_percent: if tight_host_ram { 92 } else { 95 },
             targets_room_mb: if tight_host_ram { 1024 } else { 1280 },
             card_buffers_min_kb: 64,
             card_buffers_max_mb: (budget_mb / 4).clamp(3072, 4096),
             card_windows_mb: if tight_host_ram {
-                if series_s { 2816 } else { 2048 }
+                if series_s { 1536 } else { 1280 }
             } else if series_s {
                 3584
             } else {
@@ -468,12 +474,18 @@ pub(crate) fn compute_vram_policy(
             // left empty and 6.7-8.5 M uploads refused in 150 s; at 70 % with the RAM-tight raise
             // off, none, fps the same (29.3-29.5 vs 28.5-29.7), VRAM 11.4 -> 10.7 GB. Players on
             // 16 GB cards saw it as flickering/black vegetation.
-            card_windows_percent: if tight_host_ram { 82 } else { 70 },
-            windows_bar_mb: if series_s { 4096 } else { 3072 },
-            windows_bar_percent: if tight_host_ram { 85 } else { 90 },
-            pool_reclaim_percent: if tight_host_ram { 86 } else { 92 },
-            pool_spare_kept: if tight_host_ram { 4 } else { 6 },
-            staging_nonlocal_cap_mb: if tight_host_ram { 192 } else { 512 },
+            card_windows_percent: if tight_host_ram { 76 } else { 70 },
+            windows_bar_mb: if tight_host_ram {
+                1024
+            } else if series_s {
+                4096
+            } else {
+                3072
+            },
+            windows_bar_percent: if tight_host_ram { 80 } else { 90 },
+            pool_reclaim_percent: if tight_host_ram { 72 } else { 92 },
+            pool_spare_kept: if tight_host_ram { 2 } else { 6 },
+            staging_nonlocal_cap_mb: if tight_host_ram { 128 } else { 512 },
             window_budget_mb: if tight_host_ram { 128 } else { 512 },
         },
         VramTier::Gb24 => VramPolicy {
@@ -683,12 +695,12 @@ mod tests {
         assert_eq!(p8.texture_room_percent, 65);
         assert_eq!(p8.targets_room_mb, 2048);
         assert_eq!(p8.card_buffers_max_mb, 768);
-        // 16 GB GPU on 16 GB RAM evicts idle textures at 86% while keeping 94% room_pct
-        // so `resource::room()` never false-latches `!room` at 12.8/14.9 GB VRAM.
-        assert_eq!(p16_16ram.texture_keep_percent, 86);
-        assert_eq!(p16_16ram.texture_room_percent, 94);
-        assert_eq!(p16_16ram.card_windows_mb, 2816);
-        assert_eq!(p16_16ram.staging_nonlocal_cap_mb, 192);
+        // 16 GB GPU on 16 GB RAM evicts idle textures at 78% while keeping 92% room_pct
+        // and tight window/staging caps so WDDM backing commit stays well clear of 16 GB RAM limits.
+        assert_eq!(p16_16ram.texture_keep_percent, 78);
+        assert_eq!(p16_16ram.texture_room_percent, 92);
+        assert_eq!(p16_16ram.card_windows_mb, 1536);
+        assert_eq!(p16_16ram.staging_nonlocal_cap_mb, 128);
         // 16 GB GPU on >=32 GB RAM unlocks ~90-94% of live DXGI VRAM (~13.2-14.2 GB)
         assert_eq!(p16_32ram.texture_keep_percent, 91);
         assert_eq!(p16_32ram.texture_room_percent, 95);

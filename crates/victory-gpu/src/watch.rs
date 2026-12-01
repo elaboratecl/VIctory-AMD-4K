@@ -4062,6 +4062,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::host::card_steps::invalidate_mapped_range(at, len);
     forget_holes(at, len);
     crate::texback::remapped(at, len);
+    crate::resource::note_unmapped_range(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -4088,6 +4089,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
+    if at != 0 {
+        let free_len = if len != 0 {
+            len
+        } else {
+            allocation_end(at, at).saturating_sub(at)
+        };
+        crate::resource::note_unmapped_range(at, free_len);
+    }
     if crate::wc::on() && at != 0 {
         let wc_len = if len != 0 {
             len

@@ -550,6 +550,7 @@ static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 static TEXTURE_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LIST_VIEWS_DRAIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EPHEMERAL_VIEWS_DRAIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn request_list_views_drain_throttled(min_interval_ms: u64) {
@@ -563,6 +564,24 @@ pub(crate) fn request_list_views_drain_throttled(min_interval_ms: u64) {
             .is_ok()
     {
         LIST_VIEWS_DRAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Periodically wraps only the ephemeral buffer/CBV ring `[EPHEMERAL_BASE..SLOTS)`
+/// in every thread's `ListViews` so idle `LOOSE` windows release their `Arc<Shadow>`
+/// and `ID3D12Resource` COM refs without disturbing cached persistent textures.
+#[inline]
+pub(crate) fn request_ephemeral_views_drain_throttled(min_interval_ms: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST_EPH_DRAIN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let prev = LAST_EPH_DRAIN_MS.load(Relaxed);
+    if now.saturating_sub(prev) >= min_interval_ms
+        && LAST_EPH_DRAIN_MS
+            .compare_exchange(prev, now, Relaxed, Relaxed)
+            .is_ok()
+    {
+        EPHEMERAL_VIEWS_DRAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3501,6 +3520,7 @@ impl HostHeap {
             let cur_sg = crate::shadow::buffers_removed();
             let cur_fg = super::forget_gen();
             let cur_drain = LIST_VIEWS_DRAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            let cur_eph_drain = EPHEMERAL_VIEWS_DRAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let keep_across = list_views_frame();
             let must_clear = if keep_across {
                 views.drain_epoch != cur_drain
@@ -3513,9 +3533,19 @@ impl HostHeap {
                 // so dynamic slots never need per-slot `HostHeap::keep_ref`
                 // spinlocks or COM AddRef/Release churn.
                 views.clear_preserving_capacity(cur_sg, cur_drain, true);
+                views.ephemeral_drain_epoch = cur_eph_drain;
                 LIST_VIEWS_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else if views.shadow_gen != cur_sg {
-                views.shadow_gen = cur_sg;
+            } else {
+                if views.ephemeral_drain_epoch != cur_eph_drain {
+                    views.ephemeral_drain_epoch = cur_eph_drain;
+                    if !views.ephemeral_keys.is_empty() {
+                        batch.flush(self);
+                        views.wrap_ephemeral_ring();
+                    }
+                }
+                if views.shadow_gen != cur_sg {
+                    views.shadow_gen = cur_sg;
+                }
             }
             views.recording = recording;
             let mut session = ListViewsSession {
@@ -9222,6 +9252,7 @@ struct ListViews {
     recording: u64,
     shadow_gen: u64,
     drain_epoch: u64,
+    ephemeral_drain_epoch: u64,
     tex_content_epoch: u64,
     /// Persistent texture/object-buffer bump slot in `[1 .. EPHEMERAL_BASE)`.
     next_slot: u32,
@@ -9469,6 +9500,7 @@ impl ListViews {
                 recording: 0,
                 shadow_gen: 0,
                 drain_epoch: 0,
+                ephemeral_drain_epoch: 0,
                 tex_content_epoch: texture_view_epoch(),
                 next_slot: 1,
                 next_ephemeral: Self::EPHEMERAL_BASE,
@@ -9557,11 +9589,25 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 }
 
 /// Drops strong `Arc<Shadow>` refs held in this thread's `ephemeral_mru`
-/// before a `victory-list-*` worker parks so idle shadow eviction sees true refcounts.
+/// and applies pending `ListViews` full/ephemeral drains before a
+/// `victory-list-*` worker parks so idle shadow/texture eviction sees true refcounts.
 pub(crate) fn let_go_ephemeral_mru() {
+    let cur_drain = LIST_VIEWS_DRAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let cur_eph_drain = EPHEMERAL_VIEWS_DRAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut() {
             views.clear_ephemeral_mru();
+            if views.drain_epoch != cur_drain {
+                let cur_sg = crate::shadow::buffers_removed();
+                views.clear_preserving_capacity(cur_sg, cur_drain, true);
+                views.ephemeral_drain_epoch = cur_eph_drain;
+                LIST_VIEWS_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if views.ephemeral_drain_epoch != cur_eph_drain {
+                views.ephemeral_drain_epoch = cur_eph_drain;
+                if !views.ephemeral_keys.is_empty() {
+                    views.wrap_ephemeral_ring();
+                }
+            }
         }
     });
 }

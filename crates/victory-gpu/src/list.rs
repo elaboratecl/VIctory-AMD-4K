@@ -260,7 +260,7 @@ fn idle_most() -> usize {
         let set = std::env::var("VICTORY_LIST_IDLE_MOST")
             .ok()
             .and_then(|v| v.trim().parse().ok());
-        set.map_or(512, |n: usize| n.clamp(16, 4096))
+        set.map_or(256, |n: usize| n.clamp(16, 4096))
     })
 }
 
@@ -362,6 +362,96 @@ pub(crate) fn trim_idle(keep: usize) {
         idle.low = idle.low.min(idle.lists.len());
     }
     drop(dropped);
+}
+
+/// Periodically trims unused idle `HostList` allocators from `IDLE` even when
+/// no new submissions recycle lists.
+#[cfg(windows)]
+pub(crate) fn trim_idle_periodic() {
+    let window = trim_ms().max(20_000);
+    let floor = idle_most().min(224).max(TRIM_FLOOR);
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::host::now_ms();
+        if idle.since_ms == 0 {
+            idle.since_ms = now;
+            idle.low = idle.lists.len();
+            return;
+        }
+        if now.saturating_sub(idle.since_ms) < window {
+            return;
+        }
+        let n = trim_count(idle.low, floor, TRIM_PER_TICK);
+        let gone: Vec<Idle> = idle.lists.drain(..n).collect();
+        idle.bytes -= gone.iter().map(|Idle(_, b)| b).sum::<u64>();
+        idle.low = idle.lists.len();
+        idle.since_ms = now;
+        gone
+    };
+    drop(gone);
+}
+
+/// Strips any retained `HostList`, uploads, earlier parts, and `draw::State`
+/// from a thin back-list before it rests in `thin::BACKS`, returning an unused
+/// `HostList` to the bounded `IDLE` pool (or dropping it if full).
+#[cfg(windows)]
+fn strip_back_host(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is an exclusively owned `List` leaving a `thin::Recording`.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    list.earlier.clear();
+    list.gate.clear();
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(std::ptr::null());
+    if let Some(host) = list.host.take() {
+        let limit = if crate::host::emergency_pressure() {
+            idle_most().min(8)
+        } else {
+            idle_most()
+        };
+        if !host.should_retire() && pools() {
+            let can_keep = IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() < limit;
+            if can_keep {
+                host.reset();
+                let bytes = host.scratch_kept();
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
+                    idle.lists.push(Idle(host, bytes));
+                    idle.bytes += bytes;
+                    return;
+                }
+            }
+        }
+        drop(host);
+    }
+}
+
+/// A non-thin shell `List` with `host: None` for `thin::back_list`; its first
+/// `RESET` op populates `host` via `fresh_list()`.
+#[cfg(windows)]
+fn boxed_no_host(kind: u32) -> Box<List> {
+    Box::new(List {
+        object: if crate::device::newer() {
+            Object::new(&NEWER_LIST_FUNCTIONS)
+        } else {
+            Object::new(&LIST_FUNCTIONS)
+        },
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: Default::default(),
+        host: None,
+        state: std::sync::Mutex::new(crate::draw::State::default()),
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        thin: Default::default(),
+    })
 }
 
 /// The host sides of lists whose submission has run (submissions are

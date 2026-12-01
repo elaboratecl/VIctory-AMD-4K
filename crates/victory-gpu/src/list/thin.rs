@@ -66,6 +66,7 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    handed_over: bool,
 }
 
 impl Drop for Front {
@@ -84,6 +85,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.handed_over = false;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -92,6 +94,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.handed_over = false;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -135,6 +138,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        self.handed_over = true;
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
@@ -153,6 +157,20 @@ impl Front {
         if self.closed {
             return;
         }
+        // Empty recording (only initial `[RESET, pipeline]`, zero commands recorded):
+        // mark complete without allocating a D3D12 `HostList` / `ID3D12CommandAllocator`.
+        // Eliminates 600+ idle ~5 MB AMD command allocators created on boot.
+        if !self.handed_over && self.words.len() == 2 {
+            self.closed = true;
+            self.words.clear();
+            if let Some(recording) = &self.recording {
+                let mut inner = held(&recording.inner);
+                inner.closed = true;
+                recording.done.store(true, Release);
+                recording.moved.notify_all();
+            }
+            return;
+        }
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -164,9 +182,9 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Lists of ours nobody uses, closed (stripped of `HostList` allocators).
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-const BACKS_MOST: usize = 512;
+const BACKS_MOST: usize = 64;
 
 /// Active worker count translating thin recordings; unbounded during normal
 /// operation, throttled during low commit or Shared GPU spikes so 4+ command
@@ -339,6 +357,10 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // Never park a `HostList` (`ID3D12CommandAllocator`) or `draw::State`
+            // (`Arc<Shadow>` refs) inside `BACKS`: recycle any remaining `HostList`
+            // to the single bounded `list::IDLE` pool and keep `BACKS` shell-only.
+            super::strip_back_host(inner.back as This);
             let limit = if crate::host::emergency_pressure() { 2 } else { BACKS_MOST };
             let mut backs = held(&BACKS);
             if backs.len() < limit {
@@ -362,16 +384,15 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A shell list of ours with `host: None` (`RESET` immediately acquires a
+/// pooled `HostList` from `fresh_list()`).
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_no_host(kind)).cast_const().cast()
 }
 
 thread_local! {
