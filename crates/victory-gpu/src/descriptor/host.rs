@@ -3359,6 +3359,7 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             let cur_sg = crate::shadow::buffers_removed();
+            let cur_fg = super::forget_gen();
             let cur_drain = LIST_VIEWS_DRAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let keep_across = list_views_frame();
             let must_clear = if keep_across {
@@ -3375,13 +3376,13 @@ impl HostHeap {
                 LIST_VIEWS_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if views.shadow_gen != cur_sg {
                 views.shadow_gen = cur_sg;
-                views.check_removed = true;
             }
             views.recording = recording;
             let mut session = ListViewsSession {
                 views,
                 recording,
                 cur_sg,
+                cur_fg,
                 cur_drain,
                 keep_across,
             };
@@ -3406,27 +3407,35 @@ impl HostHeap {
         let views = &mut *session.views;
         let recording = session.recording;
         let cur_sg = session.cur_sg;
+        let cur_fg = session.cur_fg;
         let cur_drain = session.cur_drain;
         let keep_across = session.keep_across;
         let key = ListViews::key(words);
-        if !super::is_view_live(words[1], words[2]) {
-            views.remove_entry(key);
-            return None;
-        }
         let (v_start, v_step) = (views.start, views.step);
         let slot_handle = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: v_start + at as usize * v_step,
         };
         let twins = self.twins.get(index as usize).is_some();
-        // Single lookup: check removed-shadow invalidation in-place without
-        // probing `fast`/`index` twice on every hit.
+        // Single lookup: validate `is_view_live` and `has_removed_shadow` ONLY
+        // when `forget_gen` or `buffers_removed` advanced since this entry was
+        // last checked, avoiding per-hit `ENTRY_GENS` and `Arc<Shadow>` chases.
         let hit_idx = views.lookup(key).and_then(|idx| {
-            if views.check_removed && views.entries[idx as usize].has_removed_shadow() {
-                views.remove_entry(key);
-                None
-            } else {
-                Some(idx)
+            let entry = &mut views.entries[idx as usize];
+            if entry.checked_fg != cur_fg {
+                if !super::is_view_live(words[1], words[2]) {
+                    views.remove_entry(key);
+                    return None;
+                }
+                views.entries[idx as usize].checked_fg = cur_fg;
             }
+            if views.entries[idx as usize].checked_sg != cur_sg {
+                if views.entries[idx as usize].has_removed_shadow() {
+                    views.remove_entry(key);
+                    return None;
+                }
+                views.entries[idx as usize].checked_sg = cur_sg;
+            }
+            Some(idx)
         });
         let made_idx: usize = if let Some(idx) = hit_idx {
             views.bump_hit();
@@ -3451,7 +3460,7 @@ impl HostHeap {
                     }
                 }
                 let fresh_at = views.next_slot;
-                let view_clone = views.entries[idx as usize].view.clone();
+                let view_clone = views.entries[idx as usize].view.clone()?;
                 let twin_flag = views.entries[idx as usize].twin;
                 let kept = make_twinned(
                     &view_clone,
@@ -3474,9 +3483,23 @@ impl HostHeap {
             idx as usize
         } else {
             views.bump_miss();
-            let cur_te = texture_view_epoch();
-            let view = super::view_at(words[1], words[2])?;
-            if let View::Constant(address, size) = view {
+            // Fast path for inline constant views (~31k misses/frame): decode
+            // directly from `words` without `is_view_live`, `texture_view_epoch`,
+            // `view_at`, or constructing a 120-byte `View` enum.
+            let inline_cbv = super::inline_constant(words);
+            let cbv_or_view = if let Some((address, size)) = inline_cbv {
+                Ok((address, size))
+            } else {
+                if !super::is_view_live(words[1], words[2]) {
+                    return None;
+                }
+                match super::view_at(words[1], words[2])? {
+                    View::Constant(address, size) => Ok((address, size)),
+                    other => Err(other),
+                }
+            };
+            match cbv_or_view {
+                Ok((address, size)) => {
                 if !crate::port_cbv::on() {
                     crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
                     return None;
@@ -3589,7 +3612,7 @@ impl HostHeap {
                     tabled: None,
                 };
                 let idx = views.alloc_entry(ListView {
-                    view,
+                    view: None,
                     main_at,
                     twin_at,
                     twin: true,
@@ -3599,12 +3622,16 @@ impl HostHeap {
                     read_target: ReadTarget::None,
                     listed,
                     listed_recording: recording,
-                    tex_epoch: cur_te,
+                    tex_epoch: 0,
+                    checked_sg: cur_sg,
+                    checked_fg: cur_fg,
                 });
                 views.insert(key, idx);
                 views.ephemeral_keys.push(key);
                 idx as usize
-            } else {
+            }
+            Err(view) => {
+                let cur_te = texture_view_epoch();
                 // `View::Placed` buffer descriptors (ring-buffer instance/vertex/culling SRVs
                 // and UAVs) change address every frame (~15k/frame): route them into the upper
                 // ephemeral ring so they wrap independently without wiping warm textures/objects.
@@ -3706,7 +3733,7 @@ impl HostHeap {
                     shadows[0] = Some(shadow.clone());
                 }
                 let idx = views.alloc_entry(ListView {
-                    view,
+                    view: listed.texture.then_some(view),
                     main_at,
                     twin_at,
                     twin,
@@ -3717,12 +3744,15 @@ impl HostHeap {
                     listed,
                     listed_recording: recording,
                     tex_epoch: cur_te,
+                    checked_sg: cur_sg,
+                    checked_fg: cur_fg,
                 });
                 views.insert(key, idx);
                 if is_ephemeral_placed {
                     views.ephemeral_keys.push(key);
                 }
                 idx as usize
+            }
             }
         };
             let made = &mut views.entries[made_idx];
@@ -3823,21 +3853,21 @@ impl HostHeap {
                 }
             } else {
                 crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_DESC);
-                let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); CopyBatch::CAP];
+                let mut srcs = [const { std::mem::MaybeUninit::<D3D12_CPU_DESCRIPTOR_HANDLE>::uninit() }; CopyBatch::CAP];
                 for (k, &(_, src)) in entries[i..end].iter().enumerate() {
-                    srcs[k] = src;
+                    srcs[k].write(src);
                 }
                 let dst_start = self.cpu(dst0);
                 let dst_size = run_len as u32;
-                // SAFETY: contiguous destination slots in our heap and valid source
-                // handles in this thread's non-shader-visible ListViews heap.
+                // SAFETY: contiguous destination slots in our heap and `run_len`
+                // initialized source handles in `srcs[..run_len]`.
                 unsafe {
                     host.device.CopyDescriptors(
                         1,
                         &dst_start,
                         Some(&dst_size),
                         dst_size,
-                        srcs.as_ptr(),
+                        srcs.as_ptr().cast(),
                         None,
                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     );
@@ -3861,13 +3891,15 @@ impl HostHeap {
 
     /// Batched [`make_null`] for dynamic tables: coalesces null views (and raw
     /// twin clears) into `batch` so contiguous `CopyDescriptors` runs stay unbroken.
-    pub(crate) fn make_null_into(&self, index: u32, batch: &mut CopyBatch) {
+    pub(crate) fn make_null_into(&self, index: u32, batch: &mut CopyBatch, keep_in_heap: bool) {
         if !self.sampler
             && let Some(src) = staged_null_handle(3)
         {
             batch.push_main(self, index, src);
             self.clear_twin_into(index, batch);
-            self.keep_ref(index, None);
+            if keep_in_heap || index < self.count {
+                self.keep_ref(index, None);
+            }
             return;
         }
         self.make_null(index);
@@ -8080,7 +8112,8 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
-    view: View,
+    /// Stored only for texture views (used to rebuild on `tex_epoch` change).
+    view: Option<View>,
     /// Descriptor slot for the main view (slot 0 = permanent null CBV).
     main_at: u32,
     /// Descriptor slot for the raw twin (may equal `main_at` when `twin_same`).
@@ -8095,6 +8128,10 @@ struct ListView {
     listed: Listed,
     listed_recording: u64,
     tex_epoch: u64,
+    /// Last `shadow::buffers_removed()` generation this entry was verified against.
+    checked_sg: u64,
+    /// Last `descriptor::forget_gen()` generation this entry was verified against.
+    checked_fg: u64,
 }
 
 impl ListView {
@@ -8154,6 +8191,7 @@ pub(crate) struct ListViewsSession<'a> {
     views: &'a mut ListViews,
     recording: u64,
     cur_sg: u64,
+    cur_fg: u64,
     cur_drain: u64,
     keep_across: bool,
 }
@@ -8213,7 +8251,6 @@ struct ListViews {
     shadow_gen: u64,
     drain_epoch: u64,
     tex_content_epoch: u64,
-    check_removed: bool,
     /// Persistent texture/object-buffer bump slot in `[1 .. EPHEMERAL_BASE)`.
     next_slot: u32,
     /// Ephemeral `View::Constant` & `View::Placed` buffer ring slot in `[EPHEMERAL_BASE .. SLOTS)`.
@@ -8224,7 +8261,7 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    fast: Box<[(u64, u32); 2048]>,
+    fast: Box<[(u64, u32); 16384]>,
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     tex_content: std::collections::HashMap<TexContentKey, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     ephemeral_keys: Vec<u64>,
@@ -8291,7 +8328,7 @@ impl ListViews {
 
     #[inline]
     fn fast_slot(key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize
     }
 
     #[inline]
@@ -8349,9 +8386,12 @@ impl ListViews {
     fn wrap_ephemeral_ring(&mut self) {
         self.flush_stats();
         self.next_ephemeral = Self::EPHEMERAL_BASE;
-        self.fast.fill((0, u32::MAX));
         let mut old_refs = Vec::new();
         for key in self.ephemeral_keys.drain(..) {
+            let s = Self::fast_slot(key);
+            if self.fast[s].0 == key {
+                self.fast[s] = (0, u32::MAX);
+            }
             if let Some(idx) = self.index.remove(&key) {
                 let e = &mut self.entries[idx as usize];
                 let kept = e.kept.take();
@@ -8374,7 +8414,6 @@ impl ListViews {
         self.flush_stats();
         self.shadow_gen = cur_sg;
         self.drain_epoch = cur_drain;
-        self.check_removed = false;
         // Slot 0 holds the permanent pre-made null CBV descriptor.
         self.next_slot = 1;
         self.next_ephemeral = Self::EPHEMERAL_BASE;
@@ -8435,7 +8474,6 @@ impl ListViews {
                 shadow_gen: 0,
                 drain_epoch: 0,
                 tex_content_epoch: texture_view_epoch(),
-                check_removed: false,
                 next_slot: 1,
                 next_ephemeral: Self::EPHEMERAL_BASE,
                 local_hits: 0,
@@ -8444,7 +8482,7 @@ impl ListViews {
                 heap,
                 step,
                 start,
-                fast: vec![(0, u32::MAX); 2048].into_boxed_slice().try_into().unwrap(),
+                fast: vec![(0, u32::MAX); 16384].into_boxed_slice().try_into().unwrap(),
                 index: Default::default(),
                 tex_content: Default::default(),
                 ephemeral_keys: Vec::new(),
@@ -8487,7 +8525,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
         let idx = views.lookup_ref(ListViews::key(words))?;
-        Some(views.entries[idx as usize].view.clone())
+        views.entries[idx as usize].view.clone()
     })
 }
 

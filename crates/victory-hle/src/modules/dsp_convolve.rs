@@ -311,18 +311,25 @@ unsafe fn mac_bins_avx2(
 pub(crate) struct Convolver {
     block: usize,
     fft_len: usize,
+    /// Number of unique Hermitian bins (`block + 1`) for real-valued signals.
+    half: usize,
+    /// 8-float-aligned bin stride (`>= half`) so AVX2 MAC runs with zero scalar tail.
+    stride: usize,
     blocks: usize,
     channels: usize,
     fft: Fft,
-    /// Flat per-channel filter spectra: `[channel_or_0][part * fft_len + bin]`.
+    /// Flat per-channel half-spectrum filters: `[channel_or_0][part * stride + bin]`.
     filters_re: Vec<Vec<f32>>,
     filters_im: Vec<Vec<f32>>,
-    /// Circular ring of past input spectra: `[channel][slot * fft_len + bin]`.
+    /// Circular ring of past input half-spectra: `[channel][slot * stride + bin]`.
     history_re: Vec<Vec<f32>>,
     history_im: Vec<Vec<f32>>,
     /// Index of the most recently written history slot in `0..blocks`.
     head: usize,
-    /// Reusable frequency-domain accumulation / IFFT scratch of length `fft_len`.
+    /// Reusable forward-FFT scratch of length `fft_len`.
+    fft_re: Vec<f32>,
+    fft_im: Vec<f32>,
+    /// Reusable frequency-domain accumulation / IFFT scratch of length `fft_len.max(stride)`.
     sum_re: Vec<f32>,
     sum_im: Vec<f32>,
     /// Samples carried from one output block to the next.
@@ -343,6 +350,8 @@ impl Convolver {
             return None;
         }
         let fft_len = block * 2;
+        let half = block + 1;
+        let stride = (half + 7) & !7;
         let pairs = ir_floats / 2;
         let mut blocks = pairs / block;
         if blocks == 0 || ir.len() < ir_floats * if stereo_ir { channels } else { 1 } {
@@ -363,48 +372,54 @@ impl Convolver {
         let filter_channels = if stereo_ir { channels } else { 1 };
         let mut filters_re = Vec::with_capacity(filter_channels);
         let mut filters_im = Vec::with_capacity(filter_channels);
+        let mut scratch_re = vec![0.0f32; fft_len];
+        let mut scratch_im = vec![0.0f32; fft_len];
         for channel in 0..filter_channels {
             let base = channel * ir_floats;
-            let mut f_re = vec![0.0f32; blocks * fft_len];
-            let mut f_im = vec![0.0f32; blocks * fft_len];
+            let mut f_re = vec![0.0f32; blocks * stride];
+            let mut f_im = vec![0.0f32; blocks * stride];
             for filter in 0..blocks {
                 let at = base + filter * block * 2;
                 let stored = &ir[at..at + block * 2];
-                let dst = filter * fft_len;
-                let re = &mut f_re[dst..dst + fft_len];
-                let im = &mut f_im[dst..dst + fft_len];
+                scratch_re.fill(0.0);
+                scratch_im.fill(0.0);
                 for (bin, pair) in stored.as_chunks::<2>().0.iter().enumerate() {
                     // A stray word that is not a number would make every
                     // output sample infinite: it counts as zero.
                     let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
-                    re[bin] = clean(pair[0]);
-                    im[bin] = clean(pair[1]);
+                    scratch_re[bin] = clean(pair[0]);
+                    scratch_im[bin] = clean(pair[1]);
                 }
                 // Bin `block` (Nyquist) was not stored; the upper half is
                 // the conjugate mirror of the lower half.
                 for bin in 1..block {
-                    re[fft_len - bin] = re[bin];
-                    im[fft_len - bin] = -im[bin];
+                    scratch_re[fft_len - bin] = scratch_re[bin];
+                    scratch_im[fft_len - bin] = -scratch_im[bin];
                 }
                 // The title's partitions are windows of 2 * `block` samples
                 // a `block` apart (each one's second half is the next one's
                 // first: measured on build 1.0.2.1's IRs). The overlap-add
                 // below wants `block` samples zero-padded: keep the first
                 // half of each window, the next partition holds the rest.
-                fft.run(re, im, true);
-                re[block..].fill(0.0);
-                im.fill(0.0);
-                fft.run(re, im, false);
+                fft.run(&mut scratch_re, &mut scratch_im, true);
+                scratch_re[block..].fill(0.0);
+                scratch_im.fill(0.0);
+                fft.run(&mut scratch_re, &mut scratch_im, false);
+                let dst = filter * stride;
+                f_re[dst..dst + half].copy_from_slice(&scratch_re[..half]);
+                f_im[dst..dst + half].copy_from_slice(&scratch_im[..half]);
             }
             filters_re.push(f_re);
             filters_im.push(f_im);
         }
-        let history_re = (0..channels).map(|_| vec![0.0f32; blocks * fft_len]).collect();
-        let history_im = (0..channels).map(|_| vec![0.0f32; blocks * fft_len]).collect();
+        let history_re = (0..channels).map(|_| vec![0.0f32; blocks * stride]).collect();
+        let history_im = (0..channels).map(|_| vec![0.0f32; blocks * stride]).collect();
         let tail = vec![vec![0.0; block]; channels];
         Some(Self {
             block,
             fft_len,
+            half,
+            stride,
             blocks,
             channels,
             fft,
@@ -413,8 +428,10 @@ impl Convolver {
             history_re,
             history_im,
             head: 0,
-            sum_re: vec![0.0f32; fft_len],
-            sum_im: vec![0.0f32; fft_len],
+            fft_re: scratch_re,
+            fft_im: scratch_im,
+            sum_re: vec![0.0f32; fft_len.max(stride)],
+            sum_im: vec![0.0f32; fft_len.max(stride)],
             tail,
         })
     }
@@ -452,58 +469,66 @@ impl Convolver {
         self.head = if self.head == 0 { self.blocks - 1 } else { self.head - 1 };
         let n = self.fft_len;
         let block = self.block;
+        let half = self.half;
+        let stride = self.stride;
         let head = self.head;
-        let slot = head * n;
+        let slot = head * stride;
         let step = (gains[1] - gains[0]) / block as f32;
 
         for channel in 0..self.channels {
             {
-                let h_re = &mut self.history_re[channel][slot..slot + n];
-                let h_im = &mut self.history_im[channel][slot..slot + n];
                 if deinterleaved_input {
                     let src = &input[channel * block..(channel + 1) * block];
-                    h_re[..block].copy_from_slice(src);
+                    self.fft_re[..block].copy_from_slice(src);
                 } else {
                     for frame in 0..block {
-                        h_re[frame] = input[frame * self.channels + channel];
+                        self.fft_re[frame] = input[frame * self.channels + channel];
                     }
                 }
-                h_re[block..].fill(0.0);
-                h_im.fill(0.0);
-                self.fft.run(h_re, h_im, false);
+                self.fft_re[block..n].fill(0.0);
+                self.fft_im[..n].fill(0.0);
+                self.fft.run(&mut self.fft_re, &mut self.fft_im, false);
+                self.history_re[channel][slot..slot + half].copy_from_slice(&self.fft_re[..half]);
+                self.history_im[channel][slot..slot + half].copy_from_slice(&self.fft_im[..half]);
             }
 
-            self.sum_re.fill(0.0);
-            self.sum_im.fill(0.0);
+            self.sum_re[..stride].fill(0.0);
+            self.sum_im[..stride].fill(0.0);
             let h = channel.min(self.filters_re.len() - 1);
             let (hr, hi) = (&self.filters_re[h], &self.filters_im[h]);
             let (xr, xi) = (&self.history_re[channel], &self.history_im[channel]);
             for k in 0..self.blocks {
-                let x = ((head + k) % self.blocks) * n;
-                let hk = k * n;
+                let x = ((head + k) % self.blocks) * stride;
+                let hk = k * stride;
                 #[cfg(target_arch = "x86_64")]
                 if self.fft.use_avx2 {
-                    // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `n`.
+                    // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `stride`.
                     unsafe {
                         mac_bins_avx2(
-                            &mut self.sum_re,
-                            &mut self.sum_im,
-                            &xr[x..x + n],
-                            &xi[x..x + n],
-                            &hr[hk..hk + n],
-                            &hi[hk..hk + n],
+                            &mut self.sum_re[..stride],
+                            &mut self.sum_im[..stride],
+                            &xr[x..x + stride],
+                            &xi[x..x + stride],
+                            &hr[hk..hk + stride],
+                            &hi[hk..hk + stride],
                         );
                     }
                     continue;
                 }
-                for b in 0..n {
+                for b in 0..half {
                     let (ar, ai) = (xr[x + b], xi[x + b]);
                     let (br, bi) = (hr[hk + b], hi[hk + b]);
                     self.sum_re[b] += ar * br - ai * bi;
                     self.sum_im[b] += ar * bi + ai * br;
                 }
             }
-            self.fft.run(&mut self.sum_re, &mut self.sum_im, true);
+            // Reconstruct the upper half once via Hermitian conjugate symmetry
+            // (both input and IR partitions are purely real signals).
+            for b in 1..block {
+                self.sum_re[n - b] = self.sum_re[b];
+                self.sum_im[n - b] = -self.sum_im[b];
+            }
+            self.fft.run(&mut self.sum_re[..n], &mut self.sum_im[..n], true);
 
             let tail = &mut self.tail[channel];
             if deinterleaved_output {

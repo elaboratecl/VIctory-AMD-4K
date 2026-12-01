@@ -405,6 +405,11 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Bitmask of root SRV slots (`slot < 64`) that have a `USER_VIEW_BIAS`
+    /// user-data entry, precomputed once at pipeline creation.
+    biased_slots: u64,
+    /// True if any `USER_VIEW_BIAS` entry exists for `slot >= 64`.
+    biased_hi: bool,
 }
 
 impl Stage {
@@ -413,6 +418,19 @@ impl Stage {
             .translated()
             .expect("host pipelines are made from translated shaders")
     }
+
+    #[inline]
+    pub(crate) fn is_biased(&self, slot: u8) -> bool {
+        if slot < 64 {
+            self.biased_slots & (1u64 << slot) != 0
+        } else {
+            self.biased_hi
+                && self.translated().host.user_data.iter().any(|u| {
+                    u.slot == slot
+                        && u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                })
+        }
+    }
 }
 
 pub(crate) struct HostPipeline {
@@ -420,6 +438,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Whether any stage is one of the title's decoration bake pixel shaders.
+    pub(crate) is_bake: bool,
     /// Whether graphics draws need a compatible depth/stencil attachment.
     pub(crate) requires_depth_target: bool,
     pub(crate) pso: ID3D12PipelineState,
@@ -561,12 +581,25 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
+            let mut biased_slots = 0u64;
+            let mut biased_hi = false;
+            for u in &t.user_data {
+                if u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS) {
+                    if u.slot < 64 {
+                        biased_slots |= 1u64 << u.slot;
+                    } else {
+                        biased_hi = true;
+                    }
+                }
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                biased_slots,
+                biased_hi,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -734,6 +767,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                is_bake: false,
                 requires_depth_target: false,
                 pso,
                 root,
@@ -785,9 +819,11 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let is_bake = bound.iter().any(|s| crate::draw::is_bake_shader(&s.shader.hash));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                is_bake,
                 requires_depth_target: g.requires_depth_target(),
                 pso,
                 root,
@@ -913,9 +949,11 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let is_bake = bound.iter().any(|s| crate::draw::is_bake_shader(&s.shader.hash));
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            is_bake,
             requires_depth_target: g.requires_depth_target(),
             pso,
             root,

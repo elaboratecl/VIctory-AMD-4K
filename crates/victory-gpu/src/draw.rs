@@ -232,6 +232,10 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
+pub(crate) fn is_bake_shader(hash: &str) -> bool {
+    BAKE_PIXEL_SHADERS.contains(&hash)
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2411,15 +2415,18 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                // (A root signature holds 64 dwords.)
-                let mut room = [0u32; 64];
+                // (A root signature holds 64 dwords.) Zero only the active prefix.
+                let mut room = [const { std::mem::MaybeUninit::<u32>::uninit() }; 64];
                 let mut more = Vec::new();
-                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
-                    Some(values) => values,
-                    None => {
-                        more.resize(dwords as usize, 0);
-                        &mut more
+                let values: &mut [u32] = if (dwords as usize) <= room.len() {
+                    for slot_val in &mut room[..dwords as usize] {
+                        slot_val.write(0);
                     }
+                    // SAFETY: indices `0..dwords` were initialized above.
+                    unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast(), dwords as usize) }
+                } else {
+                    more.resize(dwords as usize, 0);
+                    &mut more
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
@@ -2427,9 +2434,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let fresh = if u.root == RootType::Table && !made.is_empty() {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -2502,11 +2511,7 @@ impl State {
                         continue;
                     };
                     // The shader adds the bytes a raw view begins early by.
-                    let biased = srv
-                        && t.host.user_data.iter().any(|u| {
-                            u.slot == slot
-                                && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
-                        });
+                    let biased = srv && stage.is_biased(slot);
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
                             return false;
@@ -2594,7 +2599,6 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
-        const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
             std::env::var("VICTORY_ROOT_UAV_MB")
@@ -2604,9 +2608,7 @@ impl State {
         });
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
-            // SAFETY: a live buffer.
-            let flags = unsafe { s.buffer.GetDesc() }.Flags;
-            if flags.0 & UNORDERED == 0 {
+            if !s.uav_capable() {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
@@ -2876,8 +2878,7 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let bake = bake_ms > 0
-            && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let bake = bake_ms > 0 && p.is_bake;
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -4690,9 +4691,29 @@ impl State {
             let mut fresh_reads_len = 0u8;
             let mut fresh_reads_complete = selected.is_empty()
                 && entries.iter().all(|u| u.kind == ResourceType::Cbv || u.table_offset_dwords.is_multiple_of(8));
+            // Ascending O(1) cursors into sorted `group.by_descriptor` and `selected`
+            // (replaces per-slot binary search across every `k in 0..n`).
+            let mut entry_pos = 0usize;
+            let mut sel_pos = 0usize;
             let mut run_slot = |mut lv: Option<&mut crate::descriptor::host::ListViewsSession<'_>>,
                                 copy_batch: &mut crate::descriptor::host::CopyBatch,
                                 k: u32| {
+                while let Some(&(desc, _)) = group.by_descriptor.get(entry_pos)
+                    && desc < k
+                {
+                    entry_pos += 1;
+                }
+                let used = group
+                    .by_descriptor
+                    .get(entry_pos)
+                    .filter(|&&(desc, _)| desc == k)
+                    .map(|&(_, idx)| &group.entries[idx]);
+                while let Some(&sel_k) = selected.get(sel_pos)
+                    && sel_k < k
+                {
+                    sel_pos += 1;
+                }
+                let is_selected = used.is_none() && selected.get(sel_pos) == Some(&k);
                 let index = first + k;
                 let words = if (k as usize) < cached_slice.len() {
                     cached_slice[k as usize]
@@ -4701,8 +4722,8 @@ impl State {
                     unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
                 };
                 if words[0] != crate::descriptor::VIEW_TAG {
-                    host.make_null_into(index, copy_batch);
-                    if group.entry(k).is_some() {
+                    host.make_null_into(index, copy_batch, share);
+                    if used.is_some() {
                         once!(slot, "a table entry without a view");
                     }
                     return;
@@ -4738,8 +4759,6 @@ impl State {
                 }
                 // A view this list has made before: its descriptor copied in a
                 // coalesced batch, and nothing more if nothing changed since.
-                let used = group.entry(k);
-                let is_selected = used.is_none() && selected.binary_search(&k).is_ok();
                 if let Some(session) = lv.as_deref_mut()
                     && words[0] == crate::descriptor::VIEW_TAG
                     && let Some((made_idx, mut listed, read_target_opt)) = {
@@ -4786,21 +4805,6 @@ impl State {
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
                     }
                     let kind = used.map(|u| u.kind).or_else(|| is_selected.then_some(()).and(listed.kind));
-                    if fresh_reads_complete
-                        && let Some(u) = used
-                        && u.kind != ResourceType::Cbv
-                    {
-                        if let Some(rt) = read_target_opt.as_ref().cloned().or_else(|| session.read_target_at(made_idx)) {
-                            if (fresh_reads_len as usize) < fresh_reads.len() {
-                                fresh_reads[fresh_reads_len as usize] = Some((u.kind, rt));
-                                fresh_reads_len += 1;
-                            } else {
-                                fresh_reads_complete = false;
-                            }
-                        } else {
-                            fresh_reads_complete = false;
-                        }
-                    }
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
@@ -4816,6 +4820,23 @@ impl State {
                             if kind == ResourceType::Srv {
                                 listed.ready = (list.write_epoch(), tested.0, depth);
                             }
+                        }
+                    }
+                    // Move `read_target_opt` straight into `fresh_reads` (avoiding a
+                    // second `Arc` clone when `read_target_opt` is already `Some`).
+                    if fresh_reads_complete
+                        && let Some(u) = used
+                        && u.kind != ResourceType::Cbv
+                    {
+                        if (fresh_reads_len as usize) < fresh_reads.len() {
+                            if let Some(rt) = read_target_opt.or_else(|| session.read_target_at(made_idx)) {
+                                fresh_reads[fresh_reads_len as usize] = Some((u.kind, rt));
+                                fresh_reads_len += 1;
+                            } else {
+                                fresh_reads_complete = false;
+                            }
+                        } else {
+                            fresh_reads_complete = false;
                         }
                     }
                     if let Some(title) = title_first
@@ -4951,7 +4972,7 @@ impl State {
                     None => {
                         {
                             let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
-                            host.make_null_into(index, copy_batch);
+                            host.make_null_into(index, copy_batch, share);
                         }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
