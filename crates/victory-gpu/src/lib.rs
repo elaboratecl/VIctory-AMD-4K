@@ -36,6 +36,11 @@ mod wc;
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+// Wire mimalloc in plain release/diag builds too; `copystat` already wraps it
+// with allocation counters when `diagnostics` is enabled.
+#[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

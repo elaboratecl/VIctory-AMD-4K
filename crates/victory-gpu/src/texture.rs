@@ -1353,7 +1353,12 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
+            // `VICTORY_TEXTURE_HASH_RARE=1` (ported from eikkapine/victory-amd PR #74):
+            // a written texture is hashed every 64th frame instead of every 8th.
+            static HASH_RARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let rare = *HASH_RARE
+                .get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HASH_RARE").is_some_and(|v| v == "1"));
+            let hash_every: u64 = if rare { 64 } else { 8 };
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             if !last.incomplete {
                 last.asked = now;
@@ -1361,7 +1366,7 @@ impl Staging {
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {

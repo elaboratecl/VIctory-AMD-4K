@@ -1315,6 +1315,7 @@ impl TextureQueue {
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
+    #[cfg(test)]
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
@@ -1323,8 +1324,55 @@ impl TextureQueue {
         due
     }
 
-    /// What [`TextureQueue::due`] says of `due` (with nothing held: some
-    /// ten thousand slots are sorted).
+    /// Single-pass collection of due slots (when `collect` is true) and queue
+    /// census counters under the `textures` lock.
+    fn all_due_and_census(&self, frame: u64, collect: bool) -> (Due, [u64; 5]) {
+        let mut due = Due::default();
+        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                c[3] += 1;
+            } else if w.looks > 0 {
+                c[2] += 1;
+            }
+            if w.due <= frame {
+                c[1] += 1;
+                c[4] = c[4].max(frame.saturating_sub(w.written));
+                if collect {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                }
+            }
+        }
+        (due, c)
+    }
+
+    /// Partially orders the `need_new` newest (largest `.2`) entries at the
+    /// front and `need_old` oldest (smallest `.2`) entries at the back in O(N),
+    /// matching full descending sort for alternating newest/oldest consumption.
+    fn order_ends(v: &mut [(u64, u32, u64)], max: usize) {
+        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        let len = v.len();
+        if len <= max || len <= 128 {
+            v.sort_unstable_by(newest_first);
+            return;
+        }
+        let need_new = max.div_ceil(2).min(len);
+        let need_old = (max / 2).min(len - need_new);
+        if need_new > 0 {
+            v.select_nth_unstable_by(need_new - 1, newest_first);
+            v[..need_new].sort_unstable_by(newest_first);
+        }
+        if need_old > 0 {
+            let rest = &mut v[need_new..];
+            let old_start = rest.len() - need_old;
+            rest.select_nth_unstable_by(old_start, newest_first);
+            rest[old_start..].sort_unstable_by(newest_first);
+        }
+    }
+
+    /// What [`TextureQueue::due`] says of `due` (with nothing held: selects
+    /// only the `max` newest/oldest slots instead of full-sorting tens of
+    /// thousands of entries).
     ///
     /// Alternates newest and oldest within both `again` and `fresh`, and
     /// interleaves `again` with `fresh` 1:1 so:
@@ -1334,10 +1382,11 @@ impl TextureQueue {
     /// - older `again` slots whose memory streamed in later cannot starve for
     ///   thousands of frames behind newer retries.
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
-        // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
+        if max == 0 {
+            return Vec::new();
+        }
+        Self::order_ends(&mut again, max);
+        Self::order_ends(&mut fresh, max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(again.len() + fresh.len()));
         let (mut a_new, mut a_old) = (0, again.len());
         let (mut f_new, mut f_old) = (0, fresh.len());
@@ -1472,6 +1521,7 @@ impl TextureQueue {
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
+    #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 5] {
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
         for w in self.slots.values() {
@@ -2213,7 +2263,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            textures.all_due_and_census(frame, max > 0)
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -3021,17 +3071,14 @@ impl HostHeap {
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
-        let texture = match view {
-            Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
-            }
-            Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
-            }
-            _ => false,
+        let (texture, tex_stat_idx) = match view {
+            Some(View::Placed(false, resource, _)) if resource[0] != 1 => (true, 0usize),
+            Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => (true, 1usize),
+            _ => (false, usize::MAX),
         };
+        if tex_stat_idx != usize::MAX {
+            note_buffer_stat_bump(tex_stat_idx);
+        }
         self.queue_texture(index, texture, seen, crate::frame::current());
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
@@ -3057,11 +3104,11 @@ impl HostHeap {
             self.spanned.0.get(index as usize / 64).is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
         };
         let stale = if placed_view.is_none() && !in_spans(index) && spans_quick() {
-            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            note_buffer_stat_bump(2);
             Vec::new()
         } else {
             use std::sync::atomic::Ordering::Relaxed;
-            SPANS_QUICK[1].fetch_add(1, Relaxed);
+            note_buffer_stat_bump(3);
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
@@ -3197,7 +3244,6 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             let cur_sg = crate::shadow::buffers_removed();
-            let cur_te = texture_view_epoch();
             let cur_drain = LIST_VIEWS_DRAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let keep_across = list_views_frame();
             let must_clear = if keep_across {
@@ -3225,20 +3271,27 @@ impl HostHeap {
                 ptr: v_start + at as usize * v_step,
             };
             let twins = self.twins.get(index as usize).is_some();
-            if views.check_removed
-                && let Some(idx) = views.lookup(key)
-                && views.entries[idx as usize].has_removed_shadow()
-            {
-                views.remove_entry(key);
-            }
-            let made_idx: usize = if let Some(idx) = views.lookup(key) {
-                LIST_VIEWS_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Single lookup: check removed-shadow invalidation in-place without
+            // probing `fast`/`index` twice on every hit.
+            let hit_idx = views.lookup(key).and_then(|idx| {
+                if views.check_removed && views.entries[idx as usize].has_removed_shadow() {
+                    views.remove_entry(key);
+                    None
+                } else {
+                    Some(idx)
+                }
+            });
+            let made_idx: usize = if let Some(idx) = hit_idx {
+                views.bump_hit();
                 let existing = &mut views.entries[idx as usize];
-                if existing.listed.texture && existing.tex_epoch != cur_te {
-                    batch.flush(self);
-                    let kept = make_twinned(&existing.view, slot_handle(existing.main_at), Some(slot_handle(existing.twin_at)))?;
-                    existing.kept = kept;
-                    existing.tex_epoch = cur_te;
+                if existing.listed.texture {
+                    let cur_te = texture_view_epoch();
+                    if existing.tex_epoch != cur_te {
+                        batch.flush(self);
+                        let kept = make_twinned(&existing.view, slot_handle(existing.main_at), Some(slot_handle(existing.twin_at)))?;
+                        existing.kept = kept;
+                        existing.tex_epoch = cur_te;
+                    }
                 }
                 if existing.listed_recording != recording {
                     existing.listed_recording = recording;
@@ -3247,7 +3300,8 @@ impl HostHeap {
                 }
                 idx as usize
             } else {
-                LIST_VIEWS_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                views.bump_miss();
+                let cur_te = texture_view_epoch();
                 let view = super::view_at(words[1], words[2])?;
                 if views.next_slot + 2 > ListViews::SLOTS {
                     if keep_across {
@@ -5067,22 +5121,6 @@ fn buffer_srv_in_views(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let shadow_id = shadow.id();
-    let format = desc.Format.0 as u32;
-    let stride_flags = (stride << 1) | u32::from(raw);
-    let c_idx = ListViews::buf_content_slot(shadow_id, first, format, count, stride_flags);
-    let cached = views.buf_content[c_idx];
-    if cached.shadow_id == shadow_id
-        && cached.first == first
-        && cached.format == format
-        && cached.count == count
-        && cached.stride_flags == stride_flags
-    {
-        LIST_VIEWS_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let at = cached.at_flags >> 1;
-        let twin_same = (cached.at_flags & 1) != 0;
-        return Some((at, twin_same, Some(shadow.buffer.clone()), [Some(shadow), parent]));
-    }
     let host = host()?;
     let at = views.next_slot;
     let main_h = slot_of(at);
@@ -5121,14 +5159,6 @@ fn buffer_srv_in_views(
         null_buffer_view(twin_h);
     }
     views.next_slot += if twin_same { 1 } else { 2 };
-    views.buf_content[c_idx] = BufContentSlot {
-        shadow_id,
-        first,
-        format,
-        count,
-        stride_flags,
-        at_flags: (at << 1) | u32::from(twin_same),
-    };
     Some((at, twin_same, Some(shadow.buffer.clone()), [Some(shadow), parent]))
 }
 
@@ -6224,9 +6254,73 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
+/// `VICTORY_NULL_COPIED=1` (ported from eikkapine/victory-amd PR #74 and extended
+/// to cover `null_like` texture dimensions `2..=10`): null descriptors are created
+/// once in a non-shader-visible CPU heap and copied with `CopyDescriptorsSimple`
+/// instead of calling `CreateShaderResourceView(null)` on every slot.
+fn null_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_COPIED").is_some_and(|v| v == "1"))
+}
+
+/// Pre-built null descriptors in a leaked CPU-only heap:
+/// slot 0 = raw buffer, slots 1..=9 = texture dimensions `2..=10` (slot 3 = 2D).
+fn staged_nulls() -> Option<(usize, usize)> {
+    static NULLS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *NULLS.get_or_init(|| {
+        let host = host()?;
+        // SAFETY: plain 10-slot CPU heap creation; kept alive for the process.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 10,
+                    ..Default::default()
+                })
+                .ok()?;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            make_null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start });
+            for dim in 2u32..=10 {
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (dim as usize - 1) * step };
+                if dim == 4 {
+                    make_null_view(h);
+                } else {
+                    make_null_like_dim(dim, h);
+                }
+            }
+            std::mem::forget(heap);
+            Some((start, step))
+        }
+    })
+}
+
+/// Copies a pre-built null descriptor (`slot_idx`: 0 = raw buffer, 1..=9 = dim 2..=10) to `at`.
+#[inline]
+fn copy_null_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE, slot_idx: usize) -> bool {
+    if !null_copied() {
+        return false;
+    }
+    let (Some(host), Some((start, step))) = (host(), staged_nulls()) else {
+        return false;
+    };
+    let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot_idx * step };
+    // SAFETY: valid destination slot and kept CPU staging null descriptor.
+    unsafe { host.device.CopyDescriptorsSimple(1, at, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    true
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if copy_null_slot(at, 0) {
+        return;
+    }
+    make_null_buffer_view(at);
+}
+
+fn make_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6254,11 +6348,18 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    if copy_null_slot(at, words[1] as usize - 1) {
+        return;
+    }
+    make_null_like_dim(words[1], at);
+}
+
+fn make_null_like_dim(dim: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
-    w[1] = words[1];
-    match words[1] {
+    w[1] = dim;
+    match dim {
         6 => {}
         7 => w[5] = 1,
         3 | 5 | 10 => (w[5], w[7]) = (1, 1),
@@ -6279,6 +6380,13 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if copy_null_slot(at, 3) {
+        return;
+    }
+    make_null_view(at);
+}
+
+fn make_null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -7591,16 +7699,6 @@ impl ListView {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct BufContentSlot {
-    shadow_id: u64,
-    first: u64,
-    format: u32,
-    count: u32,
-    stride_flags: u32,
-    at_flags: u32,
-}
-
 /// `[hits, misses, clears, buf_content_hits]`
 pub(crate) static LIST_VIEWS_STATS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -7610,27 +7708,89 @@ fn list_views_frame() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_FRAME").is_none_or(|v| v != "0"))
 }
 
+/// Per-thread batched counters for `note_buffer` (`PLACED_TEXTURE_SLOTS`,
+/// `OBJECT_TEXTURE_SLOTS`, `SPANS_QUICK[0]`, `SPANS_QUICK[1]`) to avoid
+/// cross-core `lock xadd` contention across `victory-thin` and `sync_heaps`.
+#[inline]
+fn note_buffer_stat_bump(idx: usize) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    }
+    LOCAL.with(|c| {
+        let mut v = c.get();
+        v[idx] += 1;
+        v[4] += 1;
+        if v[4] >= 256 {
+            use std::sync::atomic::Ordering::Relaxed;
+            if v[0] != 0 {
+                PLACED_TEXTURE_SLOTS.fetch_add(v[0], Relaxed);
+            }
+            if v[1] != 0 {
+                OBJECT_TEXTURE_SLOTS.fetch_add(v[1], Relaxed);
+            }
+            if v[2] != 0 {
+                SPANS_QUICK[0].fetch_add(v[2], Relaxed);
+            }
+            if v[3] != 0 {
+                SPANS_QUICK[1].fetch_add(v[3], Relaxed);
+            }
+            v = [0; 5];
+        }
+        c.set(v);
+    });
+}
+
 /// The descriptors a thread keeps warm across lists and frames
 /// (`VICTORY_LIST_VIEWS_FRAME=1`), validated per-entry via lock-free
 /// `is_view_live` and per-shadow `is_removed()`, with an L1 direct-mapped
-/// `fast` front cache and an L2 `buf_content` dedup cache for buffer SRVs.
+/// `fast` front cache.
 struct ListViews {
     recording: u64,
     shadow_gen: u64,
     drain_epoch: u64,
     check_removed: bool,
     next_slot: u32,
+    local_hits: u32,
+    local_misses: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     fast: Box<[(u64, u32); 2048]>,
-    buf_content: Box<[BufContentSlot; 4096]>,
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     entries: Vec<ListView>,
 }
 
 impl ListViews {
     const SLOTS: u32 = 65_536;
+
+    #[inline]
+    fn flush_stats(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.local_hits != 0 {
+            LIST_VIEWS_STATS[0].fetch_add(u64::from(self.local_hits), Relaxed);
+            self.local_hits = 0;
+        }
+        if self.local_misses != 0 {
+            LIST_VIEWS_STATS[1].fetch_add(u64::from(self.local_misses), Relaxed);
+            self.local_misses = 0;
+        }
+    }
+
+    #[inline]
+    fn bump_hit(&mut self) {
+        self.local_hits += 1;
+        if self.local_hits + self.local_misses >= 256 {
+            self.flush_stats();
+        }
+    }
+
+    #[inline]
+    fn bump_miss(&mut self) {
+        self.local_misses += 1;
+        if self.local_hits + self.local_misses >= 256 {
+            self.flush_stats();
+        }
+    }
 
     #[inline]
     fn key(words: [u32; 3]) -> u64 {
@@ -7640,15 +7800,6 @@ impl ListViews {
     #[inline]
     fn fast_slot(key: u64) -> usize {
         (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize
-    }
-
-    #[inline]
-    fn buf_content_slot(shadow_id: u64, first: u64, format: u32, count: u32, stride_flags: u32) -> usize {
-        let h = shadow_id
-            ^ first.rotate_left(17)
-            ^ (u64::from(count) | (u64::from(format) << 32)).rotate_left(31)
-            ^ u64::from(stride_flags).rotate_left(47);
-        (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
     }
 
     #[inline]
@@ -7694,13 +7845,13 @@ impl ListViews {
     }
 
     fn clear_preserving_capacity(&mut self, cur_sg: u64, cur_drain: u64, defer_drop: bool) {
+        self.flush_stats();
         self.shadow_gen = cur_sg;
         self.drain_epoch = cur_drain;
         self.check_removed = false;
         // Slot 0 holds the permanent pre-made null CBV descriptor.
         self.next_slot = 1;
         self.fast.fill((0, u32::MAX));
-        self.buf_content.fill(BufContentSlot::default());
         self.index.clear();
         if !self.entries.is_empty() {
             if defer_drop {
@@ -7754,11 +7905,12 @@ impl ListViews {
                 drain_epoch: 0,
                 check_removed: false,
                 next_slot: 1,
+                local_hits: 0,
+                local_misses: 0,
                 heap,
                 step,
                 start,
                 fast: vec![(0, u32::MAX); 2048].into_boxed_slice().try_into().unwrap(),
-                buf_content: vec![BufContentSlot::default(); 4096].into_boxed_slice().try_into().unwrap(),
                 index: Default::default(),
                 entries: Vec::new(),
             })

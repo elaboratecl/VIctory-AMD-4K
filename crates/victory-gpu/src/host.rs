@@ -300,7 +300,7 @@ fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) ->
 }
 
 fn sample_pressure(force: bool) -> (u64, u32) {
-    let now = now_ms();
+    let now = coarse_ms();
     let last = LAST_PRESSURE_SAMPLE_MS.load(Ordering::Relaxed);
     if force
         || now.saturating_sub(last) >= 50
@@ -329,7 +329,8 @@ pub(crate) fn current_pressure_level() -> u8 {
         return 2;
     }
     let (commit, shared_pct) = sample_pressure(false);
-    let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
+    let futile_until = FUTILE_UNTIL_MS.load(Ordering::Relaxed);
+    let futile = futile_until != 0 && coarse_ms() < futile_until;
     soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile)
 }
 
@@ -995,7 +996,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         buf.push(object);
         buf.len() >= RETIRE_TLS_BATCH
     });
-    if flush || emergency_pressure() {
+    if flush || IN_EMERGENCY.load(Ordering::Relaxed) {
         flush_retired_tls();
     }
 }
@@ -5096,7 +5097,7 @@ impl Host {
             }
         }
         let mut last = EMERGENCY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let now = now_ms();
+        let now = coarse_ms();
         let cooldown = if force_settle { 100 } else { 250 };
         if now.saturating_sub(*last) < cooldown {
             return;
@@ -9951,6 +9952,29 @@ impl Batch {
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
 
+    /// Untimed variant for `refresh_spans`, which measures total wall time
+    /// once around `wide_each` instead of calling `Instant::now()` and
+    /// `PREPARING[0].fetch_add` per span only to subtract it back out.
+    fn update_untimed(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        #[cfg(feature = "diagnostics")]
+        {
+            Self::update(shadow, from, to);
+            return;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let copied = shadow.update(from, to - from);
+            crate::phase2_prof::inc(crate::phase2_prof::c::UPD_CALLS);
+            if copied == 0 {
+                crate::phase2_prof::inc(crate::phase2_prof::c::UPD_ZERO_BYTES);
+            } else {
+                crate::phase2_prof::inc_by(crate::phase2_prof::c::UPD_COPIED_BYTES, copied as u64);
+                crate::wc::up(from, copied as u64);
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
@@ -10124,7 +10148,7 @@ impl Batch {
                 return;
             }
             let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
-            Self::update(shadow, *from, *to);
+            Self::update_untimed(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -10761,6 +10785,44 @@ const BUFFERS: u32 = 3;
 fn allow_tearing_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOW_TEARING").is_some_and(|v| v == "1"))
+}
+
+/// Even presents (`VICTORY_PRESENT_PACE=1`; ported from eikkapine/victory-amd PR #74):
+/// our Present waits until 92% of the recent mean interval has passed (skipped below
+/// 20 ms mean and capped at 15 ms).
+fn even_present() {
+    const PACE: f64 = 0.92;
+    const WEIGHT: f64 = 0.1;
+    const PACED_FROM_MS: f64 = 20.0;
+    const MOST_MS: f64 = 15.0;
+    static STATE: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRESENT_PACE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("even presents: our Present waits for 92% of the recent mean interval (VICTORY_PRESENT_PACE=1)");
+        }
+        on
+    });
+    if !on {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some((last, mean)) = *state else {
+        *state = Some((now, 33.3));
+        return;
+    };
+    let since = (now - last).as_secs_f64() * 1e3;
+    let target = mean * PACE;
+    let mut end = now;
+    if mean >= PACED_FROM_MS && since < target {
+        std::thread::sleep(std::time::Duration::from_secs_f64((target - since).min(MOST_MS) / 1e3));
+        end = std::time::Instant::now();
+    }
+    let interval = (end - last).as_secs_f64() * 1e3;
+    let mean = if (5.0..=100.0).contains(&interval) { mean * (1.0 - WEIGHT) + interval * WEIGHT } else { mean };
+    *state = Some((end, mean));
 }
 
 fn vsync_asked() -> Option<bool> {
@@ -11741,6 +11803,7 @@ impl Host {
             // With VICTORY_ALLOW_TEARING=1 (and VSync off), present without
             // 60 Hz VSync quantization so frame-gen does not drop 30 -> 20 -> 15.
             let vsync = vsync_asked().unwrap_or(generated && !p.tearing);
+            even_present();
             let mut status = if p.tearing && !vsync {
                 p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING)
             } else {

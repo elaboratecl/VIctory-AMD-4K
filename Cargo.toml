@@ -74,6 +74,13 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
+# Release with fat LTO (`cargo build --profile perf -p victory`): whole-program
+# inlining across the crates, for a longer link. Helps CPU-bound frames.
+[profile.perf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

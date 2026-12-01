@@ -630,6 +630,7 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        crate::host::flush_retired_tls();
         self.tables_gone = true;
     }
 }
@@ -4933,7 +4934,6 @@ impl State {
             }
             made.push((slot, first * 32));
         }
-        crate::host::flush_retired_tls();
         made
     }
 
