@@ -112,6 +112,11 @@ impl Made {
         self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
+        self.locks[lock].try_lock().ok()
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -3453,7 +3458,9 @@ impl HostHeap {
                 if raw == 0 || !targets.contains(&raw) {
                     continue;
                 }
-                let _made = self.made.lock(slot);
+                let Some(_made) = self.made.try_lock(slot) else {
+                    continue;
+                };
                 let cur_raw = self.kept[slot as usize]
                     .ptr
                     .load(std::sync::atomic::Ordering::Acquire)

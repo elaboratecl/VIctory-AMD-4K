@@ -4049,6 +4049,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::host::card_steps::invalidate_mapped_range(at, len);
     forget_holes(at, len);
     crate::texback::remapped(at, len);
+    crate::resource::note_unmapped_range(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
 

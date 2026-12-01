@@ -1817,6 +1817,47 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     })
 }
 
+/// Non-blocking ghost-texture check for `resource::let_go_idle`: returns `true`
+/// ONLY when the placed texture's title memory is unmapped/unreadable OR its
+/// bytes have been overwritten by another asset (`digest != held`), proving the
+/// host copy is a dead ghost whose pages were reused by the game's streaming pool.
+/// Live bindless surfaces (asphalt, road signs, walls) keep identical bytes and
+/// always return `false`.
+pub(crate) fn content_stale(
+    memory: *const u8,
+    desc: &crate::resource::ResourceDesc,
+    holds: &std::sync::Mutex<Option<(u32, Digest)>>,
+    budget_bytes: &mut usize,
+) -> bool {
+    if *budget_bytes == 0 {
+        return false;
+    }
+    let Ok(guard) = holds.try_lock() else {
+        return false;
+    };
+    let Some((from, held)) = *guard else {
+        return false;
+    };
+    drop(guard);
+    let Some(layout) = crate::resource::texture_layout(desc) else {
+        return false;
+    };
+    let layout = &layout.planes[0].layout;
+    let size = layout.bytes_from(from) as usize;
+    // Allow up to 32 MiB (covers 4096x4096 BC7 + full mip chain) while charging
+    // the caller's per-sweep byte budget and releasing temporary buffers >4 MiB.
+    if size == 0 || size > (32 << 20) {
+        return false;
+    }
+    *budget_bytes = budget_bytes.saturating_sub(size);
+    with_read_keeping(size, Some(4 << 20), |read| {
+        if crate::host::read_there(memory, read) == 0 {
+            return true;
+        }
+        digest(read) != held
+    })
+}
+
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
