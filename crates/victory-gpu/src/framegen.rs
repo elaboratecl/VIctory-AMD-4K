@@ -56,7 +56,9 @@ const PREPARE: u64 = 0x2000c;
 const VERSION: u64 = 0x2000e;
 const SWAPCHAIN_CREATE: u64 = 0x30006;
 const SWAPCHAIN_WAIT: u64 = 0x30007;
+const SWAPCHAIN_KEYVALUE: u64 = 0x30008;
 const SWAPCHAIN_VERSION: u64 = 0x3000b;
+const SWAPCHAIN_KEY_FRAMEPACINGTUNING: u64 = 2;
 const RGBA8_UNORM: u32 = 10;
 /// Display-resolution motion vectors, motion-vector jitter cancellation,
 /// inverted depth, and infinite depth. The upscale HDR flag is separate.
@@ -120,6 +122,23 @@ struct SwapchainDesc {
     fullscreen_desc: *const c_void,
     factory: *mut c_void,
     queue: *mut c_void,
+}
+
+#[repr(C)]
+struct SwapchainKeyValue {
+    header: Header,
+    key: u64,
+    u64_val: u64,
+    ptr: *mut c_void,
+}
+
+#[repr(C)]
+struct FramePacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
 }
 
 #[repr(C)]
@@ -203,6 +222,14 @@ const _: () = {
     assert!(offset_of!(SwapchainDesc, output) == 16);
     assert!(offset_of!(SwapchainDesc, desc) == 32);
     assert!(offset_of!(SwapchainDesc, queue) == 56);
+    assert!(size_of::<SwapchainKeyValue>() == 40);
+    assert!(offset_of!(SwapchainKeyValue, key) == 16);
+    assert!(offset_of!(SwapchainKeyValue, ptr) == 32);
+    assert!(size_of::<FramePacingTuning>() == 20);
+    assert!(offset_of!(FramePacingTuning, variance_factor) == 4);
+    assert!(offset_of!(FramePacingTuning, allow_hybrid_spin) == 8);
+    assert!(offset_of!(FramePacingTuning, hybrid_spin_time) == 12);
+    assert!(offset_of!(FramePacingTuning, allow_wait_for_single_object_on_fence) == 16);
     assert!(size_of::<Create>() == 40);
     assert!(offset_of!(Create, display) == 20);
     assert!(offset_of!(Create, max_render) == 28);
@@ -436,6 +463,11 @@ impl Context {
         unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
     }
 
+    fn configure_raw(&self, desc: &mut Header) -> u32 {
+        // SAFETY: our context and a live FFX API configure descriptor chain.
+        unsafe { (self.api.configure)(&mut { self.handle }, desc) }
+    }
+
     fn dispatch(&self, desc: &mut Header) -> u32 {
         // SAFETY: our context and the matching description.
         unsafe { (self.api.dispatch)(&mut { self.handle }, desc) }
@@ -583,6 +615,30 @@ impl Presentation {
             return None;
         }
         tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
+        if std::env::var_os("VICTORY_FRAMEGEN_HYBRID_SPIN").is_none_or(|v| v != "0") {
+            let mut tuning = FramePacingTuning {
+                safety_margin_ms: 0.1,
+                variance_factor: 0.3,
+                allow_hybrid_spin: true,
+                hybrid_spin_time: 2,
+                allow_wait_for_single_object_on_fence: true,
+            };
+            let mut kv = SwapchainKeyValue {
+                header: header(SWAPCHAIN_KEYVALUE),
+                key: SWAPCHAIN_KEY_FRAMEPACINGTUNING,
+                u64_val: 0,
+                ptr: std::ptr::from_mut(&mut tuning).cast(),
+            };
+            let code = proxy.configure_raw(&mut kv.header);
+            tracing::info!(
+                code,
+                hybrid_spin = tuning.allow_hybrid_spin,
+                hybrid_spin_time = tuning.hybrid_spin_time,
+                wait_fence = tuning.allow_wait_for_single_object_on_fence,
+                variance_factor = tuning.variance_factor,
+                "FidelityFX frame generation: swapchain frame pacing tuning"
+            );
+        }
         Some((
             swap_chain,
             Self {

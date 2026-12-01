@@ -246,6 +246,20 @@ impl DynamicBits {
     }
 }
 
+struct KeptSlot {
+    raw: std::sync::atomic::AtomicUsize,
+    slot: Mutex<Option<ID3D12Resource>>,
+}
+
+impl KeptSlot {
+    fn new() -> Self {
+        Self {
+            raw: std::sync::atomic::AtomicUsize::new(0),
+            slot: Mutex::new(None),
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -292,10 +306,9 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Raw COM pointer mirror of `kept` for lock-free same-resource fast-path
-    /// on exclusively-owned dynamic slots (`index >= self.count`).
-    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// Co-located raw pointer mirror + Mutex<Option<ID3D12Resource>> so the
+    /// fast-path pointer check and lock acquisition share one L1/L3 cache line.
+    kept: Box<[KeptSlot]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, DynamicBits)>,
@@ -2090,8 +2103,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            kept: (0..count + extra).map(|_| KeptSlot::new()).collect(),
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3505,7 +3517,7 @@ impl HostHeap {
                 batch.push_twin(self, self.raw + index, slot_handle(made.twin_at));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
-                self.clear_twin(index);
+                self.clear_twin_into(index, batch);
             }
             self.keep_ref(index, made.kept.as_ref());
             let effective_kind = kind_override.or_else(|| is_selected.then_some(()).and(made.listed.kind));
@@ -3599,6 +3611,20 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Batched [`make_null`] for dynamic tables: coalesces null views (and raw
+    /// twin clears) into `batch` so contiguous `CopyDescriptors` runs stay unbroken.
+    pub(crate) fn make_null_into(&self, index: u32, batch: &mut CopyBatch) {
+        if !self.sampler
+            && let Some(src) = staged_null_handle(3)
+        {
+            batch.push_main(self, index, src);
+            self.clear_twin_into(index, batch);
+            self.keep_ref(index, None);
+            return;
+        }
+        self.make_null(index);
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -3626,6 +3652,20 @@ impl HostHeap {
         }
     }
 
+    /// Batched [`clear_twin`] into `batch` when pre-built null templates are enabled.
+    fn clear_twin_into(&self, index: u32, batch: &mut CopyBatch) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(src) = staged_null_handle(0) {
+                batch.push_twin(self, self.raw + index, src);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
+        }
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's), avoiding
     /// COM `AddRef`/`Release` when the slot already holds the same resource.
     /// For exclusively-owned dynamic slots (`index >= self.count`), checks the
@@ -3633,21 +3673,20 @@ impl HostHeap {
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::core::Interface;
-        let idx = index as usize;
-        let Some(slot) = self.kept.get(idx) else {
+        let Some(entry) = self.kept.get(index as usize) else {
             return;
         };
         let want_raw = resource.map_or(0usize, |r| r.as_raw() as usize);
-        if index >= self.count && self.kept_raw[idx].load(Relaxed) == want_raw {
+        if index >= self.count && entry.raw.load(Relaxed) == want_raw {
             return;
         }
         let old = {
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = entry.slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map_or(0usize, |r| r.as_raw() as usize) == want_raw {
-                self.kept_raw[idx].store(want_raw, Relaxed);
+                entry.raw.store(want_raw, Relaxed);
                 return;
             }
-            self.kept_raw[idx].store(want_raw, Relaxed);
+            entry.raw.store(want_raw, Relaxed);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         if let Some(old) = old {
@@ -3659,22 +3698,21 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::core::Interface;
-        let idx = index as usize;
-        let Some(slot) = self.kept.get(idx) else {
+        let Some(entry) = self.kept.get(index as usize) else {
             return;
         };
         let want_raw = resource.as_ref().map_or(0usize, |r| r.as_raw() as usize);
-        if index >= self.count && self.kept_raw[idx].load(Relaxed) == want_raw {
+        if index >= self.count && entry.raw.load(Relaxed) == want_raw {
             return;
         }
         let old = {
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = entry.slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map_or(0usize, |r| r.as_raw() as usize) == want_raw {
-                self.kept_raw[idx].store(want_raw, Relaxed);
+                entry.raw.store(want_raw, Relaxed);
                 return;
             }
-            self.kept_raw[idx].store(want_raw, Relaxed);
+            entry.raw.store(want_raw, Relaxed);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -3686,7 +3724,7 @@ impl HostHeap {
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.get(index as usize)?.slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -6296,16 +6334,22 @@ fn staged_nulls() -> Option<(usize, usize)> {
     })
 }
 
+/// Returns the pre-built CPU descriptor handle for `slot_idx` when `VICTORY_NULL_COPIED=1`.
+#[inline]
+fn staged_null_handle(slot_idx: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    if !null_copied() {
+        return None;
+    }
+    let (start, step) = staged_nulls()?;
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot_idx * step })
+}
+
 /// Copies a pre-built null descriptor (`slot_idx`: 0 = raw buffer, 1..=9 = dim 2..=10) to `at`.
 #[inline]
 fn copy_null_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE, slot_idx: usize) -> bool {
-    if !null_copied() {
-        return false;
-    }
-    let (Some(host), Some((start, step))) = (host(), staged_nulls()) else {
+    let (Some(host), Some(from)) = (host(), staged_null_handle(slot_idx)) else {
         return false;
     };
-    let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot_idx * step };
     // SAFETY: valid destination slot and kept CPU staging null descriptor.
     unsafe { host.device.CopyDescriptorsSimple(1, at, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     true

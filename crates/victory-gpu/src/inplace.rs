@@ -103,6 +103,41 @@ fn most() -> u64 {
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Owns a D3D12 heap opened on a secondary `MapViewOfFile` view and unmaps
+/// the view only after the last `ID3D12Heap` reference has been dropped.
+pub(crate) struct OwnedView {
+    heap: Option<ID3D12Heap>,
+    view: usize,
+}
+
+// SAFETY: `ID3D12Heap` is free-threaded and `view` is an immutable address
+// unmapped once on final drop after `heap` is released.
+unsafe impl Send for OwnedView {}
+unsafe impl Sync for OwnedView {}
+
+impl OwnedView {
+    pub(crate) fn new(heap: ID3D12Heap, view: usize) -> Self {
+        Self { heap: Some(heap), view }
+    }
+
+    pub(crate) fn heap(&self) -> &ID3D12Heap {
+        self.heap.as_ref().expect("OwnedView heap live until Drop")
+    }
+}
+
+impl Drop for OwnedView {
+    fn drop(&mut self) {
+        // Release the D3D12 heap first so WDDM unpins the pages before unmapping.
+        drop(self.heap.take());
+        if self.view != 0 {
+            // SAFETY: view mapped by `port::open_region` and no heap references remain.
+            unsafe {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut _ });
+            }
+        }
+    }
+}
+
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
@@ -111,6 +146,9 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Keeps a secondary `MapViewOfFile` view alive until all placed buffers
+    /// and regions drop their `ID3D12Heap` references.
+    pub(crate) view_owner: Option<std::sync::Arc<OwnedView>>,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +165,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, view_owner: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -308,9 +346,14 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) fn section_info(section: usize) -> Option<(u64, bool)> {
+    views().sections.iter().find(|s| s.0 == section).map(|s| (s.1, s.2))
+}
+
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    crate::port::forget_section(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -322,8 +365,10 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::port::forget_section(section);
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };

@@ -346,7 +346,11 @@ impl<B: Clone> Pool<B> {
                 }
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
+            let vram_tight = crate::host::host()
+                .and_then(|h| h.video_memory())
+                .is_some_and(|[budget, used, ..]| budget > 0 && used.saturating_add(BLOCK) > budget / 100 * 90);
+            if !vram_tight
+                && empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started);

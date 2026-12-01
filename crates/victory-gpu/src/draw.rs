@@ -3403,7 +3403,7 @@ impl State {
                     continue;
                 }
                 let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                if n.is_power_of_two() {
                     tracing::info!(
                         so_far = n,
                         slot = index,
@@ -4663,6 +4663,13 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
                 };
+                if words[0] != crate::descriptor::VIEW_TAG {
+                    host.make_null_into(index, &mut copy_batch);
+                    if group.entry(k).is_some() {
+                        once!(slot, "a table entry without a view");
+                    }
+                    continue;
+                }
                 // Fast path when `PORT_CBV=0`: inline constant views never live
                 // in `ListViews`, so skip the TLS HashMap miss + double `view_at`.
                 if !port_cbv_on
@@ -4889,7 +4896,7 @@ impl State {
                     None => {
                         {
                             let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
-                            host.make_null(index);
+                            host.make_null_into(index, &mut copy_batch);
                         }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");

@@ -115,7 +115,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, Option<Arc<crate::inplace::OwnedView>>)>,
     /// Self weak handle for O(dirty) enrollment into [`DIRTY_CARDED`].
     self_weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// Set once removed from `BUFFERS` / `LOOSE` / `EXACT` so `ListViews`
@@ -380,7 +380,11 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    // With `port 1` placing title buffers in place, `CARD_BYTES[0]` stays small
+    // for the entire run; keep only 256 MiB reserved for scattered card buffers
+    // so 768 MiB of phantom reservation does not starve the texture queue.
+    let cap = if crate::port::on() { 256 << 20 } else { SEEN };
+    card_limits().1.min(cap).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory.
@@ -3608,7 +3612,17 @@ pub(crate) fn let_go_idle() {
     // back in the PC's memory ([`ram_tight`]): only a card past its budget
     // lets them go then.
     let card_over = vmem.is_some_and(|[v_budget, v_used, ..]| v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 99);
-    let keep_card_windows = ram_tight() && !card_over;
+    // When VRAM window quotas (`WINDOW_CARD_BYTES` / `WINDOW_MAPPED_BYTES`) are
+    // already >=85% full with stale windows from prior districts, allow rotating
+    // out idle (`card_window_idle_ms`) VRAM windows even under `ram_tight()` so
+    // newly active windows fit in VRAM instead of spilling 2+ GB into 16 GB RAM.
+    let card_quota_full = {
+        let c_most = window_card_most();
+        let m_most = window_mapped_most();
+        (c_most > 0 && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= c_most / 100 * 85)
+            || (m_most > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >= m_most / 100 * 85)
+    };
+    let keep_card_windows = ram_tight() && !card_over && !card_quota_full;
     // Separate VRAM-resident windows (direct card windows / BAR windows) from
     // NON_LOCAL Shared-RAM windows: the RAM window budget only governs
     // Shared-RAM windows, while VRAM windows stay resident until local VRAM
@@ -3623,9 +3637,9 @@ pub(crate) fn let_go_idle() {
             let line = (crate::residency::vram_policy().texture_keep_percent + 4).min(96);
             v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
         });
-    let vram_idle_ms = if vram_critical {
+    let vram_idle_ms = if vram_critical && !ram_tight() {
         2_000
-    } else if vram_emergency {
+    } else if vram_emergency && !ram_tight() {
         5_000
     } else {
         card_window_idle_ms()
@@ -3680,6 +3694,9 @@ pub(crate) fn let_go_idle() {
         for i in victims {
             gone_keys.push(eligible_shared[i].1);
         }
+        if !gone_keys.is_empty() {
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
         gone_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     if !gone.is_empty() {
@@ -3699,6 +3716,7 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    crate::port::trim_slabs();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3806,7 +3824,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((placed.heap, placed.bias, placed.view_owner));
         shadow
     }
 
@@ -5874,12 +5892,12 @@ pub(crate) fn buffers_removed() -> u64 {
 const FOUND_MOST: usize = 4096;
 const FOUND_SPANS: usize = 16;
 
-/// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+/// An ask (address, bytes), the `(BUFFERS_CHANGED, LOOSE_CHANGED)` epoch it
+/// was answered at, and the answer.
+type Found = (u64, u64, u64, u64, std::sync::Weak<Shadow>);
 
 struct FoundCache {
-    /// Non-overlapping safe sub-spans `(start, safe_end, changed, shadow)`
+    /// Non-overlapping safe sub-spans `(start, safe_end, b_chg, l_chg, shadow)`
     /// proven to have no inner registered buffer in `[start, safe_end)`.
     /// Eliminates BTreeMap walks for tens of thousands of per-frame CBVs
     /// at distinct offsets inside the same large graphics heaps.
@@ -5891,7 +5909,7 @@ struct FoundCache {
 impl FoundCache {
     const fn new() -> Self {
         Self {
-            spans: [const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_SPANS],
+            spans: [const { (0, 0, 0, 0, std::sync::Weak::new()) }; FOUND_SPANS],
             span_next: 0,
             exact: Vec::new(),
         }
@@ -5899,9 +5917,9 @@ impl FoundCache {
 }
 
 thread_local! {
-    /// The last answers of [`lookup`] out of [`BUFFERS`], by safe span and by
-    /// exact ask: the same buffers are asked about draw after draw, from six
-    /// threads, each time through the map's lock and a dozen of its nodes.
+    /// The last answers of [`lookup`] out of [`BUFFERS`] and [`LOOSE`], by safe
+    /// span and by exact ask: the same buffers and windows are asked about draw
+    /// after draw, from six threads, each time through the maps' locks and nodes.
     static FOUND: std::cell::RefCell<FoundCache> = const { std::cell::RefCell::new(FoundCache::new()) };
 }
 
@@ -5910,39 +5928,71 @@ fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
-fn found_at(address: u64, len: u64) -> usize {
-    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+#[inline]
+fn exact_key_len(len: u64, any: bool) -> u64 {
+    (len & ((1u64 << 63) - 1)) | (u64::from(any) << 63)
+}
+
+fn found_at(address: u64, key_len: u64) -> usize {
+    let h = (address ^ key_len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (h >> 52) as usize % FOUND_MOST
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
-fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let b_changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let l_changed = LOOSE_CHANGED.load(Ordering::SeqCst);
+    let key_len = exact_key_len(len, any);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
-        for (start, safe_end, at, shadow) in &f.spans {
-            if *at == changed && address >= *start && end <= *safe_end {
+        for (start, safe_end, b_at, _, shadow) in &f.spans {
+            if *b_at == b_changed && address >= *start && end <= *safe_end {
                 return shadow.upgrade();
             }
         }
-        let (a, n, at, shadow) = f.exact.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let (a, n, b_at, l_at, shadow) = f.exact.get(found_at(address, key_len))?;
+        ((*a, *n, *b_at) == (address, key_len, b_changed) && (*l_at == 0 || *l_at == l_changed))
+            .then(|| shadow.upgrade())
+            .flatten()
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) != b_changed {
+        return None;
+    }
+    if shadow.window {
+        if LOOSE_CHANGED.load(Ordering::SeqCst) != l_changed {
+            return None;
+        }
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.asked[0].load(Ordering::Relaxed) > address {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if shadow.asked[1].load(Ordering::Relaxed) < end {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
+        if len <= 1 {
+            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Some(shadow)
 }
 
-/// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+/// Remembers an answer given while `(b_changed, l_changed)` were the counts.
+/// Pass `l_changed = 0` for `BUFFERS` entries (immune to `LOOSE` changes).
+fn remember(address: u64, len: u64, any: bool, b_changed: u64, l_changed: u64, shadow: &Arc<Shadow>) {
+    let key_len = exact_key_len(len, any);
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.exact.is_empty() {
-            f.exact.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.exact.resize_with(FOUND_MOST, || (0, 0, 0, 0, std::sync::Weak::new()));
         }
-        f.exact[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        f.exact[found_at(address, key_len)] = (address, key_len, b_changed, l_changed, Arc::downgrade(shadow));
     });
 }
 
@@ -5955,13 +6005,14 @@ fn remember_span(start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) 
         for slot in &mut f.spans {
             if slot.0 == start && slot.1 == safe_end {
                 slot.2 = changed;
-                slot.3 = Arc::downgrade(shadow);
+                slot.3 = 0;
+                slot.4 = Arc::downgrade(shadow);
                 return;
             }
         }
         let i = f.span_next;
         f.span_next = (i + 1) & (FOUND_SPANS - 1);
-        f.spans[i] = (start, safe_end, changed, Arc::downgrade(shadow));
+        f.spans[i] = (start, safe_end, changed, 0, Arc::downgrade(shadow));
     });
 }
 
@@ -6016,6 +6067,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        if !keys.is_empty() {
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -6090,10 +6144,11 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    if quick && let Some(shadow) = found(address, len, any) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    let b_changed_before = if quick { BUFFERS_CHANGED.load(Ordering::SeqCst) } else { 0 };
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
@@ -6110,15 +6165,26 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     if safe_end > key.0 && address >= key.0 && end <= safe_end {
                         remember_span(key.0, safe_end, changed, shadow);
                     } else {
-                        remember(address, len, changed, shadow);
+                        remember(address, len, any, changed, 0, shadow);
                     }
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
+                let b_changed = if quick { BUFFERS_CHANGED.load(Ordering::SeqCst) } else { 0 };
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                let res = loose(address, end, len <= 1, any);
+                if quick
+                    && b_changed == b_changed_before
+                    && let Some(ref shadow) = res
+                {
+                    let l_changed = LOOSE_CHANGED.load(Ordering::SeqCst);
+                    if BUFFERS_CHANGED.load(Ordering::SeqCst) == b_changed {
+                        remember(address, len, any, b_changed, l_changed, shadow);
+                    }
+                }
+                return res;
             }
         }
     }
@@ -6472,6 +6538,54 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Monotonic generation bumped on every `LOOSE` insert or removal so recording
+/// threads can cache non-overlapping loose window spans lock-free in TLS.
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+const LOOSE_FOUND_BUCKETS: usize = 512;
+
+struct LooseFoundCache {
+    buckets: Vec<(u64, u64, u64, std::sync::Weak<Shadow>)>,
+}
+
+impl LooseFoundCache {
+    const fn new() -> Self {
+        Self { buckets: Vec::new() }
+    }
+}
+
+thread_local! {
+    static LOOSE_FOUND: std::cell::RefCell<LooseFoundCache> = const { std::cell::RefCell::new(LooseFoundCache::new()) };
+}
+
+#[inline]
+fn loose_bucket(address: u64) -> usize {
+    ((address >> 19).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize & (LOOSE_FOUND_BUCKETS - 1)
+}
+
+fn loose_found(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let changed = LOOSE_CHANGED.load(Ordering::SeqCst);
+    let shadow = LOOSE_FOUND.with(|f| {
+        let f = f.borrow();
+        let (start, safe_end, at, shadow) = f.buckets.get(loose_bucket(address))?;
+        (*at == changed && address >= *start && end <= *safe_end)
+            .then(|| shadow.upgrade())
+            .flatten()
+    })?;
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (LOOSE_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+}
+
+fn loose_remember(address: u64, start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    LOOSE_FOUND.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.buckets.is_empty() {
+            f.buckets.resize_with(LOOSE_FOUND_BUCKETS, || (0, 0, 0, std::sync::Weak::new()));
+        }
+        f.buckets[loose_bucket(address)] = (start, safe_end, changed, Arc::downgrade(shadow));
+    });
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -6492,6 +6606,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    let quick_loose = quick_find() && !unsized_ask;
+    if quick_loose && let Some(shadow) = loose_found(address, end) {
+        note(&shadow);
+        return Some(shadow);
+    }
     // The window is there already (nearly always): readers share the lock.
     // With tails or a finer grid the window to take is chosen among those
     // there; that choice is made under the shared lock too (it was made
@@ -6506,10 +6625,34 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         } else if any && fine() && !unsized_ask {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             holder(there, address, end).or(Some(named))
-        } else {
+        } else if map.contains_key(&named) {
             Some(named)
+        } else if !unsized_ask {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end)
+        } else {
+            None
         };
-        if let Some(shadow) = key.and_then(|key| map.get(&key)) {
+        if let Some(key) = key
+            && let Some(shadow) = map.get(&key)
+        {
+            if quick_loose {
+                let changed = LOOSE_CHANGED.load(Ordering::SeqCst);
+                let prev_end = map
+                    .range((cell, 0)..key)
+                    .map(|(&(ps, pl), _)| ps.saturating_add(pl))
+                    .max()
+                    .unwrap_or(0);
+                let next_start = map
+                    .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
+                    .next()
+                    .map_or(u64::MAX, |(&(ns, _), _)| ns);
+                let safe_start = key.0.max(prev_end);
+                let safe_end = key.0.saturating_add(key.1).min(next_start);
+                if safe_start <= address && end <= safe_end {
+                    loose_remember(address, safe_start, safe_end, changed, shadow);
+                }
+            }
             note(shadow);
             return Some(shadow.clone());
         }
@@ -6524,6 +6667,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         // the ask then makes its own).
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         holder(there, address, end).unwrap_or(named)
+    } else if map.contains_key(&named) {
+        named
+    } else if !unsized_ask {
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        holder(there, address, end).unwrap_or(named)
     } else {
         named
     };
@@ -6535,21 +6683,45 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // queued behind them, 15.6% of the list threads in CPU profiling)
     // and put in after, unless another thread put the same one in meanwhile.
     drop(map);
-    let finish = |shadow: Arc<Shadow>| -> Option<Arc<Shadow>> {
+    let finish_at = |k_start: u64, k_len: u64, shadow: Arc<Shadow>| -> Option<Arc<Shadow>> {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(theirs) = map.get(&(start, len)) {
+        if let Some(theirs) = map.get(&(k_start, k_len)) {
             note(theirs);
             return Some(theirs.clone());
         }
         note(&shadow);
-        map.insert((start, len), shadow.clone());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        map.insert((k_start, k_len), shadow.clone());
         Some(shadow)
     };
+    let finish = |shadow: Arc<Shadow>| -> Option<Arc<Shadow>> { finish_at(start, len, shadow) };
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         return finish(shadow);
+    }
+    // When a sized 512 KiB / 4 MiB loose window straddles unmapped holes (`Cover::Holes`),
+    // clamp it to the contiguous mapped `Cover::Run` holding `[address, end)` (capped
+    // to the enclosing 4 MiB cell so `LOOSE` range queries always find it) so it
+    // opens zero-copy in `port 1` instead of allocating a multi-MB shadow copy.
+    // Never clamp `unsized_ask` (`len <= 1` root views), which read to the window's end.
+    if !unsized_ask
+        && crate::port::wanted(address, end.saturating_sub(address).max(1))
+        && let Some((run_start, run_bytes, _, _)) =
+            crate::inplace::stretch(address as usize, end.saturating_sub(address).max(1) as usize)
+    {
+        let lim_start = cell.min(start);
+        let lim_end = (cell + WINDOW).max(start + len);
+        let c_start = (run_start as u64).max(lim_start);
+        let c_end = (run_start as u64).saturating_add(run_bytes as u64).min(lim_end);
+        if c_start <= address && c_end >= end && (c_start, c_end - c_start) != (start, len) {
+            let c_len = c_end - c_start;
+            if let Some(placed) = crate::port::place_for(c_start, c_len, true) {
+                let shadow = Arc::new(Shadow::placed(placed, c_start, c_len, true));
+                return finish_at(c_start, c_len, shadow);
+            }
+        }
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {

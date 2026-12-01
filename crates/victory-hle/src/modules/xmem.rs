@@ -473,6 +473,8 @@ struct Section {
     /// and is removed on drop (and automatically on process exit via
     /// `FILE_FLAG_DELETE_ON_CLOSE`).
     backing: Option<(std::fs::File, PathBuf)>,
+    /// Next candidate slice index for [`arrange_run`] contiguous fresh packing.
+    next_run: std::sync::atomic::AtomicUsize,
 }
 
 impl Section {
@@ -757,6 +759,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         backing,
+        next_run: std::sync::atomic::AtomicUsize::new(0),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1401,8 +1404,15 @@ pub(crate) fn lift_thread() {
 /// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
 /// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1") || port_all_on()
+    });
     *ON
+}
+
+fn port_all_on() -> bool {
+    static ALL: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_ALL").is_ok_and(|v| v.trim() == "1"));
+    *ALL
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
@@ -1425,7 +1435,7 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
-fn arrange(base: usize, pages: &[usize]) {
+fn arrange(base: usize, pages: &[usize]) -> bool {
     let Some((first, bytes)) = LOW_RESERVATIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1433,11 +1443,11 @@ fn arrange(base: usize, pages: &[usize]) {
         .copied()
         .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
     else {
-        return;
+        return false;
     };
     let mut table = page_table_mut();
     let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
-        return;
+        return true;
     };
     if section.pages * PAGE < bytes
         || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
@@ -1452,7 +1462,7 @@ fn arrange(base: usize, pages: &[usize]) {
                 "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
             );
         }
-        return;
+        return true;
     }
     let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
     // Which number has which slice of the section.
@@ -1498,6 +1508,107 @@ fn arrange(base: usize, pages: &[usize]) {
             "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
         );
     }
+    true
+}
+
+/// For 64-bit `XMemMapPhysicalPages` calls (`VICTORY_PORT_ALL=1`): when a
+/// multi-page mapping receives scattered fresh (never-committed) slices from
+/// one section, swap them onto a contiguous fresh run in that section so
+/// `port 1` can open the mapped buffer zero-copy as one `Cover::Run`.
+fn arrange_run(base: usize, pages: &[usize]) {
+    let n = pages.len();
+    if n < 2 {
+        return;
+    }
+    let mut table = page_table_mut();
+    let Some(first_slice) = table.pages.get(&pages[0]).cloned() else {
+        return;
+    };
+    let section = first_slice.section;
+    if section.pages < n {
+        return;
+    }
+    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    let mut contiguous = true;
+    for (i, &page) in pages.iter().enumerate() {
+        let Some(s) = table.pages.get(&page) else {
+            return;
+        };
+        if !Arc::ptr_eq(&s.section, &section) || !fresh(s.index) {
+            return;
+        }
+        if s.index != first_slice.index + i {
+            contiguous = false;
+        }
+    }
+    if contiguous {
+        return;
+    }
+    // Find a contiguous fresh run of `n` slices starting from `section.next_run`.
+    let total = section.pages;
+    let start_hint = section.next_run.load(Ordering::Relaxed) % total;
+    let mut found = None;
+    for pass in 0..2 {
+        let mut idx = if pass == 0 { start_hint } else { 0 };
+        let limit = if pass == 0 { total } else { start_hint.saturating_add(n).min(total) };
+        while idx + n <= limit {
+            if let Some(bad) = (0..n).position(|k| !fresh(idx + k)) {
+                idx += bad + 1;
+            } else {
+                found = Some(idx);
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some(run_start) = found else {
+        return;
+    };
+    section.next_run.store((run_start + n) % total, Ordering::Relaxed);
+    let mut owner: HashMap<usize, usize> = table
+        .pages
+        .iter()
+        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
+        .map(|(&number, s)| (s.index, number))
+        .collect();
+    let mut moved = 0u64;
+    for (i, &number) in pages.iter().enumerate() {
+        let want = run_start + i;
+        let Some(have) = table.pages.get(&number).map(|s| s.index) else {
+            continue;
+        };
+        if have == want {
+            continue;
+        }
+        if let Some(other) = owner.get(&want).copied()
+            && let Some(slice) = table.pages.get_mut(&other)
+        {
+            slice.index = have;
+            owner.insert(have, other);
+        }
+        if let Some(slice) = table.pages.get_mut(&number) {
+            slice.index = want;
+        }
+        owner.insert(want, number);
+        moved += 1;
+    }
+    if moved > 0 {
+        static MOVED_64: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let calls = MOVED_64[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let all = MOVED_64[1].fetch_add(moved, Ordering::Relaxed) + moved;
+        if calls <= 8 || calls.is_power_of_two() {
+            tracing::info!(
+                at = format_args!("{base:#x}"),
+                pages = n,
+                moved,
+                calls,
+                all_pages = all,
+                "renderer port 1: 64-bit scattered fresh pages packed into a contiguous section run"
+            );
+        }
+    }
 }
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
@@ -1514,8 +1625,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
     if port_on()
         && let Some(pages) = &pages
+        && !arrange(base, pages)
+        && port_all_on()
     {
-        arrange(base, pages);
+        arrange_run(base, pages);
     }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");

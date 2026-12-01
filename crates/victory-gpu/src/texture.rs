@@ -1641,6 +1641,18 @@ pub(crate) fn unstage(resource: This) {
     }
 }
 
+/// Non-blocking [`unstage`] for `resource::let_go_idle`: never stalls on
+/// `STAGING` while holding the global `textures()` lock.
+pub(crate) fn try_unstage(resource: This) -> bool {
+    let Ok(mut map) = STAGING.try_lock() else {
+        return false;
+    };
+    if let Some(map) = map.as_mut() {
+        map.remove(&(resource as usize));
+    }
+    true
+}
+
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
