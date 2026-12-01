@@ -5973,7 +5973,7 @@ pub(crate) fn buffers_removed() -> u64 {
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
-const FOUND_SPANS: usize = 16;
+const FOUND_SPANS: usize = 32;
 
 /// An ask (address, bytes), the `(BUFFERS_CHANGED, LOOSE_CHANGED)` epoch it
 /// was answered at, and the answer.
@@ -6120,8 +6120,12 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let shadow = HELD.with(|h| {
             let mut h = h.borrow_mut();
             h.fresh();
-            for (start, safe_end, b_at, _, shadow) in &h.spans {
-                if *b_at == b_changed && address >= *start && end <= *safe_end {
+            for (start, safe_end, b_at, l_at, shadow) in &h.spans {
+                if *b_at == b_changed
+                    && (*l_at == 0 || (*l_at == l_changed && len > 1))
+                    && address >= *start
+                    && end <= *safe_end
+                {
                     return shadow.clone();
                 }
             }
@@ -6137,8 +6141,12 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
-        for (start, safe_end, b_at, _, shadow) in &f.spans {
-            if *b_at == b_changed && address >= *start && end <= *safe_end {
+        for (start, safe_end, b_at, l_at, shadow) in &f.spans {
+            if *b_at == b_changed
+                && (*l_at == 0 || (*l_at == l_changed && len > 1))
+                && address >= *start
+                && end <= *safe_end
+            {
                 return shadow.upgrade();
             }
         }
@@ -6188,8 +6196,8 @@ fn remember(address: u64, len: u64, any: bool, b_changed: u64, l_changed: u64, s
 
 /// Remembers a safe non-overlapping sub-span `[start, safe_end)` that is
 /// guaranteed to resolve to `shadow` for every query contained in it while
-/// `BUFFERS_CHANGED == changed`.
-fn remember_span(start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) {
+/// `BUFFERS_CHANGED == changed` (and `LOOSE_CHANGED == l_changed` when `l_changed != 0`).
+fn remember_span(start: u64, safe_end: u64, changed: u64, l_changed: u64, shadow: &Arc<Shadow>) {
     if held_here() {
         HELD.with(|h| {
             let mut h = h.borrow_mut();
@@ -6198,14 +6206,14 @@ fn remember_span(start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) 
             for slot in &mut h.spans {
                 if slot.0 == start && slot.1 == safe_end {
                     slot.2 = changed;
-                    slot.3 = 0;
+                    slot.3 = l_changed;
                     slot.4 = Some(shadow.clone());
                     return;
                 }
             }
             let i = h.span_next;
             h.span_next = (i + 1) & (FOUND_SPANS - 1);
-            h.spans[i] = (start, safe_end, changed, 0, Some(shadow.clone()));
+            h.spans[i] = (start, safe_end, changed, l_changed, Some(shadow.clone()));
         });
         return;
     }
@@ -6214,14 +6222,14 @@ fn remember_span(start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) 
         for slot in &mut f.spans {
             if slot.0 == start && slot.1 == safe_end {
                 slot.2 = changed;
-                slot.3 = 0;
+                slot.3 = l_changed;
                 slot.4 = Arc::downgrade(shadow);
                 return;
             }
         }
         let i = f.span_next;
         f.span_next = (i + 1) & (FOUND_SPANS - 1);
-        f.spans[i] = (start, safe_end, changed, 0, Arc::downgrade(shadow));
+        f.spans[i] = (start, safe_end, changed, l_changed, Arc::downgrade(shadow));
     });
 }
 
@@ -6373,7 +6381,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                         .map_or(u64::MAX, |(&(s, _), _)| s);
                     let safe_end = (*entry_end).min(next_start);
                     if safe_end > key.0 && address >= key.0 && end <= safe_end {
-                        remember_span(key.0, safe_end, changed, shadow);
+                        remember_span(key.0, safe_end, changed, 0, shadow);
                     } else {
                         remember(address, len, any, changed, 0, shadow);
                     }
@@ -6382,19 +6390,62 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
             Some((&key, entry)) => (key, entry.end),
             None => {
-                let b_changed = if quick { BUFFERS_CHANGED.load(Ordering::SeqCst) } else { 0 };
+                let (b_changed, gap_start, gap_end) = if quick && len > 1 {
+                    let mut prev_start = 0u64;
+                    let mut prev_max_end = 0u64;
+                    let mut iter = map.range(..=(address, usize::MAX)).rev().take(64);
+                    if let Some((&(s, _), e)) = iter.next() {
+                        prev_start = s;
+                        prev_max_end = e.end;
+                        for (_, e) in iter {
+                            prev_max_end = prev_max_end.max(e.end);
+                        }
+                    }
+                    let next_start = map
+                        .range((
+                            std::ops::Bound::Excluded((address, usize::MAX)),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .map_or(u64::MAX, |(&(s, _), _)| s);
+                    (
+                        BUFFERS_CHANGED.load(Ordering::Acquire),
+                        prev_start.saturating_add(1).max(prev_max_end),
+                        next_start,
+                    )
+                } else {
+                    (
+                        if quick { BUFFERS_CHANGED.load(Ordering::Acquire) } else { 0 },
+                        u64::MAX,
+                        0,
+                    )
+                };
                 drop(map);
-                let res = loose(address, end, len <= 1, any);
+                let res = loose_with_span(address, end, len <= 1, any);
                 if quick
                     && b_changed == b_changed_before
-                    && let Some(ref shadow) = res
+                    && let Some((ref shadow, l_start, l_end, l_span_gen)) = res
                 {
-                    let l_changed = LOOSE_CHANGED.load(Ordering::SeqCst);
-                    if BUFFERS_CHANGED.load(Ordering::SeqCst) == b_changed {
-                        remember(address, len, any, b_changed, l_changed, shadow);
+                    let l_changed = if l_span_gen != 0 {
+                        l_span_gen
+                    } else {
+                        LOOSE_CHANGED.load(Ordering::Acquire)
+                    };
+                    if !shadow.is_removed() && BUFFERS_CHANGED.load(Ordering::Acquire) == b_changed {
+                        let safe_start = gap_start.max(l_start);
+                        let safe_end = gap_end.min(l_end);
+                        if len > 1
+                            && l_span_gen != 0
+                            && safe_start <= address
+                            && end <= safe_end
+                        {
+                            remember_span(safe_start, safe_end, b_changed, l_changed, shadow);
+                        } else {
+                            remember(address, len, any, b_changed, l_changed, shadow);
+                        }
                     }
                 }
-                return res;
+                return res.map(|(s, _, _, _)| s);
             }
         }
     };
@@ -6494,7 +6545,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let Some(entry) = map.get_mut(&key) else {
             drop(map);
             drop(made);
-            return loose(address, end, len <= 1, any);
+            return loose_with_span(address, end, len <= 1, any).map(|(s, _, _, _)| s);
         };
         if let Some(existing) = &entry.shadow {
             (existing.clone(), false)
@@ -6776,17 +6827,18 @@ fn loose_bucket(address: u64) -> usize {
     ((address >> 19).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize & (LOOSE_FOUND_BUCKETS - 1)
 }
 
-fn loose_found(address: u64, end: u64) -> Option<Arc<Shadow>> {
-    let changed = LOOSE_CHANGED.load(Ordering::SeqCst);
-    let shadow = LOOSE_FOUND.with(|f| {
+fn loose_found(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let changed = LOOSE_CHANGED.load(Ordering::Acquire);
+    let (shadow, start, safe_end) = LOOSE_FOUND.with(|f| {
         let f = f.borrow();
         let (start, safe_end, at, shadow) = f.buckets.get(loose_bucket(address))?;
         (*at == changed && address >= *start && end <= *safe_end)
-            .then(|| shadow.upgrade())
+            .then(|| shadow.upgrade().map(|s| (s, *start, *safe_end)))
             .flatten()
     })?;
-    std::sync::atomic::fence(Ordering::SeqCst);
-    (LOOSE_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    // `Weak::upgrade()` on x86-64 executes `lock cmpxchg` (full barrier),
+    // ordering the strong count increment before the generation recheck below.
+    (LOOSE_CHANGED.load(Ordering::Acquire) == changed).then_some((shadow, start, safe_end, changed))
 }
 
 fn loose_remember(address: u64, start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) {
@@ -6799,7 +6851,7 @@ fn loose_remember(address: u64, start: u64, safe_end: u64, changed: u64, shadow:
     });
 }
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose_with_span(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<(Arc<Shadow>, u64, u64, u64)> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -6820,9 +6872,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     };
     let quick_loose = quick_find() && !unsized_ask;
-    if quick_loose && let Some(shadow) = loose_found(address, end) {
+    if quick_loose && let Some((shadow, s, e, gen_)) = loose_found(address, end) {
         note(&shadow);
-        return Some(shadow);
+        return Some((shadow, s, e, gen_));
     }
     // The window is there already (nearly always): readers share the lock.
     // With tails or a finer grid the window to take is chosen among those
@@ -6849,8 +6901,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if let Some(key) = key
             && let Some(shadow) = map.get(&key)
         {
+            let mut span = (0u64, 0u64, 0u64);
             if quick_loose {
-                let changed = LOOSE_CHANGED.load(Ordering::SeqCst);
+                let changed = LOOSE_CHANGED.load(Ordering::Acquire);
                 let prev_end = map
                     .range((cell, 0)..key)
                     .map(|(&(ps, pl), _)| ps.saturating_add(pl))
@@ -6860,16 +6913,43 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                     .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
                     .next()
                     .map_or(u64::MAX, |(&(ns, _), _)| ns);
-                let safe_start = key.0.max(prev_end);
-                let safe_end = key.0.saturating_add(key.1).min(next_start);
+                let safe_start = key.0.max(prev_end).max(cell);
+                let safe_end = key.0.saturating_add(key.1).min(next_start).min(cell.saturating_add(WINDOW));
                 if safe_start <= address && end <= safe_end {
                     loose_remember(address, safe_start, safe_end, changed, shadow);
+                    span = (safe_start, safe_end, changed);
                 }
             }
             note(shadow);
-            return Some(shadow.clone());
+            return Some((shadow.clone(), span.0, span.1, span.2));
         }
     }
+    loose_create(address, end, unsized_ask, any, cell, named).map(|s| (s, 0, 0, 0))
+}
+
+fn loose_create(
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    cell: u64,
+    named: (u64, u64),
+) -> Option<Arc<Shadow>> {
+    let note = |shadow: &Shadow| {
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.asked[0].load(Ordering::Relaxed) > address {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if shadow.asked[1].load(Ordering::Relaxed) < end {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
+        if unsized_ask {
+            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        }
+    };
     let map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_LOOSE_W, &LOOSE);
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);

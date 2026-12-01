@@ -3173,8 +3173,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
-    /// Single-entry hot dedup for consecutive identical `defer_refresh` keys.
-    last_refresh: (usize, usize, usize),
+    /// 32-entry direct-mapped hot dedup for repeating `defer_refresh` keys
+    /// across draws within one list (avoids `hashbrown::HashMap::insert` on
+    /// cycling buffer bindings).
+    refresh_fast: [(usize, usize, usize); 32],
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3234,7 +3236,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
-        self.last_refresh = (0, 0, 0);
+        self.refresh_fast.fill((0, 0, 0));
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -3253,7 +3255,7 @@ impl Deferred {
             kept_in_place: std::mem::take(&mut self.kept_in_place),
             bound: Default::default(),
             refreshed: Default::default(),
-            last_refresh: (0, 0, 0),
+            refresh_fast: [(0, 0, 0); 32],
             gpu_written: Default::default(),
             filled: Default::default(),
             textures: Default::default(),
@@ -3269,7 +3271,7 @@ impl Deferred {
             self.bound.shrink_to(256);
         }
         self.refreshed.clear();
-        self.last_refresh = (0, 0, 0);
+        self.refresh_fast.fill((0, 0, 0));
         if self.refreshed.capacity() > 4096 {
             self.refreshed.shrink_to(256);
         }
@@ -4896,12 +4898,19 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     // Where each copy is in it, and the ranges seen: dispatches declare the
     // same ranges thousands of times a frame.
     let mut places: ByCopy<usize> = ByCopy::default();
+    let mut seen_fast = [(0usize, 0usize, 0usize); 32];
     let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
-                if !seen.insert((key, *address, *len)) {
+                let triple = (key, *address, *len);
+                let slot = ((key >> 6) ^ (*address >> 4) ^ (*len >> 4)) & 31;
+                if seen_fast[slot] == triple {
+                    continue;
+                }
+                seen_fast[slot] = triple;
+                if !seen.insert(triple) {
                     continue;
                 }
                 let i = *places.entry(key).or_insert_with(|| {
@@ -7864,6 +7873,13 @@ impl HostList {
         if let Some(h) = host() {
             h.maybe_emergency_reclaim("HostList::close pressure");
         }
+        // Flush any write-combined direct AMD GPU-BAR descriptor writes made
+        // during this list's recording before closing for submission.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE (`sfence`) is baseline on every x86_64 target.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
         // SAFETY: our list.
         match unsafe { self.list.Close() } {
             Ok(()) => {}
@@ -8749,11 +8765,13 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.last_refresh == key {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (ptr, address, len);
+        let slot = ((ptr >> 6) ^ (address >> 4) ^ (len >> 4)) & 31;
+        if deferred.refresh_fast[slot] == key {
             return;
         }
-        deferred.last_refresh = key;
+        deferred.refresh_fast[slot] = key;
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
@@ -9701,32 +9719,98 @@ struct ListFront {
 }
 
 /// A list's steps as [`front_spans`] takes them, folded per copy
-/// ([`ListFront`]).
+/// ([`ListFront`]) in a single pass with zero `HashMap` allocations for lists
+/// touching `<= 12` distinct shadows.
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
+    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
+    // Parallel `has_shadow` bitmask/vec: tracks whether `copies[i]` was already
+    // pushed into `shadows` (replaces a separate `refreshed: ByCopy<()>` map).
+    let mut has_shadow: Vec<bool> = Vec::new();
+    let mut at: Option<ByCopy<usize>> = None;
+    let mut last = usize::MAX;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, from, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let to = *from + *len;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else if let Some(map) = at.as_mut() {
+                    *map.entry(key).or_insert_with(|| {
+                        let idx = copies.len();
+                        copies.push((key, usize::MAX, 0, false));
+                        has_shadow.push(false);
+                        idx
+                    })
+                } else if let Some(idx) = copies.iter().position(|c| c.0 == key) {
+                    idx
+                } else {
+                    let idx = copies.len();
+                    copies.push((key, usize::MAX, 0, false));
+                    has_shadow.push(false);
+                    if copies.len() > 12 {
+                        let mut map: ByCopy<usize> = ByCopy::with_capacity_and_hasher(copies.len() * 2, Default::default());
+                        for (ci, c) in copies.iter().enumerate() {
+                            map.insert(c.0, ci);
+                        }
+                        at = Some(map);
+                    }
+                    idx
+                };
+                last = i;
+                if !has_shadow[i] {
+                    has_shadow[i] = true;
+                    shadows.push((key, shadow.clone()));
+                }
+                let c = &mut copies[i];
+                if !c.3 {
+                    c.1 = c.1.min(*from);
+                    c.2 = c.2.max(to);
+                }
             }
-            Some(Touch::Refresh(key, *from, *from + *len))
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else if let Some(map) = at.as_mut() {
+                    *map.entry(key).or_insert_with(|| {
+                        let idx = copies.len();
+                        copies.push((key, usize::MAX, 0, false));
+                        has_shadow.push(false);
+                        idx
+                    })
+                } else if let Some(idx) = copies.iter().position(|c| c.0 == key) {
+                    idx
+                } else {
+                    let idx = copies.len();
+                    copies.push((key, usize::MAX, 0, false));
+                    has_shadow.push(false);
+                    if copies.len() > 12 {
+                        let mut map: ByCopy<usize> = ByCopy::with_capacity_and_hasher(copies.len() * 2, Default::default());
+                        for (ci, c) in copies.iter().enumerate() {
+                            map.insert(c.0, ci);
+                        }
+                        at = Some(map);
+                    }
+                    idx
+                };
+                last = i;
+                copies[i].3 = true;
+            }
+            Step::Texture(upload) if textures => {
+                staged.push(upload.staging.clone());
+            }
+            _ => {}
         }
-        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(upload) if textures => {
-            staged.push(upload.staging.clone());
-            None
-        }
-        _ => None,
-    });
-    let copies = fold_touches(touches);
+    }
     ListFront { copies, shadows, textures: staged }
 }
 
 /// Touches of one list, per copy in the order of their first touch: the span
 /// of its refreshes before its first write, and whether it is written.
+#[cfg(test)]
 fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize, bool)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();

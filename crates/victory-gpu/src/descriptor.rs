@@ -634,8 +634,16 @@ pub(crate) fn sync_heaps() {
         {
             let _p2_mir = crate::phase2_prof::span(crate::phase2_prof::t::HS_MIRROR);
             crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                let mut batch = host::CopyBatch::new();
                 for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                    host.mirror_ensure(index, start + u64::from(index) * step, false);
+                    host.mirror_ensure_batched(index, start + u64::from(index) * step, &mut batch);
+                }
+                host.flush_copy_batch(&mut batch);
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: SSE (`sfence`) is baseline on every x86_64 target; ensures
+                // non-temporal WC stores from this worker chunk are visible before submit.
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
                 }
             });
         }
@@ -1532,6 +1540,51 @@ pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
         return Some((address, size));
     }
     None
+}
+
+/// Fast zero-copy decode for inline `View::Placed` buffer SRV records
+/// (`!unordered && resource[0] == 1`), avoiding 120-byte `View::Placed`
+/// construction and `ListViews` HashMap churn for ~30k ephemeral ring-buffer
+/// descriptors/frame.
+#[inline]
+pub(crate) fn inline_placed_buffer_srv(words: [u32; 3]) -> Option<(u64, u64, [u32; 10])> {
+    if words[0] != VIEW_TAG || (words[2] >> KIND_SHIFT) != PLACED {
+        return None;
+    }
+    let p = payload(words[1], words[2]);
+    let address = (p & ((1 << PLACED_ADDRESS_BITS) - 1)) << PLACED_ADDR_SHIFT;
+    let shape_id = (p >> PLACED_ADDRESS_BITS) as u32;
+    let slot_idx = (shape_id as usize) & (TLS_SHAPE_SLOTS - 1);
+    let extract = |s: &Shape| -> Option<(u64, u64, [u32; 10])> {
+        let (unordered, resource, rest) = s;
+        if *unordered || resource[0] != 1 {
+            return None;
+        }
+        let len = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+        if len == 0 {
+            return None;
+        }
+        let words10: [u32; 10] = rest[..10].try_into().ok()?;
+        Some((address, len, words10))
+    };
+    let hit = TLS_VIEWS.with(|c| {
+        let c = c.borrow();
+        c.shapes[slot_idx]
+            .as_ref()
+            .filter(|(id, _)| *id == shape_id)
+            .map(|(_, s)| extract(s))
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let shape = {
+        let views = views_read();
+        *views.shapes.get(shape_id as usize)?
+    };
+    TLS_VIEWS.with(|c| {
+        c.borrow_mut().shapes[slot_idx] = Some((shape_id, shape));
+    });
+    extract(&shape)
 }
 
 /// Lock-free check whether record words `(i, generation)` still name a live view.

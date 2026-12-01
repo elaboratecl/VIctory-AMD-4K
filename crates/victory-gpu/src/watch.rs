@@ -70,6 +70,10 @@ impl Shard {
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         SHARD_MAX_WRITE[shard_of(page)].0.fetch_max(now, std::sync::atomic::Ordering::Release);
+        let cb = (page >> CHUNK_SHIFT) & (CHUNK_BUCKETS - 1);
+        if CHUNK_MAX_WRITE[cb].load(std::sync::atomic::Ordering::Relaxed) < now {
+            CHUNK_MAX_WRITE[cb].fetch_max(now, std::sync::atomic::Ordering::Release);
+        }
         LAST_NOTE_ASKING.fetch_max(now, std::sync::atomic::Ordering::Release);
         if parts == WHOLE || !parts_on() {
             if now >= before {
@@ -135,6 +139,13 @@ struct AlignedMax(std::sync::atomic::AtomicU64);
 /// Highest asking number ever noted into each shard (monotone, lock-free fast-skip
 /// for `nothing_new` when `copied`/`ranged >= shard_max`).
 static SHARD_MAX_WRITE: [AlignedMax; SHARDS] = [const { AlignedMax(std::sync::atomic::AtomicU64::new(0)) }; SHARDS];
+/// Fine-grained 1 MiB chunk (`16 * 64 KiB`) monotone max-write filter (32 KiB total,
+/// fits in L1d/L2) so `all_at_most` skips `RwLock` + `BTreeMap::range` on clean ranges
+/// even when another unrelated range in the same shard was recently written.
+const CHUNK_SHIFT: usize = 4;
+const CHUNK_BUCKETS: usize = 4096;
+static CHUNK_MAX_WRITE: [std::sync::atomic::AtomicU64; CHUNK_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; CHUNK_BUCKETS];
 /// Highest asking number ever noted into any shard.
 static LAST_NOTE_ASKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -223,6 +234,22 @@ impl Notes {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last {
             return true;
+        }
+        if floor > 0 {
+            let c0 = first >> CHUNK_SHIFT;
+            let c1 = (last - 1) >> CHUNK_SHIFT;
+            if c1 - c0 < 16 {
+                let mut clean = true;
+                for c in c0..=c1 {
+                    if CHUNK_MAX_WRITE[c & (CHUNK_BUCKETS - 1)].load(Acquire) > floor {
+                        clean = false;
+                        break;
+                    }
+                }
+                if clean {
+                    return true;
+                }
+            }
         }
         let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
         if a == b {

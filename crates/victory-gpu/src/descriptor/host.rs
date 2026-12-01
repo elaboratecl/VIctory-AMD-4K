@@ -3701,18 +3701,27 @@ impl HostHeap {
                 }
                 let at = if is_ephemeral_placed { views.next_ephemeral } else { views.next_slot };
                 let twin = twinned(&view);
-                let (main_at, twin_at, kept, shadows) = match &view {
+                let (main_at, twin_at, kept, shadows, resolved_rt) = match &view {
                     View::Shader(resource, d) => {
                         let res = *resource as crate::object::This;
                         if let Some(copy) = crate::resource::host_copy(res) {
                             let (entry_at, kept) =
                                 texture_srv_in_views(res, &copy, d, cur_te, views, &slot_handle)?;
-                            (entry_at, entry_at, kept, [None, None])
+                            (
+                                entry_at,
+                                entry_at,
+                                kept,
+                                [None, None],
+                                Some(ReadTarget::TextureSrv {
+                                    resource: *resource,
+                                    first_mip: 0,
+                                }),
+                            )
                         } else if let (Some((data, len)), Some(d)) = (crate::resource::buffer_bytes(res), d) {
-                            let (entry_at, twin_same, kept, shadows) =
+                            let (entry_at, twin_same, kept, shadows, rt) =
                                 buffer_srv_in_views(data as u64, len, d, at, &slot_handle, views.amd_direct)?;
                             views.next_slot = entry_at + if twin_same { 1 } else { 2 };
-                            (entry_at, if twin_same { entry_at } else { entry_at + 1 }, kept, shadows)
+                            (entry_at, if twin_same { entry_at } else { entry_at + 1 }, kept, shadows, rt)
                         } else {
                             return None;
                         }
@@ -3723,7 +3732,17 @@ impl HostHeap {
                             let copy = crate::resource::host_copy(res)?;
                             let (entry_at, kept) =
                                 texture_srv_in_views(res, &copy, &tex_d, cur_te, views, &slot_handle)?;
-                            (entry_at, entry_at, kept, [None, None])
+                            let first_mip = tex_d.as_ref().map_or(0, |td| crate::resource::first_mip(td));
+                            (
+                                entry_at,
+                                entry_at,
+                                kept,
+                                [None, None],
+                                Some(ReadTarget::TextureSrv {
+                                    resource: tex_res,
+                                    first_mip,
+                                }),
+                            )
                         } else if resource[0] == 1 {
                             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                             if len == 0 {
@@ -3731,10 +3750,10 @@ impl HostHeap {
                             }
                             let address = u64::from(d[10]) | u64::from(d[11]) << 32;
                             let words10: &[u32; 10] = d[..10].try_into().unwrap_or(&[0; 10]);
-                            let (entry_at, twin_same, kept, shadows) =
+                            let (entry_at, twin_same, kept, shadows, rt) =
                                 buffer_srv_in_views(address, len, words10, at, &slot_handle, views.amd_direct)?;
                             views.next_ephemeral = entry_at + if twin_same { 1 } else { 2 };
-                            (entry_at, if twin_same { entry_at } else { entry_at + 1 }, kept, shadows)
+                            (entry_at, if twin_same { entry_at } else { entry_at + 1 }, kept, shadows, rt)
                         } else {
                             let (kept, shadows) = make_twinned_with_shadows(
                                 &view,
@@ -3742,7 +3761,7 @@ impl HostHeap {
                                 twin.then(|| slot_handle(at + 1)),
                             )?;
                             views.next_slot = at + if twin { 2 } else { 1 };
-                            (at, if twin { at + 1 } else { at }, kept, shadows)
+                            (at, if twin { at + 1 } else { at }, kept, shadows, None)
                         }
                     }
                     _ => {
@@ -3757,7 +3776,7 @@ impl HostHeap {
                         } else {
                             views.next_slot = at + step;
                         }
-                        (at, if twin { at + 1 } else { at }, kept, shadows)
+                        (at, if twin { at + 1 } else { at }, kept, shadows, None)
                     }
                 };
                 let listed = Listed {
@@ -3768,7 +3787,7 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                let read_target = resolve_read_target(&view);
+                let read_target = resolved_rt.unwrap_or_else(|| resolve_read_target(&view));
                 let mut shadows = shadows;
                 if shadows[0].is_none()
                     && let ReadTarget::Buffer { ref shadow, .. } = read_target
@@ -3947,12 +3966,22 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
+        } else if let Some(amd) = self.amd_direct {
+            // SAFETY: `index < count + dynamic`, verified linear `amd.rec_base`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    amd.driver.null_view_rec.as_ptr(),
+                    (amd.rec_base + index as usize * 32) as *mut u8,
+                    32,
+                );
+            }
+            self.clear_sec_if_dirty(amd, index);
         } else {
             null_view(self.at(index));
             self.put(index);
         }
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep_ref(index, None);
     }
 
     /// Batched [`make_null`] for dynamic tables: stages 32B descriptor in
@@ -4020,79 +4049,321 @@ impl HostHeap {
         self.amd_direct.is_some()
     }
 
-    /// Zero-COM, zero-`ListViews` direct GPU-BAR write for an ephemeral inline
-    /// `View::Constant` slot in a dynamic table (`!share`), staged into `batch`
-    /// for WC-coalesced contiguous flushing.
-    pub(crate) fn write_inline_cbv_direct(
+    /// Zero-COM, zero-`ListViews`-HashMap direct GPU-BAR path for an ephemeral
+    /// inline `View::Constant` or `View::Placed` raw/structured buffer SRV slot
+    /// in a dynamic table (`!share`), backed by a 512-slot direct-mapped L2 MRU
+    /// inside `ListViews` so repeated bindings skip `shadow::find`, `shadow::loose`,
+    /// `inline_placed_buffer_srv`, `srv_desc`, and `raw_window` completely.
+    pub(crate) fn write_ephemeral_direct(
         &self,
+        session: &mut ListViewsSession<'_>,
         list: &crate::host::HostList,
+        words: [u32; 3],
         index: u32,
-        address: u64,
-        size: u32,
+        port_cbv_on: bool,
+        allow_placed_srv: bool,
+        needs_read: bool,
+        recording: u64,
+        write_epoch: u64,
+        wgen: u64,
         batch: &mut CopyBatch,
-    ) -> DirectCbv {
+    ) -> EphemeralDirect {
         let Some(amd) = self.amd_direct else {
-            return DirectCbv::Fallback;
+            return EphemeralDirect::Fallback;
         };
         if self.raw == 0 || (index as usize) >= self.twins.len() {
-            return DirectCbv::Fallback;
+            return EphemeralDirect::Fallback;
         }
-        if !crate::port_cbv::on() || !crate::port_cbv::in_place_on() {
-            return DirectCbv::Fallback;
+        let kind_bits = words[2] >> super::KIND_SHIFT;
+        if kind_bits != super::CONSTANT && !(allow_placed_srv && kind_bits == super::PLACED) {
+            return EphemeralDirect::Fallback;
         }
-        let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
-            return DirectCbv::Fallback;
+        let key = ListViews::key(words);
+        let cur_sg = session.cur_sg;
+        let mru_slot = ListViews::mru_slot(key);
+        // 1. Fast L2 direct-mapped MRU hit (~60-80k/frame): zero `shadow::find`,
+        //    zero `shadow::loose`, zero `TLS_VIEWS` borrow, zero `srv_desc`!
+        let mru = &mut session.views.ephemeral_mru[mru_slot];
+        if mru.kind != 0 && mru.key == key {
+            let mut valid = true;
+            if mru.checked_sg != cur_sg {
+                if mru.shadow.as_ref().is_some_and(|s| s.is_removed()) {
+                    mru.kind = 0;
+                    mru.shadow = None;
+                    valid = false;
+                } else {
+                    mru.checked_sg = cur_sg;
+                }
+            }
+            if valid && mru.kind == 1 && port_cbv_on {
+                batch.push_amd_main_bytes(self, index, mru.main_rec);
+                self.clear_sec_if_dirty(amd, index);
+                batch.push_amd_twin_bytes(self, self.raw + index, mru.twin_rec);
+                if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(ref shadow) = mru.shadow {
+                    list.keep_in_place(shadow);
+                }
+                return EphemeralDirect::CbvInPlace(mru.cbv_size);
+            }
+            if valid && mru.kind == 2 && port_cbv_on {
+                if let Some(ref shadow) = mru.shadow {
+                    if crate::port_cbv::shadow_mode() == 2
+                        && shadow.is_gpu_written_in(mru.address, u64::from(mru.cbv_size))
+                    {
+                        mru.kind = 0;
+                        mru.shadow = None;
+                        return EphemeralDirect::Fallback;
+                    }
+                    batch.push_amd_main_bytes(self, index, mru.main_rec);
+                    self.clear_sec_if_dirty(amd, index);
+                    batch.push_amd_twin_bytes(self, self.raw + index, mru.twin_rec);
+                    if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if mru.ready_recording == recording
+                        && mru.ready_epoch == write_epoch
+                        && mru.ready_wgen == wgen
+                    {
+                        return EphemeralDirect::CbvShadowReady(mru.cbv_size);
+                    }
+                    mru.ready_recording = recording;
+                    mru.ready_epoch = write_epoch;
+                    mru.ready_wgen = wgen;
+                    return EphemeralDirect::CbvShadow(shadow.clone(), mru.address, mru.cbv_size);
+                }
+            }
+            if valid && mru.kind == 3 && allow_placed_srv {
+                batch.push_amd_main_bytes(self, index, mru.main_rec);
+                self.clear_sec_if_dirty(amd, index);
+                if mru.has_twin {
+                    batch.push_amd_twin_bytes(self, self.raw + index, mru.twin_rec);
+                    if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    self.clear_twin_into(index, batch);
+                }
+                if needs_read
+                    && (mru.ready_recording != recording || mru.ready_epoch != write_epoch)
+                {
+                    if let Some(ref shadow) = mru.shadow {
+                        shadow.refresh(list, mru.address, mru.len);
+                    }
+                    mru.ready_recording = recording;
+                    mru.ready_epoch = write_epoch;
+                }
+                return EphemeralDirect::PlacedSrv;
+            }
+        }
+
+        // 2. MRU miss: synthesize descriptor once and cache in `ephemeral_mru[mru_slot]`.
+        if kind_bits == super::CONSTANT {
+            if !port_cbv_on {
+                return EphemeralDirect::Fallback;
+            }
+            let Some((address, size)) = super::inline_constant(words) else {
+                return EphemeralDirect::Fallback;
+            };
+            if !crate::port_cbv::in_place_on() {
+                return EphemeralDirect::Fallback;
+            }
+            let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+                return EphemeralDirect::Fallback;
+            };
+            let smode = crate::port_cbv::shadow_mode();
+            let in_place = shadow.in_place();
+            if !in_place
+                && !(shadow.carded()
+                    && (smode == 1 || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size)))))
+            {
+                return EphemeralDirect::Fallback;
+            }
+            let offset = shadow.offset(address);
+            let width = shadow.width();
+            if offset >= width || !crate::port_cbv::raw_ok(offset) {
+                return EphemeralDirect::Fallback;
+            }
+            let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+            let Ok(bytes_u32) = u32::try_from(bytes) else {
+                return EphemeralDirect::Fallback;
+            };
+            if bytes_u32 == 0 {
+                return EphemeralDirect::Fallback;
+            }
+            let gpu = shadow.gpu(address);
+            if gpu >> 48 != 0 {
+                return EphemeralDirect::Fallback;
+            }
+            let cbv_size = if gpu.is_multiple_of(256) {
+                constant_bytes(size).min(((width - offset) & !255) as u32)
+            } else {
+                0
+            };
+            if cbv_size > 0 && amd.driver.cbv_flags.is_none() {
+                return EphemeralDirect::Fallback;
+            }
+            let main_rec = if let Some((stride_hi, cbv_flags)) = (cbv_size > 0).then_some(amd.driver.cbv_flags).flatten() {
+                make_amd_buffer_rec(gpu | stride_hi, cbv_size / 16, cbv_flags)
+            } else {
+                amd.driver.null_cbv_rec
+            };
+            let twin_rec = make_amd_buffer_rec(gpu, bytes_u32, amd.driver.raw_srv_flags);
+            batch.push_amd_main_bytes(self, index, main_rec);
+            self.clear_sec_if_dirty(amd, index);
+            batch.push_amd_twin_bytes(self, self.raw + index, twin_rec);
+            if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let res = if in_place {
+                list.keep_in_place(&shadow);
+                EphemeralDirect::CbvInPlace(size)
+            } else {
+                EphemeralDirect::CbvShadow(shadow.clone(), address, size)
+            };
+            let slot = &mut session.views.ephemeral_mru[mru_slot];
+            *slot = EphemeralMruEntry {
+                key,
+                checked_sg: cur_sg,
+                ready_recording: if in_place { 0 } else { recording },
+                ready_epoch: if in_place { 0 } else { write_epoch },
+                ready_wgen: if in_place { 0 } else { wgen },
+                kind: if in_place { 1 } else { 2 },
+                has_twin: true,
+                cbv_size: size,
+                main_rec,
+                twin_rec,
+                shadow: Some(shadow),
+                address,
+                len: u64::from(size),
+            };
+            return res;
+        }
+
+        // `kind_bits == super::PLACED` && `allow_placed_srv`
+        let Some((address, len, words10)) = super::inline_placed_buffer_srv(words) else {
+            return EphemeralDirect::Fallback;
         };
-        let smode = crate::port_cbv::shadow_mode();
-        let in_place = shadow.in_place();
-        if !in_place
-            && !(shadow.carded()
-                && (smode == 1 || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size)))))
-        {
-            return DirectCbv::Fallback;
-        }
+        let mut desc = srv_desc(&words10);
+        let Some(shadow) = crate::shadow::find(address, len) else {
+            return EphemeralDirect::Fallback;
+        };
         let offset = shadow.offset(address);
+        let unit = element_size(&desc);
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { desc.Anonymous.Buffer };
+        let start = address + own.FirstElement * unit;
+        let view_len = u64::from(own.NumElements) * unit;
+        if view_len == 0 {
+            return EphemeralDirect::Fallback;
+        }
+        let (span_start, span_end) = shadow.span();
+        if start < span_start || start >= span_end {
+            return EphemeralDirect::Fallback;
+        }
+        // Only take direct fast path when `view_home` keeps `shadow` unchanged.
+        if view_bytes()
+            && let Some(start_off) = shadow.offset_in(start).map(|_| shadow.offset(start))
+        {
+            let elem_bytes = crate::resource::element(desc.Format.0 as u32).map_or(0, |(b, _)| b);
+            let is_raw = own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+            if off_elements(start_off, own.StructureByteStride, is_raw, elem_bytes, true) {
+                return EphemeralDirect::Fallback;
+            }
+        }
+        let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
+            .then(|| raw_window(offset, own.FirstElement, own.NumElements, own.StructureByteStride))
+            .flatten();
+        if let Some((first, count)) = window {
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;
+            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: count,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            };
+        }
+        let element = element_size(&desc);
+        // SAFETY: a buffer view's union member.
+        let buffer = unsafe { &mut desc.Anonymous.Buffer };
+        if window.is_none() {
+            if element == 0 || offset % element != 0 {
+                return EphemeralDirect::Fallback;
+            }
+            buffer.FirstElement += offset / element;
+        }
+        let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
+        let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        if !raw || desc.Format != DXGI_FORMAT_R32_TYPELESS {
+            return EphemeralDirect::Fallback;
+        }
         let width = shadow.width();
-        if offset >= width || !crate::port_cbv::raw_ok(offset) {
-            return DirectCbv::Fallback;
+        if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+            return EphemeralDirect::Fallback;
         }
-        let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
-        let Ok(bytes_u32) = u32::try_from(bytes) else {
-            return DirectCbv::Fallback;
+        let base_gpu = shadow.gpu(span_start);
+        let main_gpu = base_gpu + first * 4;
+        if main_gpu >> 48 != 0 {
+            return EphemeralDirect::Fallback;
+        }
+        let Ok(main_bytes) = u32::try_from(u64::from(count) * 4) else {
+            return EphemeralDirect::Fallback;
         };
-        if bytes_u32 == 0 {
-            return DirectCbv::Fallback;
-        }
-        let gpu = shadow.gpu(address);
-        if gpu >> 48 != 0 {
-            return DirectCbv::Fallback;
-        }
-        let cbv_size = if gpu.is_multiple_of(256) {
-            constant_bytes(size).min(((width - offset) & !255) as u32)
+        let main_rec = make_amd_buffer_rec(main_gpu, main_bytes, amd.driver.raw_srv_flags);
+        let twin_rec_opt = if let Some((twin_first, twin_count, by)) =
+            twin_window(desc.Format, first, count, stride, raw, width)
+        {
+            if by == 0 && twin_first == first && twin_count == count {
+                Some(main_rec)
+            } else {
+                let twin_gpu = base_gpu + twin_first * 4 + u64::from(by);
+                if twin_gpu >> 48 != 0 {
+                    return EphemeralDirect::Fallback;
+                }
+                let Some(twin_total) = u32::try_from(u64::from(twin_count) * 4).ok() else {
+                    return EphemeralDirect::Fallback;
+                };
+                let Some(twin_bytes) = twin_total.checked_sub(by).filter(|&b| b > 0) else {
+                    return EphemeralDirect::Fallback;
+                };
+                Some(make_amd_buffer_rec(twin_gpu, twin_bytes, amd.driver.raw_srv_flags))
+            }
         } else {
-            0
+            None
         };
-        if cbv_size > 0 && amd.driver.cbv_flags.is_none() {
-            return DirectCbv::Fallback;
-        }
-        let main_rec = if let Some((stride_hi, cbv_flags)) = (cbv_size > 0).then_some(amd.driver.cbv_flags).flatten() {
-            make_amd_buffer_rec(gpu | stride_hi, cbv_size / 16, cbv_flags)
-        } else {
-            amd.driver.null_cbv_rec
-        };
-        let twin_rec = make_amd_buffer_rec(gpu, bytes_u32, amd.driver.raw_srv_flags);
         batch.push_amd_main_bytes(self, index, main_rec);
         self.clear_sec_if_dirty(amd, index);
-        batch.push_amd_twin_bytes(self, self.raw + index, twin_rec);
-        if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
-            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if in_place {
-            list.keep_in_place(&shadow);
-            DirectCbv::InPlace(size)
+        let (has_twin, twin_rec) = if let Some(trec) = twin_rec_opt {
+            batch.push_amd_twin_bytes(self, self.raw + index, trec);
+            if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            (true, trec)
         } else {
-            DirectCbv::Shadow(shadow, size)
+            self.clear_twin_into(index, batch);
+            (false, [0u8; 32])
+        };
+        if needs_read {
+            shadow.refresh(list, start, view_len);
         }
+        let slot = &mut session.views.ephemeral_mru[mru_slot];
+        *slot = EphemeralMruEntry {
+            key,
+            checked_sg: cur_sg,
+            ready_recording: if needs_read { recording } else { 0 },
+            ready_epoch: if needs_read { write_epoch } else { 0 },
+            ready_wgen: 0,
+            kind: 3,
+            has_twin,
+            cbv_size: 0,
+            main_rec,
+            twin_rec,
+            shadow: Some(shadow),
+            address: start,
+            len: view_len,
+        };
+        EphemeralDirect::PlacedSrv
     }
 
     /// Ensures slot `index` reflects the record at `handle` without constructing
@@ -4120,6 +4391,43 @@ impl HostHeap {
         let _ = self.mirror(index, handle, for_draw);
     }
 
+    /// Batched [`HostHeap::mirror_ensure`] for `sync_heaps`: routes the ~90%
+    /// null-clearing transitions (`tag != VIEW_TAG`) through `make_null_into`
+    /// into `batch` so GPU-BAR `main_rec` and `twin_rec` flush contiguously via
+    /// AVX2 instead of interleaving unbatched 32B writes per slot.
+    #[inline]
+    pub(crate) fn mirror_ensure_batched(&self, index: u32, handle: u64, batch: &mut CopyBatch) {
+        if index < self.count {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag == VIEW_TAG
+                && quick_mirror()
+                && self
+                    .quick
+                    .get(index as usize)
+                    .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+                && super::is_view_live(i, generation)
+            {
+                return;
+            }
+            if tag != VIEW_TAG {
+                if self.made.get(index) == Some(0) {
+                    return;
+                }
+                let _held = self.made.lock(index);
+                if self.made.get(index).unwrap_or(0) != 0 {
+                    self.quick_is(index, 0);
+                    self.made.set(index, 0);
+                    self.make_null_into(index, batch, true);
+                    let _ = self.note_buffer(index, None, false);
+                }
+                return;
+            }
+        }
+        let _ = self.mirror(index, handle, false);
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -4143,8 +4451,19 @@ impl HostHeap {
             && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(amd) = self.amd_direct {
+                // SAFETY: `self.raw + index < total`, verified linear `amd.rec_base`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        amd.driver.null_raw_rec.as_ptr(),
+                        (amd.rec_base + (self.raw + index) as usize * 32) as *mut u8,
+                        32,
+                    );
+                }
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -4493,6 +4812,36 @@ impl HostHeap {
         } else {
             0
         };
+        if let Some(amd) = self.amd_direct
+            && gpu >> 48 == 0
+            && let Ok(bytes_u32) = u32::try_from(bytes)
+            && (cbv_size == 0 || amd.driver.cbv_flags.is_some())
+        {
+            if let Some((stride_hi, cbv_flags)) = (cbv_size > 0).then_some(amd.driver.cbv_flags).flatten() {
+                let main_rec = make_amd_buffer_rec(gpu | stride_hi, cbv_size / 16, cbv_flags);
+                // SAFETY: verified linear `amd.rec_base` and `index < count + dynamic`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        main_rec.as_ptr(),
+                        (amd.rec_base + index as usize * 32) as *mut u8,
+                        32,
+                    );
+                }
+                self.clear_sec_if_dirty(amd, index);
+            }
+            let twin_rec = make_amd_buffer_rec(gpu, bytes_u32, amd.driver.raw_srv_flags);
+            // SAFETY: verified linear `amd.rec_base` and `self.raw + index < total`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    twin_rec.as_ptr(),
+                    (amd.rec_base + (self.raw + index) as usize * 32) as *mut u8,
+                    32,
+                );
+            }
+            self.twin_made(index, true);
+            self.keep_ref(index, Some(buffer));
+            return true;
+        }
         // SAFETY: slots of our heaps; the ranges lie in the live buffer.
         unsafe {
             if cbv_size > 0 {
@@ -5721,7 +6070,7 @@ fn buffer_srv_in_views(
     at: u32,
     slot_of: &impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
     lv_amd: Option<(usize, usize, u32)>,
-) -> Option<(u32, bool, Kept, [Option<std::sync::Arc<crate::shadow::Shadow>>; 2])> {
+) -> Option<(u32, bool, Kept, [Option<std::sync::Arc<crate::shadow::Shadow>>; 2], Option<ReadTarget>)> {
     let mut desc = srv_desc(d);
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
@@ -5729,12 +6078,13 @@ fn buffer_srv_in_views(
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
+    let view_len = u64::from(own.NumElements) * unit;
     let kind = (
         own.StructureByteStride,
         own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
         desc.Format.0 as u32,
     );
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, view_len, kind);
     let mut parent = None;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         parent = Some(shadow);
@@ -5863,7 +6213,16 @@ fn buffer_srv_in_views(
     } else {
         null_buffer_view(twin_h);
     }
-    Some((at, twin_same, Some(shadow.buffer.clone()), [Some(shadow), parent]))
+    let rt = if view_len > 0 {
+        Some(ReadTarget::Buffer {
+            shadow: shadow.clone(),
+            address: start,
+            len: view_len,
+        })
+    } else {
+        Some(ReadTarget::None)
+    };
+    Some((at, twin_same, Some(shadow.buffer.clone()), [Some(shadow), parent], rt))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -8383,8 +8742,34 @@ impl CopyBatch {
         self.twin_len += 1;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn flush_amd_buf_avx2(rec_base: usize, entries: &[(u32, [u8; 32])]) {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+        for &(dst, ref rec) in entries {
+            // SAFETY: `rec_base` is 32-byte aligned, `dst * 32` preserves 32-byte alignment;
+            // non-temporal WC stores bypass L1d/L2 (keeping caches hot for MRU/ListViews)
+            // and are fenced once on `HostList::close()` / end of `sync_heaps`.
+            unsafe {
+                let v = _mm256_loadu_si256(rec.as_ptr().cast::<__m256i>());
+                _mm256_stream_si256((rec_base + dst as usize * 32) as *mut __m256i, v);
+            }
+        }
+    }
+
     #[inline]
     fn flush_amd_buf(rec_base: usize, entries: &[(u32, [u8; 32])]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if rec_base.is_multiple_of(32)
+                && *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+            {
+                // SAFETY: runtime verified AVX2 and 32-byte alignment of `rec_base`.
+                unsafe { Self::flush_amd_buf_avx2(rec_base, entries) };
+                return;
+            }
+        }
         for &(dst, ref rec) in entries {
             // SAFETY: `rec_base + dst * 32` is a verified 32-byte GPU-BAR slot.
             unsafe {
@@ -8656,6 +9041,45 @@ impl ListViewsSession<'_> {
 
 type TexContentKey = (usize, Option<[u32; 10]>, u32, u32, u32);
 
+const EPHEMERAL_MRU_SLOTS: usize = 4096;
+
+struct EphemeralMruEntry {
+    key: u64,
+    checked_sg: u64,
+    ready_recording: u64,
+    ready_epoch: u64,
+    ready_wgen: u64,
+    /// `0` = empty, `1` = in-place CBV, `2` = shadow CBV, `3` = placed raw/struct buffer SRV
+    kind: u8,
+    has_twin: bool,
+    cbv_size: u32,
+    main_rec: [u8; 32],
+    twin_rec: [u8; 32],
+    shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    address: u64,
+    len: u64,
+}
+
+impl EphemeralMruEntry {
+    const fn empty() -> Self {
+        Self {
+            key: 0,
+            checked_sg: 0,
+            ready_recording: 0,
+            ready_epoch: 0,
+            ready_wgen: 0,
+            kind: 0,
+            has_twin: false,
+            cbv_size: 0,
+            main_rec: [0u8; 32],
+            twin_rec: [0u8; 32],
+            shadow: None,
+            address: 0,
+            len: 0,
+        }
+    }
+}
+
 struct ListViews {
     recording: u64,
     shadow_gen: u64,
@@ -8673,6 +9097,8 @@ struct ListViews {
     start: usize,
     /// Startup-verified `(rec_base, sec_base, raw_srv_flags)` for direct AMD descriptor access.
     amd_direct: Option<(usize, usize, u32)>,
+    /// 512-slot L2 direct-mapped MRU for zero-COM, zero-HashMap ephemeral CBV & Placed buffer SRVs.
+    ephemeral_mru: Box<[EphemeralMruEntry; EPHEMERAL_MRU_SLOTS]>,
     fast: Box<[(u64, u32); 16384]>,
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     tex_content: std::collections::HashMap<TexContentKey, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -8741,6 +9167,20 @@ impl ListViews {
     #[inline]
     fn fast_slot(key: u64) -> usize {
         (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize
+    }
+
+    #[inline]
+    fn mru_slot(key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
+    }
+
+    fn clear_ephemeral_mru(&mut self) {
+        for e in self.ephemeral_mru.iter_mut() {
+            if e.kind != 0 {
+                e.kind = 0;
+                e.shadow = None;
+            }
+        }
     }
 
     #[inline]
@@ -8826,6 +9266,7 @@ impl ListViews {
         self.flush_stats();
         self.shadow_gen = cur_sg;
         self.drain_epoch = cur_drain;
+        self.clear_ephemeral_mru();
         // Slot 0 holds the permanent pre-made null CBV descriptor.
         self.next_slot = 1;
         self.next_ephemeral = Self::EPHEMERAL_BASE;
@@ -8900,6 +9341,13 @@ impl ListViews {
                 step,
                 start,
                 amd_direct,
+                ephemeral_mru: (0..EPHEMERAL_MRU_SLOTS)
+                    .map(|_| EphemeralMruEntry::empty())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+                    .try_into()
+                    .ok()
+                    .unwrap(),
                 fast: vec![(0, u32::MAX); 16384].into_boxed_slice().try_into().unwrap(),
                 index: Default::default(),
                 tex_content: Default::default(),
@@ -8970,16 +9418,28 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     });
 }
 
+/// Drops strong `Arc<Shadow>` refs held in this thread's `ephemeral_mru`
+/// before a `victory-list-*` worker parks so idle shadow eviction sees true refcounts.
+pub(crate) fn let_go_ephemeral_mru() {
+    LIST_VIEWS.with(|views| {
+        if let Some(views) = views.borrow_mut().as_mut() {
+            views.clear_ephemeral_mru();
+        }
+    });
+}
+
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
 }
 
-/// Result of direct GPU-BAR inline CBV synthesis ([`HostHeap::write_inline_cbv_direct`]).
-pub(crate) enum DirectCbv {
-    InPlace(u32),
-    Shadow(std::sync::Arc<crate::shadow::Shadow>, u32),
+/// Result of direct GPU-BAR ephemeral synthesis ([`HostHeap::write_ephemeral_direct`]).
+pub(crate) enum EphemeralDirect {
+    CbvInPlace(u32),
+    CbvShadow(std::sync::Arc<crate::shadow::Shadow>, u64, u32),
+    CbvShadowReady(u32),
+    PlacedSrv,
     Fallback,
 }
 

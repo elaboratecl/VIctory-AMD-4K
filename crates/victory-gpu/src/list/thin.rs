@@ -404,6 +404,7 @@ fn start() {
                                 drop(ready);
                                 crate::shadow::let_go_held();
                                 crate::resource::let_go_hosted_tls();
+                                crate::descriptor::host::let_go_ephemeral_mru();
                                 ready = held(&READY);
                                 if let Some(r) = ready.pop_front() {
                                     break r;
