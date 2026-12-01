@@ -1224,6 +1224,9 @@ pub(crate) struct HostTexture {
     flags: u32,
     desc_format: i32,
     desc_mips: u16,
+    /// Whether this resource was placed from a `crate::pool` heap block
+    /// (aliasing barriers are only legal on placed resources, never committed/reserved).
+    pub(crate) pooled: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1754,7 +1757,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _)| t)
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1786,9 +1793,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+        let (texture, pooled) = match texture {
+            Some(texture) => (Some(texture), false),
+            None => match host_texture(&r.desc.from_level(base), r.host.state, clear) {
+                Some((texture, pooled)) => (Some(texture), pooled),
+                None => (None, false),
+            },
         };
         let Some(texture) = texture else {
             // Only permanently mark `refused` when the GPU genuinely rejected
@@ -1819,6 +1829,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.pooled = pooled;
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -2791,6 +2802,7 @@ impl HostTexture {
             flags,
             desc_format,
             desc_mips,
+            pooled: false,
         }
     }
 
@@ -2823,6 +2835,7 @@ impl HostTexture {
             flags,
             desc_format,
             desc_mips,
+            pooled: false,
         }
     }
 }
@@ -2911,19 +2924,19 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     host_texture_as(desc, state, clear, false)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// tiles level by level (`crate::tiles`). Returns `(resource, pooled)`.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2980,7 +2993,8 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -2996,7 +3010,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3048,7 +3062,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made

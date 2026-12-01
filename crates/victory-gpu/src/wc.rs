@@ -10,7 +10,7 @@
 //! map lookup.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// Kinds of title memory, by what the title asked for.
@@ -68,6 +68,15 @@ fn no_back_min() -> usize {
     })
 }
 
+/// Whether write-combined sub-ranges inside mixed copies (such as the 47 MiB
+/// `0x2404` part of the 32-bit graphics heap inside a 147 MiB GPU read-write
+/// copy) are left on the card when [`no_back`] is on
+/// (`VICTORY_WC_SUBRANGE_NO_BACK`, on unless `0`).
+pub(crate) fn subrange_no_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_SUBRANGE_NO_BACK").is_none_or(|v| v != "0"))
+}
+
 /// Declared writes left to the card ([`skip_back`]) and small ones kept,
 /// in declared bytes (not bytes shaders changed); then refreshes that left
 /// such ranges out because the memory is not watched (what the CPU wrote
@@ -102,34 +111,167 @@ pub(crate) fn uncarded(bytes: u64) {
     SKIPPED[6].fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Whether shaders' writes to `[address, address + len)` stay on the card
-/// ([`no_back`]): the whole range lies in write-combined title memory and
-/// is not small, and its copy is in the card's memory (`carded`) and known
-/// to be write-watched (`watched`). Where the memory is not watched a
-/// refresh cannot tell what the CPU wrote, and would either put title
-/// memory's older bytes over the card's or never send the CPU's up; a copy
-/// in host memory holds what shaders wrote itself, and a refresh of a part
-/// the CPU wrote goes over it. Those are copied back as before.
-pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool) -> bool {
-    if !no_back() || len == 0 {
-        return false;
+/// Splits a shader-write declaration `[address, address + len)` into
+/// write-combined parts that stay on the card (`on_wc`) and the remaining
+/// parts that still need copy-back (`on_back`).
+///
+/// Whole-range write-combined declarations leave the whole range on the card;
+/// when [`subrange_no_back`] is on, mixed copies (e.g. a 147 MiB copy spanning
+/// a 47 MiB `0x2404` WC region and a 100 MiB `0x2004` cached region) leave the
+/// qualifying WC sub-ranges (`>= no_back_min()`) on the card and emit only the
+/// non-WC gaps to `on_back`, without hot-path heap allocations.
+pub(crate) fn split_for_back(
+    address: usize,
+    len: usize,
+    carded: bool,
+    watched: bool,
+    on_wc: impl FnMut(usize, usize),
+    on_back: impl FnMut(usize, usize),
+) {
+    split_for_back_inner(
+        address,
+        len,
+        carded,
+        watched,
+        no_back(),
+        subrange_no_back(),
+        no_back_min(),
+        on_wc,
+        on_back,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_for_back_inner(
+    address: usize,
+    len: usize,
+    carded: bool,
+    watched: bool,
+    enabled: bool,
+    subrange: bool,
+    min_bytes: usize,
+    mut on_wc: impl FnMut(usize, usize),
+    mut on_back: impl FnMut(usize, usize),
+) {
+    if !enabled || len == 0 || !ANY_WC.load(Ordering::Relaxed) {
+        if len != 0 {
+            on_back(address, len);
+        }
+        return;
     }
-    let wc = kind(address) == Kind::WriteCombined && kind(address + len - 1) == Kind::WriteCombined;
-    if !wc {
-        return false;
+    let end = address.saturating_add(len);
+    if address >= end {
+        return;
     }
-    if len < no_back_min() {
-        SKIPPED[2].fetch_add(1, Ordering::Relaxed);
-        SKIPPED[3].fetch_add(len as u64, Ordering::Relaxed);
-        return false;
+    // Collect qualifying WC intervals clipped to `[address, end)` in one read
+    // lock, merging adjacent WC intervals so split placeholders join cleanly.
+    let mut inline = [(0usize, 0usize); 8];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<(usize, usize)> = Vec::new();
+    let whole_wc_any_size = {
+        let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+        let first = map
+            .range(..address)
+            .next_back()
+            .filter(|(_, (e, _))| *e > address);
+        let mut covered_to = address;
+        for (&s, &(e, k)) in first.into_iter().chain(map.range(address..end)) {
+            if k != Kind::WriteCombined {
+                continue;
+            }
+            let cs = s.max(address);
+            let ce = e.min(end);
+            if cs >= ce {
+                continue;
+            }
+            if cs <= covered_to {
+                covered_to = covered_to.max(ce);
+            }
+            // In sub-range mode require the registered WC region to be at least
+            // `min_bytes` so tiny WC allocations are never skipped.
+            if e - s < min_bytes && (cs > address || ce < end) {
+                continue;
+            }
+            let last_mut = if !overflow.is_empty() {
+                overflow.last_mut()
+            } else if inline_len > 0 {
+                Some(&mut inline[inline_len - 1])
+            } else {
+                None
+            };
+            if let Some(prev) = last_mut
+                && cs <= prev.1
+            {
+                prev.1 = prev.1.max(ce);
+            } else if overflow.is_empty() && inline_len < inline.len() {
+                inline[inline_len] = (cs, ce);
+                inline_len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&inline[..inline_len]);
+                }
+                overflow.push((cs, ce));
+            }
+        }
+        covered_to >= end
+    };
+
+    if len < min_bytes {
+        if whole_wc_any_size {
+            SKIPPED[2].fetch_add(1, Ordering::Relaxed);
+            SKIPPED[3].fetch_add(len as u64, Ordering::Relaxed);
+        }
+        on_back(address, len);
+        return;
     }
+
+    let wc_slice: &[(usize, usize)] = if !overflow.is_empty() {
+        &overflow
+    } else {
+        &inline[..inline_len]
+    };
+
     if !carded || !watched {
-        SKIPPED[if carded { 7 } else { 8 }].fetch_add(len as u64, Ordering::Relaxed);
-        return false;
+        if whole_wc_any_size {
+            SKIPPED[if carded { 7 } else { 8 }].fetch_add(len as u64, Ordering::Relaxed);
+        }
+        on_back(address, len);
+        return;
     }
-    SKIPPED[0].fetch_add(1, Ordering::Relaxed);
-    SKIPPED[1].fetch_add(len as u64, Ordering::Relaxed);
-    true
+
+    if wc_slice.is_empty() {
+        on_back(address, len);
+        return;
+    }
+
+    if !subrange {
+        if whole_wc_any_size {
+            SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+            SKIPPED[1].fetch_add(len as u64, Ordering::Relaxed);
+            on_wc(address, len);
+        } else {
+            on_back(address, len);
+        }
+        return;
+    }
+
+    let mut cursor = address;
+    for &(wf, wt) in wc_slice {
+        // Keep sub-range clips below `min_bytes` unless the whole declaration is WC.
+        if !whole_wc_any_size && wt - wf < min_bytes {
+            continue;
+        }
+        if wf > cursor {
+            on_back(cursor, wf - cursor);
+        }
+        SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+        SKIPPED[1].fetch_add((wt - wf) as u64, Ordering::Relaxed);
+        on_wc(wf, wt - wf);
+        cursor = cursor.max(wt);
+    }
+    if cursor < end {
+        on_back(cursor, end - cursor);
+    }
 }
 
 /// A set of disjoint `[start, end)` ranges, joined where they touch.
@@ -217,19 +359,37 @@ fn kind_of_protection(protect: u32) -> Kind {
     }
 }
 
+/// Whether any `Kind::WriteCombined` entry has been recorded in [`ranges`].
+static ANY_WC: AtomicBool = AtomicBool::new(false);
+
 /// The title asked for `[at, at + len)` with the console's `protect`
 /// (reserved, committed or allocated): the newest word on that range.
 pub fn title_memory_protection(at: usize, len: usize, protect: u32) {
     if !on() || at == 0 || len == 0 {
         return;
     }
-    insert(&mut ranges().write().unwrap_or_else(|e| e.into_inner()), at, at.saturating_add(len), kind_of_protection(protect));
+    let kind = kind_of_protection(protect);
+    insert(&mut ranges().write().unwrap_or_else(|e| e.into_inner()), at, at.saturating_add(len), kind);
+    if kind == Kind::WriteCombined {
+        ANY_WC.store(true, Ordering::Relaxed);
+    }
 }
 
-/// Puts `[from, to)` as `kind`, cutting what it overlaps.
-fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind: Kind) {
-    // A range that starts before `from` and reaches into it keeps its head
-    // (and its tail past `to`, if it reaches past).
+/// Forgets any recorded memory protection overlapping `[at, at + len)` when
+/// title virtual memory is freed or decommitted so stale write-combined marks
+/// never outlive their allocation.
+pub(crate) fn forget(at: usize, len: usize) {
+    if !on() || at == 0 || len == 0 {
+        return;
+    }
+    remove(&mut ranges().write().unwrap_or_else(|e| e.into_inner()), at, at.saturating_add(len));
+}
+
+/// Removes `[from, to)` from `map`, trimming overlapping ranges.
+fn remove(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
     if let Some((&start, &(end, k))) = map.range(..from).next_back()
         && end > from
     {
@@ -238,7 +398,6 @@ fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind
             map.insert(to, (end, k));
         }
     }
-    // Ranges that start inside go; the last may keep its tail.
     let inside: Vec<usize> = map.range(from..to).map(|(&s, _)| s).collect();
     for start in inside {
         if let Some((end, k)) = map.remove(&start)
@@ -247,6 +406,11 @@ fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind
             map.insert(to, (end, k));
         }
     }
+}
+
+/// Puts `[from, to)` as `kind`, cutting what it overlaps.
+fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind: Kind) {
+    remove(map, from, to);
     map.insert(from, (to, kind));
 }
 
@@ -387,5 +551,95 @@ mod tests {
         assert_eq!(kind_of_protection(0x2404), Kind::WriteCombined);
         assert_eq!(kind_of_protection(0x2204), Kind::Uncached);
         assert_eq!(kind_of_protection(0x22004), Kind::Cached);
+    }
+
+    #[test]
+    fn split_for_back_excludes_wc_subranges_inside_mixed_copy_and_forgets_on_free() {
+        let base = 0x7c00_0000_0000usize;
+        let mib = 1024 * 1024;
+        // Model the 5-part 185 MiB 32-bit graphics heap:
+        // [0..10M)   0x1004 Cached
+        // [10..11M)  0x1404 WC
+        // [11..38M)  0x8404 WC
+        // [38..85M)  0x2404 WC
+        // [85..185M) 0x2004 Cached
+        {
+            let mut map = ranges().write().unwrap_or_else(|e| e.into_inner());
+            insert(&mut map, base, base + 10 * mib, Kind::Cached);
+            insert(&mut map, base + 10 * mib, base + 11 * mib, Kind::WriteCombined);
+            insert(&mut map, base + 11 * mib, base + 38 * mib, Kind::WriteCombined);
+            insert(&mut map, base + 38 * mib, base + 85 * mib, Kind::WriteCombined);
+            insert(&mut map, base + 85 * mib, base + 185 * mib, Kind::Cached);
+        }
+        ANY_WC.store(true, Ordering::Relaxed);
+
+        let mut wc_parts = Vec::new();
+        let mut back_parts = Vec::new();
+        // 147 MiB mixed GPU-RW copy spanning 47 MiB 0x2404 WC + 100 MiB 0x2004 Cached.
+        split_for_back_inner(
+            base + 38 * mib,
+            147 * mib,
+            true,
+            true,
+            true,
+            true,
+            64 << 10,
+            |a, l| wc_parts.push((a, l)),
+            |a, l| back_parts.push((a, l)),
+        );
+        assert_eq!(wc_parts, vec![(base + 38 * mib, 47 * mib)]);
+        assert_eq!(back_parts, vec![(base + 85 * mib, 100 * mib)]);
+
+        // With sub-range mode disabled, the mixed copy falls back whole.
+        wc_parts.clear();
+        back_parts.clear();
+        split_for_back_inner(
+            base + 38 * mib,
+            147 * mib,
+            true,
+            true,
+            true,
+            false,
+            64 << 10,
+            |a, l| wc_parts.push((a, l)),
+            |a, l| back_parts.push((a, l)),
+        );
+        assert!(wc_parts.is_empty());
+        assert_eq!(back_parts, vec![(base + 38 * mib, 147 * mib)]);
+
+        // Small (< 64 KiB) targeted write inside the 47 MiB WC part is still copied back.
+        wc_parts.clear();
+        back_parts.clear();
+        split_for_back_inner(
+            base + 40 * mib,
+            4096,
+            true,
+            true,
+            true,
+            true,
+            64 << 10,
+            |a, l| wc_parts.push((a, l)),
+            |a, l| back_parts.push((a, l)),
+        );
+        assert!(wc_parts.is_empty());
+        assert_eq!(back_parts, vec![(base + 40 * mib, 4096)]);
+
+        // Forgetting the allocation clears the stale WC entries.
+        remove(&mut ranges().write().unwrap_or_else(|e| e.into_inner()), base, base + 185 * mib);
+        wc_parts.clear();
+        back_parts.clear();
+        split_for_back_inner(
+            base + 38 * mib,
+            147 * mib,
+            true,
+            true,
+            true,
+            true,
+            64 << 10,
+            |a, l| wc_parts.push((a, l)),
+            |a, l| back_parts.push((a, l)),
+        );
+        assert!(wc_parts.is_empty());
+        assert_eq!(back_parts, vec![(base + 38 * mib, 147 * mib)]);
     }
 }

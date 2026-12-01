@@ -853,7 +853,12 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    let mem = host().and_then(|h| h.video_memory());
+    let mem = host().and_then(|h| {
+        if let Some(adapter) = &h.adapter {
+            reserve_local_vram(adapter);
+        }
+        h.video_memory()
+    });
     let shared_pressure = mem.is_some_and(|[_, _, s_budget, s_used]| {
         s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70
     });
@@ -1559,34 +1564,37 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
-            let name = String::from_utf16_lossy(&desc.Description);
-            let adapter_name = name.trim_end_matches('\0');
-            tracing::info!(
-                adapter = adapter_name,
-                vendor = format_args!("{:#06x}", desc.VendorId),
-                device = format_args!("{:#06x}", desc.DeviceId),
-                vram_mb = desc.DedicatedVideoMemory >> 20,
-                "host D3D12 adapter"
-            );
-            if desc.VendorId != 0x1002 {
-                tracing::warn!(
+        if let Some(adapter) = adapter.as_ref() {
+            if let Ok(desc) = adapter.GetDesc1() {
+                let name = String::from_utf16_lossy(&desc.Description);
+                let adapter_name = name.trim_end_matches('\0');
+                tracing::info!(
                     adapter = adapter_name,
                     vendor = format_args!("{:#06x}", desc.VendorId),
-                    "non-AMD GPU detected: VIctory AMD is built for AMD RDNA GPUs; \
-                     NVIDIA/Intel adapters may experience black screens or pre-scene crashes"
+                    device = format_args!("{:#06x}", desc.DeviceId),
+                    vram_mb = desc.DedicatedVideoMemory >> 20,
+                    "host D3D12 adapter"
                 );
-            }
-            if let Some(commit_bytes) = available_commit_bytes() {
-                let commit_gib = commit_bytes >> 30;
-                if commit_gib < 12 {
+                if desc.VendorId != 0x1002 {
                     tracing::warn!(
-                        available_commit_mib = commit_bytes >> 20,
-                        "low Windows commit headroom (< 12 GiB): configure a 24-32 GiB NVMe pagefile \
-                         to prevent OOM crashes during initial world streaming"
+                        adapter = adapter_name,
+                        vendor = format_args!("{:#06x}", desc.VendorId),
+                        "non-AMD GPU detected: VIctory AMD is built for AMD RDNA GPUs; \
+                         NVIDIA/Intel adapters may experience black screens or pre-scene crashes"
                     );
                 }
+                if let Some(commit_bytes) = available_commit_bytes() {
+                    let commit_gib = commit_bytes >> 30;
+                    if commit_gib < 12 {
+                        tracing::warn!(
+                            available_commit_mib = commit_bytes >> 20,
+                            "low Windows commit headroom (< 12 GiB): configure a 24-32 GiB NVMe pagefile \
+                             to prevent OOM crashes during initial world streaming"
+                        );
+                    }
+                }
             }
+            reserve_local_vram(adapter);
         }
         tracing::info!("host D3D12 device ready");
         // Said once here rather than only as one refusal per pipeline
@@ -7165,15 +7173,20 @@ impl Host {
             let _p2_dec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_DECLARE);
             let mut picked = crate::picked::declare(runs);
             // Into write-combined title memory: the card keeps it
-            // (`VICTORY_WC_NO_BACK`), as with `HostList::defer_gpu_write`.
-            if crate::wc::no_back() {
-                picked.written.retain(|(shadow, at, len)| {
-                    let keep = !crate::wc::skip_back(*at, *len, shadow.carded(), shadow.watched_known());
-                    if !keep {
-                        shadow.card_owns(*at, *len);
-                    }
-                    keep
-                });
+            // (`VICTORY_WC_NO_BACK` / `VICTORY_WC_SUBRANGE_NO_BACK`), as with `HostList::defer_gpu_write`.
+            if crate::wc::no_back() && !picked.written.is_empty() {
+                let prev = std::mem::take(&mut picked.written);
+                picked.written.reserve(prev.len());
+                for (shadow, at, len) in prev {
+                    crate::wc::split_for_back(
+                        at,
+                        len,
+                        shadow.carded(),
+                        shadow.watched_known(),
+                        |wc_at, wc_len| shadow.card_owns(wc_at, wc_len),
+                        |back_at, back_len| picked.written.push((shadow.clone(), back_at, back_len)),
+                    );
+                }
             }
             for (shadow, at, len) in &picked.written {
                 shadow.writing(*at, *len);
@@ -8378,8 +8391,8 @@ impl HostList {
         let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
-        let mut copying: Option<std::collections::HashMap<usize, u32>> =
-            (!syncs.is_empty() || !uploads.is_empty()).then(std::collections::HashMap::new);
+        let mut copying: Option<ByCopy<u32>> =
+            (!syncs.is_empty() || !uploads.is_empty()).then(ByCopy::default);
         for (depth, twin, colour) in &syncs {
             let (from, to) = if *colour {
                 (depth, &twin.colour)
@@ -8413,7 +8426,9 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            // Committed/reserved fallbacks are not placed resources and must never
+            // receive an aliasing barrier (D3D12 rejects them with E_INVALIDARG).
+            if *first_upload && copy.pooled {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -8724,16 +8739,21 @@ impl HostList {
     ) {
         self.changed_something();
         // Into write-combined title memory: the card keeps it, nothing is
-        // declared (`VICTORY_WC_NO_BACK`).
-        if crate::wc::skip_back(address, len, shadow.carded(), shadow.watched_known()) {
-            shadow.card_owns(address, len);
-            return;
-        }
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
-        }
+        // declared (`VICTORY_WC_NO_BACK` / `VICTORY_WC_SUBRANGE_NO_BACK`).
+        crate::wc::split_for_back(
+            address,
+            len,
+            shadow.carded(),
+            shadow.watched_known(),
+            |wc_at, wc_len| shadow.card_owns(wc_at, wc_len),
+            |back_at, back_len| {
+                let mut deferred = self.deferred();
+                let key = (std::sync::Arc::as_ptr(shadow) as usize, back_at, back_len);
+                if deferred.gpu_written.insert(key) || !declare_once() {
+                    deferred.copies.push(Step::GpuWrite(shadow.clone(), back_at, back_len));
+                }
+            },
+        );
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -12113,7 +12133,7 @@ impl Host {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
             when,
             own[0] >> 20,
             own[1] >> 20,
@@ -13619,6 +13639,85 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
                 }
             });
         });
+    }
+
+    #[test]
+    fn vram_reservation_target_updates_when_needed() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(super::vram_reservation_target(0, 0), None);
+        assert_eq!(super::vram_reservation_target(8000 * MB, 0), Some(8000 * MB));
+        // Within 64 MiB and not exceeding available: no redundant call.
+        assert_eq!(super::vram_reservation_target(8000 * MB, 7960 * MB), None);
+        // Exceeds available: shrink down to available.
+        assert_eq!(super::vram_reservation_target(7500 * MB, 8000 * MB), Some(7500 * MB));
+        // Grew by >= 64 MiB: grow reservation.
+        assert_eq!(super::vram_reservation_target(8200 * MB, 8000 * MB), Some(8200 * MB));
+    }
+}
+
+/// Whether this process reserves the local video memory Windows offers
+/// (`VICTORY_VRAM_RESERVE`, on unless `0`). Calling
+/// `IDXGIAdapter3::SetVideoMemoryReservation` tells WDDM VidMM our minimum
+/// working set so background apps cannot trim our budget below it and idle
+/// background allocations are demoted out of VRAM first.
+fn vram_reserve_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_RESERVE").is_none_or(|v| v != "0"))
+}
+
+/// Target local VRAM reservation in bytes, or `None` when the current
+/// reservation is already close enough to `available` (within 64 MiB and not
+/// above it).
+fn vram_reservation_target(available: u64, current: u64) -> Option<u64> {
+    if available == 0 {
+        return None;
+    }
+    if current == 0 || current > available || available.abs_diff(current) >= (64 << 20) {
+        Some(available)
+    } else {
+        None
+    }
+}
+
+/// Reserves up to `AvailableForReservation` on the local VRAM segment
+/// (`VICTORY_VRAM_RESERVE`, on by default). Safe to call at startup and on
+/// periodic sweep ticks.
+fn reserve_local_vram(adapter: &IDXGIAdapter3) -> Option<u64> {
+    if !vram_reserve_on() {
+        return None;
+    }
+    static RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain query on a live adapter.
+    unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    let want = match vram_reservation_target(info.AvailableForReservation, info.CurrentReservation) {
+        Some(w) => w,
+        None => return Some(info.CurrentReservation),
+    };
+    // SAFETY: `want <= info.AvailableForReservation` on a live adapter.
+    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
+        Ok(()) => {
+            let prev = RESERVED.swap(want, Ordering::Relaxed);
+            if prev == 0 || prev.abs_diff(want) >= (256 << 20) {
+                tracing::info!(
+                    reserved_mb = want >> 20,
+                    budget_mb = info.Budget >> 20,
+                    "reserved local video memory (VICTORY_VRAM_RESERVE)"
+                );
+            }
+            Some(want)
+        }
+        Err(e) => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| {
+                tracing::warn!(
+                    error = %e,
+                    want_mb = want >> 20,
+                    "could not reserve local video memory (VICTORY_VRAM_RESERVE)"
+                );
+            });
+            None
+        }
     }
 }
 

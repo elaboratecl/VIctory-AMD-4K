@@ -177,6 +177,12 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            // Record the sub-range's console protection (e.g. the 32-bit
+            // graphics heap's 0x1004/0x1404/0x8404/0x2404/0x2004 parts)
+            // before returning so write-combined tracking sees it.
+            if !base.is_null() {
+                note_protection(asked, kind, flags, base as usize, size);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;

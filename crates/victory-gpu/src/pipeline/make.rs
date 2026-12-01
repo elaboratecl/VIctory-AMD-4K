@@ -48,6 +48,12 @@ pub(crate) struct Pending {
     /// the character head blend-shape map (`61e54e90adccaf6a`) permanently lose
     /// their output for the session if dropped on first bind.
     compute: bool,
+    /// Cumulative microseconds waited on this compute pipeline across frames
+    /// ([`compute_each`]).
+    waited_us: AtomicU64,
+    /// Last frame whose wait was accounted in `waited_us`, plus one: multiple
+    /// recording threads waiting in the same frame only count once.
+    counted_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -89,6 +95,8 @@ impl Pending {
             key: digest.to_hex()[..32].to_owned(),
             key_bytes,
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
+            counted_frame: AtomicU64::new(0),
         }
     }
 
@@ -426,6 +434,28 @@ fn compute_budget() -> Duration {
     })
 }
 
+/// The most a non-critical compute pipeline is waited for across all frames
+/// (`VICTORY_COMPUTE_WAIT_EACH_MS`; 10 s default, 0 = no limit). Prevents a
+/// compute shader that the driver compiler never finishes from stalling every
+/// subsequent frame indefinitely.
+fn compute_each() -> Option<Duration> {
+    static EACH: OnceLock<Option<Duration>> = OnceLock::new();
+    *EACH.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_EACH_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10_000);
+        (millis != 0).then(|| Duration::from_millis(millis))
+    })
+}
+
+fn pipeline_left(each: Option<Duration>, waited: Duration) -> Duration {
+    match each {
+        Some(limit) => limit.saturating_sub(waited),
+        None => Duration::MAX,
+    }
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero() || !compute_budget().is_zero()
@@ -551,6 +581,15 @@ fn wait(p: &Pending, frame: u64) {
     } else {
         (0usize, wait_budget(), shared_budget())
     };
+    let own_left = if compute && !critical_compute {
+        let left = pipeline_left(compute_each(), Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+        if left.is_zero() {
+            return;
+        }
+        left
+    } else {
+        Duration::MAX
+    };
     if budget.is_zero() {
         return;
     }
@@ -563,7 +602,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(own_left);
         if shared {
             spent.1 += left;
         }
@@ -588,6 +627,12 @@ fn wait(p: &Pending, frame: u64) {
     WAITERS.fetch_sub(1, Ordering::AcqRel);
     let waited = started.elapsed().min(left);
     waiting.end();
+    if compute && !critical_compute {
+        // Count once per frame, not once per thread waiting in parallel.
+        if p.counted_frame.swap(frame.wrapping_add(1), Ordering::Relaxed) != frame.wrapping_add(1) {
+            p.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -981,5 +1026,23 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn compute_pipeline_stops_waiting_past_its_own_cumulative_limit() {
+        let Some(each) = compute_each() else { return };
+        let mut p = Pending::new(Vec::new(), None);
+        p.compute = true;
+        // Leave 20 ms of its own limit remaining; waiting on a late frame
+        // should spend only ~20 ms and subsequent frames must return immediately.
+        p.waited_us.store(each.saturating_sub(Duration::from_millis(20)).as_micros() as u64, Ordering::Relaxed);
+        let started = Instant::now();
+        wait(&p, u64::MAX - 199);
+        assert!(started.elapsed() < Duration::from_millis(200), "exceeded own limit: {:?}", started.elapsed());
+        for frame in [u64::MAX - 198, u64::MAX - 197] {
+            let started = Instant::now();
+            wait(&p, frame);
+            assert!(started.elapsed() < Duration::from_millis(10), "waited again in frame {frame}");
+        }
     }
 }
