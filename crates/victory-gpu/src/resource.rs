@@ -1518,6 +1518,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         r.host.used.store(0, Relaxed);
         r.host.pool_block.store(u32::MAX, Relaxed);
+        RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1722,6 +1723,74 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
+static RESOURCE_EVICT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+const HOSTED_TLS_SLOTS: usize = 256;
+
+#[cfg(windows)]
+struct HostedTlsCache {
+    epoch: u64,
+    entries: [(usize, Option<std::sync::Arc<HostTexture>>); HOSTED_TLS_SLOTS],
+}
+
+#[cfg(windows)]
+impl HostedTlsCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            entries: [const { (0, None) }; HOSTED_TLS_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn slot(addr: usize) -> usize {
+        ((addr >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+    }
+
+    fn clear(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        for entry in &mut self.entries {
+            if entry.0 != 0 {
+                entry.0 = 0;
+                entry.1 = None;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static HOSTED_TLS: std::cell::RefCell<HostedTlsCache> = const { std::cell::RefCell::new(HostedTlsCache::new()) };
+}
+
+/// Drops strong TLS `Arc<HostTexture>` references held by a translating worker
+/// thread before it parks so idle texture sweeps see accurate `strong_count`.
+#[cfg(windows)]
+pub(crate) fn let_go_hosted_tls() {
+    let cur = RESOURCE_EVICT_GEN.load(std::sync::atomic::Ordering::Acquire);
+    HOSTED_TLS.with(|c| c.borrow_mut().clear(cur));
+}
+
+#[cfg(windows)]
+#[inline]
+fn hosted_tls_put(this: This, copy: &std::sync::Arc<HostTexture>) {
+    if !crate::list::thin::translating() {
+        return;
+    }
+    let cur = RESOURCE_EVICT_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let addr = this as usize;
+    let slot = HostedTlsCache::slot(addr);
+    HOSTED_TLS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.epoch != cur {
+            c.clear(cur);
+        }
+        c.entries[slot] = (addr, Some(copy.clone()));
+    });
+}
+
+#[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
@@ -1738,6 +1807,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             if r.host.used.load(Relaxed) != now {
                 r.host.used.store(now, Relaxed);
             }
+            hosted_tls_put(this, &existing.0);
             return Some(existing.clone());
         }
         if !make || r.host.refused.load(Relaxed) {
@@ -2531,6 +2601,7 @@ pub(crate) fn let_go_idle() {
                                 r.host.wanted.store(u32::MAX, Relaxed);
                                 r.host.used.store(0, Relaxed);
                                 r.host.pool_block.store(u32::MAX, Relaxed);
+                                RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 made.take()
                             } else {
                                 None
@@ -2624,6 +2695,7 @@ pub(crate) fn let_go_idle() {
                                 r.host.wanted.store(u32::MAX, Relaxed);
                                 r.host.used.store(0, Relaxed);
                                 r.host.pool_block.store(u32::MAX, Relaxed);
+                                RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 made.take()
                             } else {
                                 None
@@ -2936,6 +3008,32 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
+    if crate::list::thin::translating() {
+        let cur = RESOURCE_EVICT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let addr = this as usize;
+        let slot = HostedTlsCache::slot(addr);
+        let ptr = HOSTED_TLS.with(|c| {
+            let c = c.borrow();
+            if c.epoch == cur && c.entries[slot].0 == addr {
+                c.entries[slot]
+                    .1
+                    .as_ref()
+                    .map(|h| std::ptr::from_ref(&h.texture))
+            } else {
+                None
+            }
+        });
+        if let Some(ptr) = ptr {
+            let r = resource(this);
+            let now = crate::host::moment();
+            if r.host.used.load(std::sync::atomic::Ordering::Relaxed) != now {
+                r.host.used.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: same invariant as below — `RESOURCE_EVICT_GEN` did not
+            // change and `r.host.used` was stamped.
+            return Some(unsafe { &*ptr });
+        }
+    }
     let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
@@ -2959,6 +3057,27 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
+    if crate::list::thin::translating() {
+        let cur = RESOURCE_EVICT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let addr = this as usize;
+        let slot = HostedTlsCache::slot(addr);
+        let hit = HOSTED_TLS.with(|c| {
+            let c = c.borrow();
+            if c.epoch == cur && c.entries[slot].0 == addr {
+                c.entries[slot].1.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(copy) = hit {
+            let r = resource(this);
+            let now = crate::host::moment();
+            if r.host.used.load(std::sync::atomic::Ordering::Relaxed) != now {
+                r.host.used.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Some(copy);
+        }
+    }
     hosted(this, true).map(|made| made.0)
 }
 
@@ -2967,6 +3086,27 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
+    }
+    if crate::list::thin::translating() {
+        let cur = RESOURCE_EVICT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let addr = this as usize;
+        let slot = HostedTlsCache::slot(addr);
+        let hit = HOSTED_TLS.with(|c| {
+            let c = c.borrow();
+            if c.epoch == cur && c.entries[slot].0 == addr {
+                c.entries[slot].1.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(copy) = hit {
+            let r = resource(this);
+            let now = crate::host::moment();
+            if r.host.used.load(std::sync::atomic::Ordering::Relaxed) != now {
+                r.host.used.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Some(copy);
+        }
     }
     hosted(this, false).map(|made| made.0)
 }
@@ -3304,6 +3444,7 @@ impl Drop for Resource {
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
+            RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             crate::texlate::gone(address);

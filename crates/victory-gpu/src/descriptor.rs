@@ -96,7 +96,7 @@ impl Heap {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                    h.mirror_ensure(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
             })
@@ -153,7 +153,7 @@ fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle);
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror(index, handle, false);
+            host.mirror_ensure(index, handle, false);
         }
         return;
     }
@@ -163,7 +163,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_ensure(index, handle, false);
             }
         }
     }
@@ -425,7 +425,7 @@ pub(crate) fn sync_heaps() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+                    host.mirror_ensure(index, start + u64::from(index) * step, false);
                 }
             }
         });
@@ -635,7 +635,7 @@ pub(crate) fn sync_heaps() {
             let _p2_mir = crate::phase2_prof::span(crate::phase2_prof::t::HS_MIRROR);
             crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
                 for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                    host.mirror(index, start + u64::from(index) * step, false);
+                    host.mirror_ensure(index, start + u64::from(index) * step, false);
                 }
             });
         }
@@ -1889,7 +1889,7 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                host.mirror_ensure(index, handle, true);
             }
         }
     }

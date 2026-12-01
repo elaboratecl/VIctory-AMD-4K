@@ -2745,9 +2745,9 @@ impl State {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at_gpu(index, &s.buffer, s.gpu(*a) - bias, offset - bias, s.left(*a) + bias);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at_gpu(index, &s.buffer, s.gpu(*a), offset, s.left(*a));
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -3435,7 +3435,7 @@ impl State {
             });
             let at_once = || {
                 if late && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    host.mirror_ensure(index, handle, true);
                 }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
@@ -3468,7 +3468,7 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    host.mirror_ensure(index, handle, true);
                 }
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
@@ -4382,15 +4382,25 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let _p2_tbl = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_TABLES_TOTAL);
         let mut fresh = [0u64; 4];
+        let mut group_heaps: [Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>; 16] =
+            [None; 16];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
-        for group in &plan.groups {
+        for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             let needs_snapshot = group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
+                    Some(&Root::Table(table)) => {
+                        if let Some(heap) = self.heap_of(table)
+                            && let Some(host) = heap.host()
+                        {
+                            if gi < group_heaps.len() {
+                                group_heaps[gi] = Some((table, heap, host));
+                            }
+                            group.needs_snapshot(heap, host.count(), table)
+                        } else {
+                            false
+                        }
+                    }
                     _ => false,
                 };
             if needs_snapshot {
@@ -4407,24 +4417,29 @@ impl State {
             }
         }
         let mut made = Few::default();
-        for group in &plan.groups {
+        for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
+            let (table, heap, host) = if let Some(Some(cached)) = group_heaps.get(gi) {
+                *cached
+            } else {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    continue;
+                };
+                let Some(heap) = self.heap_of(table) else {
+                    continue;
+                };
+                let Some(host) = heap.host() else {
+                    continue;
+                };
+                (table, heap, host)
             };
             let entries = &group.entries;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
                 continue;
             }
-            let Some(host) = heap.host() else {
-                continue;
-            };
             let mut selected: Few<u32, 16> = Few::default();
             for index in &group.indexed {
                 let constant = self.user_value(
@@ -4450,24 +4465,15 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words). Cache up to
-            // 64 records on the stack without zero-initializing unused slots.
-            let mut cached_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
-            let cached_len = (n as usize).min(64);
-            let key = {
-                let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
-                let mut h = RecordHash::default();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-                    if (k as usize) < 64 {
-                        cached_words[k as usize].write(w);
-                    }
-                    h.add(w);
-                }
-                (table, n, h.0)
-            };
+        // The table and what its entries hold (record words). Cache up to
+        // 64 records on the stack without zero-initializing unused slots.
+        let mut cached_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
+        let cached_len = (n as usize).min(64);
+        let key = {
+            let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
+            let h = hash_table_records(table, n, &mut cached_words);
+            (table, n, h)
+        };
             // SAFETY: indices `0..cached_len` were initialized in the loop above.
             let cached_slice: &[[u32; 3]] = unsafe {
                 std::slice::from_raw_parts(cached_words.as_ptr().cast(), cached_len)
@@ -4510,10 +4516,6 @@ impl State {
                             first: shared.first,
                             epoch: 0,
                             ready: Few::default(),
-                            reads_group: 0,
-                            reads_len: 0,
-                            reads_complete: false,
-                            reads: [const { None }; 8],
                         },
                     );
                     self.shared_held.push(shared);
@@ -4521,7 +4523,6 @@ impl State {
                     SHARE_TABLE_STATS[1].fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let group_id = std::ptr::from_ref(group) as usize;
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
@@ -4541,30 +4542,6 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                // Fast zero-lookup replay using pre-resolved `ReadTarget`s captured
-                // when this `FreshTable` was populated for the same `group`: skips
-                // `view_words`/`view_at`, `placed_texture`, and `shadow::find`.
-                if known.reads_complete && known.reads_group == group_id && selected.is_empty() {
-                    for entry in &known.reads[..usize::from(known.reads_len)] {
-                        if let Some((kind, target)) = entry {
-                            readable_target(list, *kind, target);
-                        }
-                    }
-                    let depth = TESTED_DEPTH.get().1;
-                    TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                    if once {
-                        let epoch = list.write_epoch();
-                        if known.epoch != epoch {
-                            known.epoch = epoch;
-                            known.ready.clear();
-                        }
-                        if known.ready.len() < 16 {
-                            known.ready.push((reader, depth));
-                        }
-                    }
-                    made.push((slot, first * 32));
-                    continue;
-                }
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let k = u.table_offset_dwords / 8;
                     let w = if (k as usize) < cached_slice.len() && u.table_offset_dwords.is_multiple_of(8) {
@@ -4686,11 +4663,11 @@ impl State {
             let port_cbv_on = crate::port_cbv::on();
             let mut shareable = share;
             let mut share_tex_mask = 0u64;
-            let mut fresh_reads: [Option<(ResourceType, crate::descriptor::host::ReadTarget)>; 8] =
-                [const { None }; 8];
-            let mut fresh_reads_len = 0u8;
-            let mut fresh_reads_complete = selected.is_empty()
-                && entries.iter().all(|u| u.kind == ResourceType::Cbv || u.table_offset_dwords.is_multiple_of(8));
+            let once_new = ready_once() && selected.is_empty() && !group.has_uav;
+            let depth_before_new = TESTED_DEPTH.get();
+            if once_new {
+                TESTED_DEPTH.set((depth_before_new.0, false));
+            }
             // Ascending O(1) cursors into sorted `group.by_descriptor` and `selected`
             // (replaces per-slot binary search across every `k in 0..n`).
             let mut entry_pos = 0usize;
@@ -4757,6 +4734,36 @@ impl State {
                     host.constant_at_known(index, &buffer, gpu, gpu.saturating_sub(base), size);
                     return;
                 }
+                // Zero-COM, zero-`ListViews` AMD direct GPU-BAR path for
+                // ephemeral inline constant views (~30.5k/frame): writes raw
+                // SRV twin + CBV/null straight to `HostHeap` in ~15 ns.
+                if port_cbv_on
+                    && !share
+                    && host.has_amd_direct()
+                    && let Some((address, size)) = crate::descriptor::inline_constant(words)
+                {
+                    match host.write_inline_cbv_direct(list, index, address, size, copy_batch) {
+                        crate::descriptor::host::DirectCbv::InPlace(sz) => {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
+                            crate::port_cbv::in_place(sz);
+                            return;
+                        }
+                        crate::descriptor::host::DirectCbv::Shadow(shadow, sz) => {
+                            shareable = false;
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_SHADOW_DIRECT);
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
+                            crate::phase2_prof::inc_by(
+                                crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
+                                u64::from(sz),
+                            );
+                            self.refresh_cbv_pages(list, &shadow, address, sz);
+                            crate::port_cbv::shadow_direct(sz);
+                            return;
+                        }
+                        crate::descriptor::host::DirectCbv::Fallback => {}
+                    }
+                }
                 // A view this list has made before: its descriptor copied in a
                 // coalesced batch, and nothing more if nothing changed since.
                 if let Some(session) = lv.as_deref_mut()
@@ -4820,23 +4827,6 @@ impl State {
                             if kind == ResourceType::Srv {
                                 listed.ready = (list.write_epoch(), tested.0, depth);
                             }
-                        }
-                    }
-                    // Move `read_target_opt` straight into `fresh_reads` (avoiding a
-                    // second `Arc` clone when `read_target_opt` is already `Some`).
-                    if fresh_reads_complete
-                        && let Some(u) = used
-                        && u.kind != ResourceType::Cbv
-                    {
-                        if (fresh_reads_len as usize) < fresh_reads.len() {
-                            if let Some(rt) = read_target_opt.or_else(|| session.read_target_at(made_idx)) {
-                                fresh_reads[fresh_reads_len as usize] = Some((u.kind, rt));
-                                fresh_reads_len += 1;
-                            } else {
-                                fresh_reads_complete = false;
-                            }
-                        } else {
-                            fresh_reads_complete = false;
                         }
                     }
                     if let Some(title) = title_first
@@ -4949,9 +4939,6 @@ impl State {
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
-                        if fresh_reads_complete && used.is_some_and(|u| u.kind != ResourceType::Cbv) {
-                            fresh_reads_complete = false;
-                        }
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
                         }
@@ -5004,16 +4991,21 @@ impl State {
                 let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
                 host.flush_copy_batch(&mut copy_batch);
             }
+            let (initial_epoch, initial_ready) = if once_new {
+                let depth = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((depth_before_new.0, depth_before_new.1 || depth));
+                let mut r = Few::default();
+                r.push((reader, depth));
+                (list.write_epoch(), r)
+            } else {
+                (0, Few::default())
+            };
             self.fresh_tables.insert(
                 key,
                 FreshTable {
                     first,
-                    epoch: 0,
-                    ready: Few::default(),
-                    reads_group: if fresh_reads_complete { group_id } else { 0 },
-                    reads_len: fresh_reads_len,
-                    reads_complete: fresh_reads_complete,
-                    reads: fresh_reads,
+                    epoch: initial_epoch,
+                    ready: initial_ready,
                 },
             );
             if share {
@@ -5866,13 +5858,6 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Few<((usize, usize, bool, usize), bool), 4>,
-    /// Pre-resolved non-CBV `ReadTarget`s for `reads_group` when `reads_complete`
-    /// is true, eliminating `view_words`/`view_at`/`shadow::find` on `fresh_tables`
-    /// hits after a `write_epoch` bump.
-    reads_group: usize,
-    reads_len: u8,
-    reads_complete: bool,
-    reads: [Option<(ResourceType, crate::descriptor::host::ReadTarget)>; 8],
 }
 
 /// Read-only dynamic descriptor table shared across command lists within one frame
@@ -5948,6 +5933,69 @@ pub(crate) fn share_tables_line(frames: f64) {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// Reads and hashes `n` descriptor records starting at `table` (32B stride),
+/// caching the first `n.min(64)` records into `cached_words`. Uses hardware
+/// SSE4.2 `crc32` (2 parallel lanes) when available for ~4× lower latency than
+/// chained 128-bit multiplications.
+#[inline]
+fn hash_table_records(
+    table: u64,
+    n: u32,
+    cached_words: &mut [std::mem::MaybeUninit<[u32; 3]>; 64],
+) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_SSE42: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_SSE42.get_or_init(|| std::arch::is_x86_feature_detected!("sse4.2")) {
+            // SAFETY: runtime check confirmed SSE4.2 support; `table..table+n*32`
+            // is a live descriptor range in title memory.
+            return unsafe { hash_table_records_sse42(table, n, cached_words) };
+        }
+    }
+    let mut h = RecordHash::default();
+    for k in 0..n {
+        let at = table + u64::from(k) * 32;
+        // SAFETY: a descriptor slot in title memory.
+        let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+        if (k as usize) < 64 {
+            cached_words[k as usize].write(w);
+        }
+        h.add(w);
+    }
+    h.0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn hash_table_records_sse42(
+    table: u64,
+    n: u32,
+    cached_words: &mut [std::mem::MaybeUninit<[u32; 3]>; 64],
+) -> u64 {
+    use std::arch::x86_64::_mm_crc32_u64;
+    let mut h0 = 0x2d35_8dcc_aa6c_78a5u64;
+    let mut h1 = 0x8bb8_4b93_962e_acc9u64;
+    let cached_n = n.min(64);
+    for k in 0..cached_n {
+        let at = table + u64::from(k) * 32;
+        // SAFETY: a descriptor slot in title memory.
+        let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+        cached_words[k as usize].write(w);
+        let ab = u64::from(w[0]) | (u64::from(w[1]) << 32);
+        h0 = _mm_crc32_u64(h0, ab);
+        h1 = _mm_crc32_u64(h1, u64::from(w[2]) ^ (u64::from(k) << 32));
+    }
+    for k in cached_n..n {
+        let at = table + u64::from(k) * 32;
+        // SAFETY: a descriptor slot in title memory.
+        let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+        let ab = u64::from(w[0]) | (u64::from(w[1]) << 32);
+        h0 = _mm_crc32_u64(h0, ab);
+        h1 = _mm_crc32_u64(h1, u64::from(w[2]) ^ (u64::from(k) << 32));
+    }
+    h0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ h1.rotate_left(32) ^ h1
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

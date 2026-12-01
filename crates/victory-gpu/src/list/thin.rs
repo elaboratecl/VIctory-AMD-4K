@@ -399,10 +399,11 @@ fn start() {
                         match ready.pop_front() {
                             Some(r) => break r,
                             None => {
-                                // Release any strong TLS `Arc<Shadow>` cache entries before parking
-                                // so idle shadow windows can be evicted promptly.
+                                // Release strong TLS `Arc<Shadow>` and `Arc<HostTexture>`
+                                // caches before parking so idle eviction sees true refcounts.
                                 drop(ready);
                                 crate::shadow::let_go_held();
+                                crate::resource::let_go_hosted_tls();
                                 ready = held(&READY);
                                 if let Some(r) = ready.pop_front() {
                                     break r;

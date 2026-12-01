@@ -175,7 +175,7 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     let Some(store) = store() else {
         return;
     };
-    let blob = crate::texture::digest(tiled).0;
+    let blob = crate::texture::digest_stable(tiled).0;
     if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
         return;
     }
@@ -202,7 +202,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
     let made: Vec<Key> = keys
         .iter()
         .filter(|&&(_, bytes)| bytes as usize <= tiled.len())
-        .map(|&(level, bytes)| Key { shape, level, digest: crate::texture::digest(&tiled[..bytes as usize]).0 })
+        .map(|&(level, bytes)| Key { shape, level, digest: crate::texture::digest_stable(&tiled[..bytes as usize]).0 })
         .collect();
     {
         let index = store.index.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,7 +239,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
 pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u8>>> {
     let store = store()?;
     STATS[2].fetch_add(1, Relaxed);
-    let key = Key { shape, level, digest: crate::texture::digest(smaller).0 };
+    let key = Key { shape, level, digest: crate::texture::digest_stable(smaller).0 };
     let entry = *store.index.lock().unwrap_or_else(|e| e.into_inner()).get(&key)?;
     if entry.levels != level {
         return None;

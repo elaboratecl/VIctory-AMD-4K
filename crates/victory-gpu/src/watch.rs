@@ -69,6 +69,8 @@ impl Shard {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
+        SHARD_MAX_WRITE[shard_of(page)].0.fetch_max(now, std::sync::atomic::Ordering::Release);
+        LAST_NOTE_ASKING.fetch_max(now, std::sync::atomic::Ordering::Release);
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -127,6 +129,15 @@ fn shards_of_pages(pages: impl IntoIterator<Item = usize>) -> u64 {
 /// holder changes them with no part's lock; held shared, a reader reads a
 /// part at a time, and who notes or needs a number that counts holds the
 /// parts it touches ([`Notes::hold`]).
+#[repr(align(64))]
+struct AlignedMax(std::sync::atomic::AtomicU64);
+
+/// Highest asking number ever noted into each shard (monotone, lock-free fast-skip
+/// for `nothing_new` when `copied`/`ranged >= shard_max`).
+static SHARD_MAX_WRITE: [AlignedMax; SHARDS] = [const { AlignedMax(std::sync::atomic::AtomicU64::new(0)) }; SHARDS];
+/// Highest asking number ever noted into any shard.
+static LAST_NOTE_ASKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[repr(align(64))]
 struct AlignedShard(RwLock<Shard>);
 
@@ -203,6 +214,50 @@ impl Notes {
         }
         all.sort_unstable();
         all.into_iter().all(|(p, w)| each(p, w))
+    }
+
+    /// Like [`Notes::each`], but skips any shard whose highest recorded write
+    /// asking is `<= floor` without acquiring the shard's `RwLock` or searching
+    /// its `BTreeMap`.
+    fn all_at_most(&self, first: usize, last: usize, floor: u64, mut each: impl FnMut(usize, u64) -> bool) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last {
+            return true;
+        }
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if a == b {
+            let shard = a % SHARDS;
+            if floor > 0 && SHARD_MAX_WRITE[shard].0.load(Acquire) <= floor {
+                return true;
+            }
+            let s = self.read(shard);
+            return s.written.range(first..last).all(|(&p, &w)| each(p, w));
+        }
+        if b - a < 4 * SHARDS {
+            for piece in a..=b {
+                let shard = piece % SHARDS;
+                if floor > 0 && SHARD_MAX_WRITE[shard].0.load(Acquire) <= floor {
+                    continue;
+                }
+                let from = first.max(piece << SHARD_SHIFT);
+                let to = last.min((piece + 1) << SHARD_SHIFT);
+                let s = self.read(shard);
+                if !s.written.range(from..to).all(|(&p, &w)| each(p, w)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for shard in 0..SHARDS {
+            if floor > 0 && SHARD_MAX_WRITE[shard].0.load(Acquire) <= floor {
+                continue;
+            }
+            let s = self.read(shard);
+            if !s.written.range(first..last).all(|(&p, &w)| each(p, w)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
@@ -1489,24 +1544,43 @@ pub(crate) fn nothing_new(
     copied: &[std::sync::atomic::AtomicU64],
     ranged: u64,
 ) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    // Lock-free page-copy floor check before touching `PUBLISHED` or `JOURNAL`.
+    let floor = if ranged != 0 {
+        ranged
+    } else {
+        let mut min_at = u64::MAX;
+        for at in taken {
+            let v = at.load(Acquire);
+            if v == 0 {
+                return false;
+            }
+            if v < min_at {
+                min_at = v;
+            }
+        }
+        if min_at == u64::MAX { 0 } else { min_at }
+    };
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    if known && floor > 0 && LAST_NOTE_ASKING.load(Acquire) <= floor {
+        return true;
+    }
     let j = journal();
     if !known && !j.ahead.holds(first, last) {
         return false;
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|at| at.load(std::sync::atomic::Ordering::Acquire) != 0))
-        && j.notes.each(first, last, |page, write| {
-            write <= taken[page - first].load(std::sync::atomic::Ordering::Acquire).max(ranged)
-        })
+    j.notes.all_at_most(first, last, floor, |page, write| {
+        write <= taken[page - first].load(Acquire).max(ranged)
+    })
 }
 
 impl Tracked {

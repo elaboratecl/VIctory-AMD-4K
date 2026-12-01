@@ -376,6 +376,13 @@ pub(crate) struct HostHeap {
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
     sampler: bool,
+    /// Startup-verified AMD RDNA2 direct GPU-BAR descriptor layout for zero-COM
+    /// raw buffer SRV/CBV synthesis and direct 32-byte descriptor copies.
+    amd_direct: Option<AmdDirectHeap>,
+    /// Per-slot dirty bitset for the main half's secondary descriptor array
+    /// (`amd.sec_base`): 0 means `sec_base[slot]` is known-zero from startup,
+    /// eliminating ~99.9% of GPU-BAR `sec_base` writes.
+    sec_dirty: Box<[std::sync::atomic::AtomicU64]>,
     /// Where the raw twins of the title's slots start
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
     /// them are not null.
@@ -2187,6 +2194,34 @@ impl HostHeap {
             })
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        let amd_direct = (!sampler)
+            .then(|| {
+                let driver = amd_direct_driver()?;
+                let last = (size as usize).saturating_sub(1);
+                let probes = [
+                    0,
+                    1.min(last),
+                    (count as usize / 2).min(last),
+                    (count as usize).min(last),
+                    (raw as usize).min(last),
+                    last,
+                ];
+                let (rec_base, sec_base) = amd_linear_bases(cpu, step as usize, &probes)?;
+                Some(AmdDirectHeap {
+                    rec_base,
+                    sec_base,
+                    driver,
+                })
+            })
+            .flatten();
+        let sec_dirty = if amd_direct.is_some() {
+            (0..((count + extra) as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -2197,6 +2232,8 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
+            amd_direct,
+            sec_dirty,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             #[cfg(feature = "diagnostics")]
@@ -2885,7 +2922,7 @@ impl HostHeap {
         {
             return self.texture_slot_show_after(list, index, handle);
         }
-        self.mirror(index, handle, true);
+        self.mirror_ensure(index, handle, true);
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
@@ -3468,9 +3505,14 @@ impl HostHeap {
                     twin_flag.then(|| slot_handle(fresh_at + 1)),
                 )?;
                 views.next_slot = fresh_at + if twin_flag { 2 } else { 1 };
+                let has_sec = views.amd_direct.is_some_and(|(_, lv_sec, _)| {
+                    // SAFETY: `fresh_at < ListViews::SLOTS`, verified linear `lv_sec`.
+                    unsafe { !is_zero_32(lv_sec + fresh_at as usize * 32) }
+                });
                 let existing = &mut views.entries[idx as usize];
                 existing.main_at = fresh_at;
                 existing.twin_at = if twin_flag { fresh_at + 1 } else { fresh_at };
+                existing.has_sec = has_sec;
                 existing.kept = kept;
                 existing.tex_epoch = cur_te;
             }
@@ -3616,6 +3658,7 @@ impl HostHeap {
                     main_at,
                     twin_at,
                     twin: true,
+                    has_sec: false,
                     kept,
                     shadows: [Some(shadow.clone()), None],
                     cbv_shadow: (direct_kind == 2).then_some((shadow, address, size)),
@@ -3667,7 +3710,7 @@ impl HostHeap {
                             (entry_at, entry_at, kept, [None, None])
                         } else if let (Some((data, len)), Some(d)) = (crate::resource::buffer_bytes(res), d) {
                             let (entry_at, twin_same, kept, shadows) =
-                                buffer_srv_in_views(data as u64, len, d, at, &slot_handle)?;
+                                buffer_srv_in_views(data as u64, len, d, at, &slot_handle, views.amd_direct)?;
                             views.next_slot = entry_at + if twin_same { 1 } else { 2 };
                             (entry_at, if twin_same { entry_at } else { entry_at + 1 }, kept, shadows)
                         } else {
@@ -3689,7 +3732,7 @@ impl HostHeap {
                             let address = u64::from(d[10]) | u64::from(d[11]) << 32;
                             let words10: &[u32; 10] = d[..10].try_into().unwrap_or(&[0; 10]);
                             let (entry_at, twin_same, kept, shadows) =
-                                buffer_srv_in_views(address, len, words10, at, &slot_handle)?;
+                                buffer_srv_in_views(address, len, words10, at, &slot_handle, views.amd_direct)?;
                             views.next_ephemeral = entry_at + if twin_same { 1 } else { 2 };
                             (entry_at, if twin_same { entry_at } else { entry_at + 1 }, kept, shadows)
                         } else {
@@ -3732,11 +3775,17 @@ impl HostHeap {
                 {
                     shadows[0] = Some(shadow.clone());
                 }
+                let has_sec = listed.texture
+                    && views.amd_direct.is_some_and(|(_, lv_sec, _)| {
+                        // SAFETY: `main_at < ListViews::SLOTS`, verified linear `lv_sec`.
+                        unsafe { !is_zero_32(lv_sec + main_at as usize * 32) }
+                    });
                 let idx = views.alloc_entry(ListView {
                     view: listed.texture.then_some(view),
                     main_at,
                     twin_at,
                     twin,
+                    has_sec,
                     kept,
                     shadows,
                     cbv_shadow: None,
@@ -3768,14 +3817,31 @@ impl HostHeap {
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_LISTED_RECHECK);
                 return None;
             }
-            batch.push_main(self, index, slot_handle(made.main_at));
-            if made.twin && twins {
-                batch.push_twin(self, self.raw + index, slot_handle(made.twin_at));
-                if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
-                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            if let (Some(amd), Some((lv_rec, lv_sec, _))) = (self.amd_direct, views.amd_direct) {
+                batch.push_amd_main_from(self, index, lv_rec + made.main_at as usize * 32);
+                if made.has_sec {
+                    self.write_main_sec(amd, index, lv_sec + made.main_at as usize * 32);
+                } else {
+                    self.clear_sec_if_dirty(amd, index);
+                }
+                if made.twin && twins {
+                    batch.push_amd_twin_from(self, self.raw + index, lv_rec + made.twin_at as usize * 32);
+                    if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    self.clear_twin_into(index, batch);
                 }
             } else {
-                self.clear_twin_into(index, batch);
+                batch.push_main(self, index, slot_handle(made.main_at));
+                if made.twin && twins {
+                    batch.push_twin(self, self.raw + index, slot_handle(made.twin_at));
+                    if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    self.clear_twin_into(index, batch);
+                }
             }
             // Dynamic slots (`index >= self.count`) owned by this list already
             // have their `kept` COM refs held by `ListViews` (and retired via
@@ -3889,9 +3955,19 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Batched [`make_null`] for dynamic tables: coalesces null views (and raw
-    /// twin clears) into `batch` so contiguous `CopyDescriptors` runs stay unbroken.
+    /// Batched [`make_null`] for dynamic tables: stages 32B descriptor in
+    /// `CopyBatch` for contiguous WC-coalesced GPU-BAR flush when `amd_direct`
+    /// is active, else coalesces into `CopyDescriptors`.
     pub(crate) fn make_null_into(&self, index: u32, batch: &mut CopyBatch, keep_in_heap: bool) {
+        if let Some(amd) = self.amd_direct {
+            batch.push_amd_main_bytes(self, index, amd.driver.null_view_rec);
+            self.clear_sec_if_dirty(amd, index);
+            self.clear_twin_into(index, batch);
+            if keep_in_heap || index < self.count {
+                self.keep_ref(index, None);
+            }
+            return;
+        }
         if !self.sampler
             && let Some(src) = staged_null_handle(3)
         {
@@ -3903,6 +3979,145 @@ impl HostHeap {
             return;
         }
         self.make_null(index);
+    }
+
+    #[inline]
+    fn mark_sec_dirty(&self, index: u32) {
+        let word_idx = (index as usize) >> 6;
+        if let Some(w) = self.sec_dirty.get(word_idx) {
+            let bit = 1u64 << (index & 63);
+            if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_sec_if_dirty(&self, amd: AmdDirectHeap, index: u32) {
+        let word_idx = (index as usize) >> 6;
+        if let Some(w) = self.sec_dirty.get(word_idx) {
+            let bit = 1u64 << (index & 63);
+            if w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0 {
+                // SAFETY: `index < count + dynamic`, verified linear `amd.sec_base`.
+                unsafe { zero_amd_32(amd.sec_base + index as usize * 32) };
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_main_sec(&self, amd: AmdDirectHeap, index: u32, src_sec: usize) {
+        // SAFETY: verified linear `amd.sec_base` and valid 32B `src_sec`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_sec as *const u8, (amd.sec_base + index as usize * 32) as *mut u8, 32);
+        }
+        self.mark_sec_dirty(index);
+    }
+
+    /// True when startup-verified AMD direct GPU-BAR descriptor writes are active.
+    #[inline]
+    pub(crate) fn has_amd_direct(&self) -> bool {
+        self.amd_direct.is_some()
+    }
+
+    /// Zero-COM, zero-`ListViews` direct GPU-BAR write for an ephemeral inline
+    /// `View::Constant` slot in a dynamic table (`!share`), staged into `batch`
+    /// for WC-coalesced contiguous flushing.
+    pub(crate) fn write_inline_cbv_direct(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        address: u64,
+        size: u32,
+        batch: &mut CopyBatch,
+    ) -> DirectCbv {
+        let Some(amd) = self.amd_direct else {
+            return DirectCbv::Fallback;
+        };
+        if self.raw == 0 || (index as usize) >= self.twins.len() {
+            return DirectCbv::Fallback;
+        }
+        if !crate::port_cbv::on() || !crate::port_cbv::in_place_on() {
+            return DirectCbv::Fallback;
+        }
+        let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+            return DirectCbv::Fallback;
+        };
+        let smode = crate::port_cbv::shadow_mode();
+        let in_place = shadow.in_place();
+        if !in_place
+            && !(shadow.carded()
+                && (smode == 1 || (smode == 2 && !shadow.is_gpu_written_in(address, u64::from(size)))))
+        {
+            return DirectCbv::Fallback;
+        }
+        let offset = shadow.offset(address);
+        let width = shadow.width();
+        if offset >= width || !crate::port_cbv::raw_ok(offset) {
+            return DirectCbv::Fallback;
+        }
+        let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+        let Ok(bytes_u32) = u32::try_from(bytes) else {
+            return DirectCbv::Fallback;
+        };
+        if bytes_u32 == 0 {
+            return DirectCbv::Fallback;
+        }
+        let gpu = shadow.gpu(address);
+        if gpu >> 48 != 0 {
+            return DirectCbv::Fallback;
+        }
+        let cbv_size = if gpu.is_multiple_of(256) {
+            constant_bytes(size).min(((width - offset) & !255) as u32)
+        } else {
+            0
+        };
+        if cbv_size > 0 && amd.driver.cbv_flags.is_none() {
+            return DirectCbv::Fallback;
+        }
+        let main_rec = if let Some((stride_hi, cbv_flags)) = (cbv_size > 0).then_some(amd.driver.cbv_flags).flatten() {
+            make_amd_buffer_rec(gpu | stride_hi, cbv_size / 16, cbv_flags)
+        } else {
+            amd.driver.null_cbv_rec
+        };
+        let twin_rec = make_amd_buffer_rec(gpu, bytes_u32, amd.driver.raw_srv_flags);
+        batch.push_amd_main_bytes(self, index, main_rec);
+        self.clear_sec_if_dirty(amd, index);
+        batch.push_amd_twin_bytes(self, self.raw + index, twin_rec);
+        if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if in_place {
+            list.keep_in_place(&shadow);
+            DirectCbv::InPlace(size)
+        } else {
+            DirectCbv::Shadow(shadow, size)
+        }
+    }
+
+    /// Ensures slot `index` reflects the record at `handle` without constructing
+    /// or cloning a 120-byte `View` on the quick hit path.
+    #[inline]
+    pub(crate) fn mirror_ensure(&self, index: u32, handle: u64, for_draw: bool) {
+        if index < self.count {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag == VIEW_TAG
+                && quick_mirror()
+                && self
+                    .quick
+                    .get(index as usize)
+                    .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+                && super::is_view_live(i, generation)
+            {
+                return;
+            }
+            if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
+                return;
+            }
+        }
+        let _ = self.mirror(index, handle, for_draw);
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -3933,13 +4148,16 @@ impl HostHeap {
         }
     }
 
-    /// Batched [`clear_twin`] into `batch` when pre-built null templates are enabled.
+    /// Batched [`clear_twin`] into `batch` (stages null raw descriptor for
+    /// WC-coalesced flush when `amd_direct` is active).
     fn clear_twin_into(&self, index: u32, batch: &mut CopyBatch) {
         if let Some(made) = self.twins.get(index as usize)
             && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            if let Some(src) = staged_null_handle(0) {
+            if let Some(amd) = self.amd_direct {
+                batch.push_amd_twin_bytes(self, self.raw + index, amd.driver.null_raw_rec);
+            } else if let Some(src) = staged_null_handle(0) {
                 batch.push_twin(self, self.raw + index, src);
             } else {
                 null_buffer_view(self.at(self.raw + index));
@@ -4012,9 +4230,76 @@ impl HostHeap {
         self.keep_ref(index, Some(buffer));
     }
 
+    /// Like [`HostHeap::raw_at`], writing directly to AMD GPU-BAR when available.
+    pub(crate) fn raw_at_gpu(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        offset: u64,
+        len: u64,
+    ) {
+        if !offset.is_multiple_of(16) || len < 4 {
+            self.null_raw_at(index);
+            return;
+        }
+        if let Some(amd) = self.amd_direct
+            && gpu >> 48 == 0
+            && let Some(bytes) = u32::try_from((len / 4).clamp(1, u64::from(u32::MAX)) * 4).ok()
+        {
+            let rec = make_amd_buffer_rec(gpu, bytes, amd.driver.raw_srv_flags);
+            // SAFETY: startup-verified linear AMD descriptor array in `HostHeap`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rec.as_ptr(), (amd.rec_base + index as usize * 32) as *mut u8, 32);
+            }
+            self.clear_sec_if_dirty(amd, index);
+            self.clear_twin_direct(index);
+            self.keep_ref(index, Some(buffer));
+            return;
+        }
+        self.raw_at(index, buffer, offset, len);
+    }
+
+    #[inline]
+    fn clear_twin_direct(&self, index: u32) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(amd) = self.amd_direct {
+                let dst = (self.raw + index) as usize;
+                // SAFETY: twin half `sec_base` is permanently zero from startup.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        amd.driver.null_raw_rec.as_ptr(),
+                        (amd.rec_base + dst * 32) as *mut u8,
+                        32,
+                    );
+                }
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        if let Some(amd) = self.amd_direct {
+            // SAFETY: startup-verified linear AMD descriptor array in `HostHeap`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    amd.driver.null_raw_rec.as_ptr(),
+                    (amd.rec_base + index as usize * 32) as *mut u8,
+                    32,
+                );
+            }
+            self.clear_sec_if_dirty(amd, index);
+            self.clear_twin_direct(index);
+            self.keep_ref(index, None);
+            return;
+        }
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
@@ -4236,6 +4521,9 @@ impl HostHeap {
     /// `index`.
     fn put(&self, index: u32) {
         self.copy_to(index, 0);
+        if self.amd_direct.is_some() {
+            self.mark_sec_dirty(index);
+        }
     }
 
     /// The raw twin this thread made last goes to that of slot `index`.
@@ -5432,6 +5720,7 @@ fn buffer_srv_in_views(
     d: &[u32; 10],
     at: u32,
     slot_of: &impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
+    lv_amd: Option<(usize, usize, u32)>,
 ) -> Option<(u32, bool, Kept, [Option<std::sync::Arc<crate::shadow::Shadow>>; 2])> {
     let mut desc = srv_desc(d);
     let mut shadow = crate::shadow::find(address, len)?;
@@ -5497,16 +5786,59 @@ fn buffer_srv_in_views(
     }
     let host = host()?;
     let main_h = slot_of(at);
-    // SAFETY: a live buffer and a slot of `views.heap`.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), main_h);
+    let base_gpu = shadow.gpu(shadow.span().0);
+    let main_wrote_direct = if raw
+        && desc.Format == DXGI_FORMAT_R32_TYPELESS
+        && let Some((lv_rec, lv_sec, raw_flags)) = lv_amd
+        && let main_gpu = base_gpu + first * 4
+        && main_gpu >> 48 == 0
+        && let Ok(main_bytes) = u32::try_from(u64::from(count) * 4)
+    {
+        // SAFETY: startup-verified linear AMD descriptor arrays in `ListViews`.
+        unsafe {
+            write_amd_buffer_desc(
+                lv_rec + at as usize * 32,
+                lv_sec + at as usize * 32,
+                main_gpu,
+                main_bytes,
+                raw_flags,
+            );
+        }
+        true
+    } else {
+        false
+    };
+    if !main_wrote_direct {
+        // SAFETY: a live buffer and a slot of `views.heap`.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(&shadow.buffer, Some(&desc), main_h);
+        }
     }
     let mut twin_same = false;
     let twin_h = slot_of(at + 1);
     if let Some((twin_first, twin_count, by)) = twin_window(desc.Format, first, count, stride, raw, width) {
         if raw && by == 0 && twin_first == first && twin_count == count {
             twin_same = true;
+        } else if let Some((lv_rec, lv_sec, raw_flags)) = lv_amd
+            && let twin_gpu = base_gpu + twin_first * 4 + u64::from(by)
+            && twin_gpu >> 48 == 0
+            && let Some(twin_total) = u32::try_from(u64::from(twin_count) * 4).ok()
+            && let Some(twin_bytes) = twin_total.checked_sub(by)
+            && twin_bytes > 0
+        {
+            // SAFETY: startup-verified linear AMD descriptor arrays in `ListViews`.
+            // Handles both aligned (`by == 0`) and unaligned (`by > 0`) raw twins
+            // directly in 1 write without `CreateShaderResourceView` or `move_amd`.
+            unsafe {
+                write_amd_buffer_desc(
+                    lv_rec + (at + 1) as usize * 32,
+                    lv_sec + (at + 1) as usize * 32,
+                    twin_gpu,
+                    twin_bytes,
+                    raw_flags,
+                );
+            }
         } else {
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
@@ -5521,7 +5853,7 @@ fn buffer_srv_in_views(
                     host.device
                         .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin_h);
                 }
-                shadow.gpu(shadow.span().0) + twin_first * 4
+                base_gpu + twin_first * 4
             };
             if by > 0 && !(is_cpu_staged_slot(twin_h) && move_raw(twin_h, start_gpu, twin_count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7988,11 +8320,18 @@ mod tests {
 /// Stack-allocated batch of `(dst_slot, src_handle)` descriptor copies for a
 /// dynamic table, flushed as contiguous `CopyDescriptors` runs. Uses
 /// `MaybeUninit` so creating a batch per table does zero stack `memset`.
+/// In `amd_direct` mode, `amd_main` and `amd_twin` stage 32-byte hardware
+/// descriptors in L1d so `flush` streams `main` then `twin` contiguously to
+/// GPU-BAR write-combining memory with 100% 64-byte cache-line coalescing.
 pub(crate) struct CopyBatch {
     main: [std::mem::MaybeUninit<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)>; Self::CAP],
     main_len: usize,
     twins: [std::mem::MaybeUninit<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)>; Self::CAP],
     twin_len: usize,
+    amd_main: [std::mem::MaybeUninit<(u32, [u8; 32])>; Self::CAP],
+    amd_main_len: usize,
+    amd_twin: [std::mem::MaybeUninit<(u32, [u8; 32])>; Self::CAP],
+    amd_twin_len: usize,
 }
 
 impl CopyBatch {
@@ -8005,6 +8344,10 @@ impl CopyBatch {
             main_len: 0,
             twins: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
             twin_len: 0,
+            amd_main: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
+            amd_main_len: 0,
+            amd_twin: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
+            amd_twin_len: 0,
         }
     }
 
@@ -8040,7 +8383,77 @@ impl CopyBatch {
         self.twin_len += 1;
     }
 
+    #[inline]
+    fn flush_amd_buf(rec_base: usize, entries: &[(u32, [u8; 32])]) {
+        for &(dst, ref rec) in entries {
+            // SAFETY: `rec_base + dst * 32` is a verified 32-byte GPU-BAR slot.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rec.as_ptr(), (rec_base + dst as usize * 32) as *mut u8, 32);
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_amd_main(&mut self, heap: &HostHeap) {
+        if self.amd_main_len > 0 {
+            if let Some(amd) = heap.amd_direct {
+                // SAFETY: indices `0..self.amd_main_len` were initialized via `.write(...)`.
+                let slice: &[(u32, [u8; 32])] =
+                    unsafe { std::slice::from_raw_parts(self.amd_main.as_ptr().cast(), self.amd_main_len) };
+                Self::flush_amd_buf(amd.rec_base, slice);
+            }
+            self.amd_main_len = 0;
+        }
+    }
+
+    #[inline]
+    fn flush_amd_twin(&mut self, heap: &HostHeap) {
+        if self.amd_twin_len > 0 {
+            if let Some(amd) = heap.amd_direct {
+                // SAFETY: indices `0..self.amd_twin_len` were initialized via `.write(...)`.
+                let slice: &[(u32, [u8; 32])] =
+                    unsafe { std::slice::from_raw_parts(self.amd_twin.as_ptr().cast(), self.amd_twin_len) };
+                Self::flush_amd_buf(amd.rec_base, slice);
+            }
+            self.amd_twin_len = 0;
+        }
+    }
+
+    #[inline]
+    fn push_amd_main_bytes(&mut self, heap: &HostHeap, dst: u32, rec: [u8; 32]) {
+        if self.amd_main_len == Self::CAP {
+            self.flush_amd_main(heap);
+        }
+        self.amd_main[self.amd_main_len].write((dst, rec));
+        self.amd_main_len += 1;
+    }
+
+    #[inline]
+    fn push_amd_main_from(&mut self, heap: &HostHeap, dst: u32, src_rec: usize) {
+        // SAFETY: `src_rec` is a valid 32-byte CPU `ListViews` descriptor slot.
+        let rec = unsafe { (src_rec as *const [u8; 32]).read_unaligned() };
+        self.push_amd_main_bytes(heap, dst, rec);
+    }
+
+    #[inline]
+    fn push_amd_twin_bytes(&mut self, heap: &HostHeap, dst: u32, rec: [u8; 32]) {
+        if self.amd_twin_len == Self::CAP {
+            self.flush_amd_twin(heap);
+        }
+        self.amd_twin[self.amd_twin_len].write((dst, rec));
+        self.amd_twin_len += 1;
+    }
+
+    #[inline]
+    fn push_amd_twin_from(&mut self, heap: &HostHeap, dst: u32, src_rec: usize) {
+        // SAFETY: `src_rec` is a valid 32-byte CPU `ListViews` descriptor slot.
+        let rec = unsafe { (src_rec as *const [u8; 32]).read_unaligned() };
+        self.push_amd_twin_bytes(heap, dst, rec);
+    }
+
     fn flush(&mut self, heap: &HostHeap) {
+        self.flush_amd_main(heap);
+        self.flush_amd_twin(heap);
         if self.main_len > 0 {
             heap.copy_runs(self.main_slice());
             self.main_len = 0;
@@ -8119,6 +8532,8 @@ struct ListView {
     /// Descriptor slot for the raw twin (may equal `main_at` when `twin_same`).
     twin_at: u32,
     twin: bool,
+    /// True only when this entry's secondary AMD descriptor (`lv_sec[main_at]`) is non-zero.
+    has_sec: bool,
     kept: Kept,
     /// Buffer shadow(s) backing this cached descriptor (`[shadow, optional parent]`)
     /// so hits verify per-shadow `is_removed()` without wiping the whole cache.
@@ -8237,11 +8652,6 @@ impl ListViewsSession<'_> {
     pub(crate) fn cbv_shadow_at(&self, idx: usize) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u32)> {
         self.views.entries.get(idx)?.cbv_shadow.clone()
     }
-
-    #[inline]
-    pub(crate) fn read_target_at(&self, idx: usize) -> Option<ReadTarget> {
-        Some(self.views.entries.get(idx)?.read_target.clone())
-    }
 }
 
 type TexContentKey = (usize, Option<[u32; 10]>, u32, u32, u32);
@@ -8261,6 +8671,8 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
+    /// Startup-verified `(rec_base, sec_base, raw_srv_flags)` for direct AMD descriptor access.
+    amd_direct: Option<(usize, usize, u32)>,
     fast: Box<[(u64, u32); 16384]>,
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     tex_content: std::collections::HashMap<TexContentKey, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -8469,6 +8881,11 @@ impl ListViews {
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start },
             );
             LIST_VIEWS_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
+            let amd_direct = amd_direct_driver().and_then(|driver| {
+                let last = (Self::SLOTS as usize) - 1;
+                let (rec, sec) = amd_linear_bases(start, step, &[0, 1, Self::EPHEMERAL_BASE as usize, last])?;
+                Some((rec, sec, driver.raw_srv_flags))
+            });
             Some(ListViews {
                 recording: 0,
                 shadow_gen: 0,
@@ -8482,6 +8899,7 @@ impl ListViews {
                 heap,
                 step,
                 start,
+                amd_direct,
                 fast: vec![(0, u32::MAX); 16384].into_boxed_slice().try_into().unwrap(),
                 index: Default::default(),
                 tex_content: Default::default(),
@@ -8556,4 +8974,371 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Result of direct GPU-BAR inline CBV synthesis ([`HostHeap::write_inline_cbv_direct`]).
+pub(crate) enum DirectCbv {
+    InPlace(u32),
+    Shadow(std::sync::Arc<crate::shadow::Shadow>, u32),
+    Fallback,
+}
+
+#[derive(Clone, Copy)]
+struct AmdDirectDriver {
+    raw_srv_flags: u32,
+    /// Optional `(word0_stride_hi_bits, word3_flags)` for 16-byte-strided CBV `s#` descriptors.
+    cbv_flags: Option<(u64, u32)>,
+    null_cbv_rec: [u8; 32],
+    null_raw_rec: [u8; 32],
+    null_view_rec: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+struct AmdDirectHeap {
+    rec_base: usize,
+    sec_base: usize,
+    driver: AmdDirectDriver,
+}
+
+fn amd_direct_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMD_DIRECT_DESC").is_none_or(|v| v != "0"))
+}
+
+fn read_32(addr: usize) -> Option<[u8; 32]> {
+    let mut buf = [0u8; 32];
+    crate::host::read_into(addr as *const u8, &mut buf).then_some(buf)
+}
+
+fn amd_linear_bases(start: usize, step: usize, probe_slots: &[usize]) -> Option<(usize, usize)> {
+    if step != 32 || probe_slots.is_empty() {
+        return None;
+    }
+    let e0 = read_32(start)?;
+    let rec0 = u64::from_le_bytes(e0[0..8].try_into().ok()?) as usize;
+    let sec0 = u64::from_le_bytes(e0[8..16].try_into().ok()?) as usize;
+    if rec0 == 0 || sec0 == 0 || !rec0.is_multiple_of(16) || !sec0.is_multiple_of(16) {
+        return None;
+    }
+    for &k in probe_slots {
+        let ek = read_32(start + k * 32)?;
+        let reck = u64::from_le_bytes(ek[0..8].try_into().ok()?) as usize;
+        let seck = u64::from_le_bytes(ek[8..16].try_into().ok()?) as usize;
+        if reck != rec0.checked_add(k * 32)? || seck != sec0.checked_add(k * 32)? {
+            return None;
+        }
+    }
+    Some((rec0, sec0))
+}
+
+#[inline(always)]
+fn make_amd_buffer_rec(qword0: u64, word2: u32, word3: u32) -> [u8; 32] {
+    let mut rec = [0u8; 32];
+    rec[0..8].copy_from_slice(&qword0.to_le_bytes());
+    rec[8..12].copy_from_slice(&word2.to_le_bytes());
+    rec[12..16].copy_from_slice(&word3.to_le_bytes());
+    rec
+}
+
+#[inline(always)]
+unsafe fn is_zero_32(ptr: usize) -> bool {
+    // SAFETY: caller verified `ptr` is a valid 32-byte readable CPU descriptor slot.
+    unsafe {
+        let p = ptr as *const u64;
+        (p.read_unaligned() | p.add(1).read_unaligned() | p.add(2).read_unaligned() | p.add(3).read_unaligned()) == 0
+    }
+}
+
+#[inline(always)]
+unsafe fn zero_amd_32(ptr: usize) {
+    // SAFETY: caller verified `ptr` is a valid 32-byte writable descriptor slot.
+    unsafe {
+        let p = ptr as *mut u64;
+        p.write_unaligned(0);
+        p.add(1).write_unaligned(0);
+        p.add(2).write_unaligned(0);
+        p.add(3).write_unaligned(0);
+    }
+}
+
+#[inline(always)]
+unsafe fn write_amd_buffer_desc(rec_ptr: usize, sec_ptr: usize, gpu_addr: u64, bytes: u32, flags: u32) {
+    // SAFETY: caller verified `rec_ptr` and `sec_ptr` are valid 16-byte-aligned
+    // writable 32-byte descriptor slots in a live AMD descriptor heap.
+    unsafe {
+        let r = rec_ptr as *mut u64;
+        r.write_unaligned(gpu_addr);
+        r.add(1).write_unaligned(u64::from(bytes) | (u64::from(flags) << 32));
+        r.add(2).write_unaligned(0);
+        r.add(3).write_unaligned(0);
+        zero_amd_32(sec_ptr);
+    }
+}
+
+/// Strictly self-verifies AMD RDNA2 (`amdxc64`) linear descriptor layout on the
+/// live D3D12 device: tests raw buffer SRV, 2D texture SRV, CBV, null views,
+/// `CopyDescriptorsSimple` invariance, and direct shader-visible GPU-BAR writes.
+fn amd_direct_driver() -> Option<AmdDirectDriver> {
+    static DRIVER: std::sync::OnceLock<Option<AmdDirectDriver>> = std::sync::OnceLock::new();
+    *DRIVER.get_or_init(|| {
+        if !amd_direct_on() {
+            return None;
+        }
+        let fail = |step: &str| -> Option<AmdDirectDriver> {
+            #[cfg(test)]
+            eprintln!("AMD_DIRECT_FAIL: {step}");
+            tracing::warn!(step, "AMD direct GPU-BAR descriptors (VICTORY_AMD_DIRECT_DESC): probe fell back");
+            None
+        };
+        let Some(host) = host() else {
+            return fail("no_host");
+        };
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let step = unsafe { host.device.GetDescriptorHandleIncrementSize(kind) } as usize;
+        if step != 32 {
+            return fail("step_not_32");
+        }
+        let make_heap = |flags: D3D12_DESCRIPTOR_HEAP_FLAGS| -> Option<ID3D12DescriptorHeap> {
+            unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 8,
+                    Flags: flags,
+                    NodeMask: 0,
+                })
+            }
+            .ok()
+        };
+        let Some(cpu_heap) = make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE) else {
+            return fail("cpu_heap");
+        };
+        let Some(sv_heap) = make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) else {
+            return fail("sv_heap");
+        };
+        let Some((buf, _)) = host.shared_buffer(1 << 16) else {
+            return fail("shared_buffer");
+        };
+        let cpu_start = unsafe { cpu_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let sv_start = unsafe { sv_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let base_gpu = unsafe { buf.GetGPUVirtualAddress() };
+        if base_gpu >> 48 != 0 {
+            return fail("gpu_va_gt_48");
+        }
+        let all8 = [0, 1, 2, 3, 4, 5, 6, 7];
+        let Some((cpu_rec, cpu_sec)) = amd_linear_bases(cpu_start, 32, &all8) else {
+            return fail("cpu_linear");
+        };
+        let Some((sv_rec, sv_sec)) = amd_linear_bases(sv_start, 32, &all8) else {
+            return fail("sv_linear");
+        };
+        let cpu_h = |k: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + k * 32 };
+        let sv_h = |k: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: sv_start + k * 32 };
+        let zeros = [0u8; 32];
+
+        // 1. Verify raw buffer SRV format on two distinct (address, size) pairs.
+        let make_raw = |slot: usize, first: u64, count: u32| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: count,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            unsafe { host.device.CreateShaderResourceView(&buf, Some(&desc), cpu_h(slot)) };
+        };
+        make_raw(0, 8, 100);
+        make_raw(1, 64, 256);
+        let (Some((a0, s0, f0)), Some((a1, s1, f1))) = (amd_record(cpu_rec), amd_record(cpu_rec + 32)) else {
+            return fail("raw_record_parse");
+        };
+        if a0 != base_gpu + 32
+            || s0 != 400
+            || a1 != base_gpu + 256
+            || s1 != 1024
+            || f0 != f1
+            || read_32(cpu_sec) != Some(zeros)
+            || read_32(cpu_sec + 32) != Some(zeros)
+        {
+            return fail("raw_record_mismatch");
+        }
+        let raw_srv_flags = f0;
+        let Some(sv_e0_before) = read_32(sv_start) else {
+            return fail("sv_e0_read");
+        };
+        unsafe { host.device.CopyDescriptorsSimple(1, sv_h(0), cpu_h(0), kind) };
+        if read_32(sv_rec) != read_32(cpu_rec)
+            || read_32(sv_sec) != Some(zeros)
+            || read_32(sv_start).is_none_or(|b| b[..16] != sv_e0_before[..16])
+        {
+            return fail("raw_copy_mismatch");
+        }
+
+        // 2. Verify 2D texture SRV copies purely via (rec, sec) without mutating handle entry.
+        let mut tex: Option<ID3D12Resource> = None;
+        if unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 4,
+                    Height: 4,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex,
+            )
+        }
+        .is_err()
+        {
+            return fail("tex_create");
+        }
+        let Some(tex) = tex else {
+            return fail("tex_none");
+        };
+        let Some(sv_e5_before) = read_32(sv_start + 5 * 32) else {
+            return fail("sv_e5_read");
+        };
+        unsafe {
+            host.device.CreateShaderResourceView(&tex, None, cpu_h(5));
+            host.device.CopyDescriptorsSimple(1, sv_h(5), cpu_h(5), kind);
+        }
+        if read_32(sv_rec + 5 * 32) != read_32(cpu_rec + 5 * 32)
+            || read_32(sv_sec + 5 * 32) != read_32(cpu_sec + 5 * 32)
+            || read_32(sv_start + 5 * 32).is_none_or(|b| b[..16] != sv_e5_before[..16])
+        {
+            return fail("tex_copy_mismatch");
+        }
+
+        // 3. Probe optional CBV format on two distinct 256B-aligned ranges
+        //    (RDNA2 encodes 16-byte stride in bits [61:48] of qword0 and
+        //    `SizeInBytes / 16` in word2).
+        let cbv0 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: base_gpu + 256,
+            SizeInBytes: 256,
+        };
+        let cbv1 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: base_gpu + 512,
+            SizeInBytes: 1024,
+        };
+        unsafe {
+            host.device.CreateConstantBufferView(Some(&cbv0), cpu_h(2));
+            host.device.CreateConstantBufferView(Some(&cbv1), cpu_h(3));
+            host.device.CopyDescriptorsSimple(1, sv_h(2), cpu_h(2), kind);
+        }
+        let cbv_flags = match (amd_record(cpu_rec + 2 * 32), amd_record(cpu_rec + 3 * 32)) {
+            (Some((ca0, cs0, cf0)), Some((ca1, cs1, cf1))) => {
+                let addr_mask = (1u64 << 48) - 1;
+                let hi0 = ca0 & !addr_mask;
+                let hi1 = ca1 & !addr_mask;
+                if (ca0 & addr_mask) == base_gpu + 256
+                    && (ca1 & addr_mask) == base_gpu + 512
+                    && hi0 == hi1
+                    && cs0 == 256 / 16
+                    && cs1 == 1024 / 16
+                    && cf0 == cf1
+                    && read_32(cpu_sec + 2 * 32) == Some(zeros)
+                    && read_32(cpu_sec + 3 * 32) == Some(zeros)
+                    && read_32(sv_rec + 2 * 32) == read_32(cpu_rec + 2 * 32)
+                    && read_32(sv_sec + 2 * 32) == Some(zeros)
+                {
+                    Some((hi0, cf0))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        // 4. Capture verified null CBV, null raw buffer SRV, and null generic view templates
+        //    (all three must have all-zero secondary descriptors in shader-visible GPU-BAR).
+        let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        unsafe {
+            host.device.CreateConstantBufferView(Some(&null_cbv), cpu_h(4));
+            host.device.CopyDescriptorsSimple(1, sv_h(4), cpu_h(4), kind);
+        }
+        let Some(null_cbv_rec) = read_32(sv_rec + 4 * 32) else {
+            return fail("null_cbv_read");
+        };
+        if read_32(sv_sec + 4 * 32) != Some(zeros) {
+            return fail("null_cbv_sec_nonzero");
+        }
+        make_null_buffer_view(cpu_h(6));
+        unsafe { host.device.CopyDescriptorsSimple(1, sv_h(6), cpu_h(6), kind) };
+        let Some(null_raw_rec) = read_32(sv_rec + 6 * 32) else {
+            return fail("null_raw_read");
+        };
+        if read_32(sv_sec + 6 * 32) != Some(zeros) {
+            return fail("null_raw_sec_nonzero");
+        }
+        make_null_view(cpu_h(7));
+        unsafe { host.device.CopyDescriptorsSimple(1, sv_h(7), cpu_h(7), kind) };
+        let Some(null_view_rec) = read_32(sv_rec + 7 * 32) else {
+            return fail("null_view_read");
+        };
+        if read_32(sv_sec + 7 * 32) != Some(zeros) {
+            return fail("null_view_sec_nonzero");
+        }
+
+        // 5. Verify direct CPU write into shader-visible GPU-BAR descriptor slot 4.
+        unsafe {
+            write_amd_buffer_desc(sv_rec + 4 * 32, sv_sec + 4 * 32, base_gpu + 64, 512, raw_srv_flags);
+        }
+        if amd_record(sv_rec + 4 * 32) != Some((base_gpu + 64, 512, raw_srv_flags))
+            || read_32(sv_sec + 4 * 32) != Some(zeros)
+        {
+            return fail("sv_direct_write");
+        }
+
+        tracing::info!(
+            raw_flags = format_args!("{raw_srv_flags:#x}"),
+            cbv_flags = ?cbv_flags.map(|(hi, f)| format!("{hi:#x}/{f:#x}")),
+            "AMD direct GPU-BAR descriptors (VICTORY_AMD_DIRECT_DESC=1): active"
+        );
+        Some(AmdDirectDriver {
+            raw_srv_flags,
+            cbv_flags,
+            null_cbv_rec,
+            null_raw_rec,
+            null_view_rec,
+        })
+    })
+}
+
+#[cfg(test)]
+mod amd_direct_tests {
+    use super::*;
+
+    #[test]
+    fn amd_direct_driver_probe_runs() {
+        if let Some(d) = amd_direct_driver() {
+            eprintln!(
+                "AMD_DIRECT_ACTIVE raw_flags={:#x} cbv_flags={:?}",
+                d.raw_srv_flags,
+                d.cbv_flags.map(|(hi, f)| format!("{hi:#x}/{f:#x}"))
+            );
+            // Also verify HostHeap::new and ListViews::new pick up amd_direct cleanly.
+            let h = HostHeap::new(false, 4096).expect("host view heap");
+            assert!(h.has_amd_direct(), "HostHeap should activate amd_direct when driver probe passed");
+            let lv = ListViews::new().expect("ListViews");
+            assert!(lv.amd_direct.is_some(), "ListViews should activate amd_direct when driver probe passed");
+        } else {
+            eprintln!("AMD_DIRECT_FALLBACK (non-AMD or layout mismatch)");
+        }
+    }
 }

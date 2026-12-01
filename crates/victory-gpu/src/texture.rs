@@ -755,11 +755,81 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// Fast 128-bit in-memory texture content digest: uses 4-lane hardware AES-NI
+/// (`_mm_aesenc_si128`, ~40 GB/s on Zen 3) when available, falling back to
+/// [`digest_stable`]. Disk-persisted caches (`crate::texstore`) use
+/// [`digest_stable`] directly so on-disk keys stay invariant across CPUs.
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_AES.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse4.1")
+        }) {
+            // SAFETY: runtime check confirmed AES-NI + SSE4.1 support.
+            return unsafe { digest_aesni(bytes) };
+        }
+    }
+    digest_stable(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn digest_aesni(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+    let len = bytes.len() as u64;
+    let mut s0 = _mm_set_epi64x(0xa076_1d64_78bd_642fu64 as i64, (0xe703_7ed1_a0b4_28dbu64 ^ len) as i64);
+    let mut s1 = _mm_set_epi64x(0x8ebc_6af0_9c88_c6e3u64 as i64, 0x5899_65cc_7537_4cc3u64 as i64);
+    let mut s2 = _mm_set_epi64x(0x1d8e_4e27_c47d_124fu64 as i64, 0xeb44_acca_b455_d165u64 as i64);
+    let mut s3 = _mm_set_epi64x(0x9e37_79b9_7f4a_7c15u64 as i64, 0xc2b2_ae3d_27d4_eb4fu64 as i64);
+
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 64 {
+        // SAFETY: `rem >= 64`, unaligned 128-bit loads inside `bytes`.
+        unsafe {
+            let d0 = _mm_loadu_si128(ptr as *const __m128i);
+            let d1 = _mm_loadu_si128(ptr.add(16) as *const __m128i);
+            let d2 = _mm_loadu_si128(ptr.add(32) as *const __m128i);
+            let d3 = _mm_loadu_si128(ptr.add(48) as *const __m128i);
+            s0 = _mm_aesenc_si128(s0, d0);
+            s1 = _mm_aesenc_si128(s1, d1);
+            s2 = _mm_aesenc_si128(s2, d2);
+            s3 = _mm_aesenc_si128(s3, d3);
+            ptr = ptr.add(64);
+        }
+        rem -= 64;
+    }
+    let mut tail = [0u8; 64];
+    if rem > 0 {
+        // SAFETY: `rem < 64`, valid tail slice of `bytes`.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem) };
+    }
+    let tp = tail.as_ptr();
+    // SAFETY: `tail` is a 64-byte stack array.
+    unsafe {
+        s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(tp as *const __m128i));
+        s1 = _mm_aesenc_si128(s1, _mm_loadu_si128(tp.add(16) as *const __m128i));
+        s2 = _mm_aesenc_si128(s2, _mm_loadu_si128(tp.add(32) as *const __m128i));
+        s3 = _mm_aesenc_si128(s3, _mm_loadu_si128(tp.add(48) as *const __m128i));
+    }
+    // Fold all 4 lanes + length with 3 AES rounds for full 128-bit avalanche.
+    let len_v = _mm_set_epi64x(len as i64, len.rotate_left(31) as i64);
+    let mut acc = _mm_aesenc_si128(s0, s1);
+    let acc2 = _mm_aesenc_si128(s2, s3);
+    acc = _mm_aesenc_si128(acc, acc2);
+    acc = _mm_aesenc_si128(acc, len_v);
+    acc = _mm_aesenc_si128(acc, s0);
+    let mut out = [0u8; 16];
+    // SAFETY: `out` is a 16-byte stack array.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, acc) };
+    Digest(u128::from_le_bytes(out))
+}
+
+/// Stable portable 128-bit digest of `bytes` (four lanes of folded
+/// multiplications over 64 bytes at a time), used for disk-persisted keys in
+/// `crate::texstore` and non-AES-NI CPUs.
+pub(crate) fn digest_stable(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
