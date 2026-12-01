@@ -418,6 +418,10 @@ pub(crate) struct HostHeap {
     /// Co-located raw pointer mirror + Mutex<Option<ID3D12Resource>> so the
     /// fast-path pointer check and lock acquisition share one L1/L3 cache line.
     kept: Box<[KeptSlot]>,
+    /// Occupancy bitset for `kept` (`1` = slot may hold a non-null COM ref):
+    /// lets `release_batch` and `unpin_resources` scan only occupied slots in
+    /// microseconds instead of walking 1.3M entries.
+    kept_bits: Box<[std::sync::atomic::AtomicU64]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, DynamicBits)>,
@@ -2246,6 +2250,10 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| KeptSlot::new()).collect(),
+            kept_bits: (0..((count + extra) as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3320,10 +3328,40 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     #[allow(dead_code)]
+    /// Drops any `kept` COM refs still sitting in a released dynamic range
+    /// `[first, first + n)` before returning those slots to the free ring.
+    /// Fast path checks `kept_bits` word-by-word (0 cost when all bits are 0).
+    fn clear_dynamic_kept(&self, first: u32, n: u32) {
+        let end = (first + n).min(self.count + self.dynamic);
+        let mut s = first;
+        while s < end {
+            let wi = (s as usize) >> 6;
+            let bit_off = (s & 63) as u32;
+            let chunk = (64 - bit_off).min(end - s);
+            let mask = if chunk == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << chunk) - 1) << bit_off
+            };
+            let mut active = self
+                .kept_bits
+                .get(wi)
+                .map_or(0, |w| w.load(std::sync::atomic::Ordering::Relaxed))
+                & mask;
+            while active != 0 {
+                let b = active.trailing_zeros();
+                active &= active - 1;
+                self.keep_ref(((wi << 6) as u32) + b, None);
+            }
+            s += chunk;
+        }
+    }
+
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        self.clear_dynamic_kept(first, n);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         if (at as usize) < end {
@@ -3338,6 +3376,11 @@ impl HostHeap {
     pub(crate) fn release_batch(&self, ranges: &[(u32, u32)]) {
         if ranges.is_empty() {
             return;
+        }
+        for &(first, n) in ranges {
+            if first >= self.count {
+                self.clear_dynamic_kept(first, n);
+            }
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let mut given_total = 0u32;
@@ -3354,6 +3397,66 @@ impl HostHeap {
             self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Unmakes and unpins any title descriptor slot (`0..self.count`) currently
+    /// pinning one of the raw `ID3D12Resource` pointers in `targets`.
+    ///
+    /// Safe against GPU page faults (TDR): writes a valid null descriptor first
+    /// (batched via `amd_direct` when active) and retires the old COM reference
+    /// through `host::retire_resource` so it stays alive until all in-flight GPU
+    /// submissions finish. Breaks the refcount deadlock that otherwise pins dead
+    /// textures in 64 MiB `pool_tex` blocks (`0 blocks returned`) and dead `LOOSE`
+    /// shadow windows forever.
+    pub(crate) fn unpin_resources(
+        &self,
+        targets: &std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    ) -> usize {
+        if self.sampler || targets.is_empty() {
+            return 0;
+        }
+        let mut batch = CopyBatch::new();
+        let mut unpinned = 0usize;
+        let max_words = (self.count as usize).div_ceil(64).min(self.kept_bits.len());
+        for wi in 0..max_words {
+            let mut bits = self.kept_bits[wi].load(std::sync::atomic::Ordering::Acquire);
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                let slot = ((wi << 6) as u32) + b;
+                if slot >= self.count {
+                    break;
+                }
+                let raw = self.kept[slot as usize]
+                    .ptr
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    & !KeptSlot::LOCK_BIT;
+                if raw == 0 || !targets.contains(&raw) {
+                    continue;
+                }
+                let _made = self.made.lock(slot);
+                let cur_raw = self.kept[slot as usize]
+                    .ptr
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    & !KeptSlot::LOCK_BIT;
+                if cur_raw != raw {
+                    continue;
+                }
+                self.quick_is(slot, 0);
+                self.made.set(slot, 0);
+                self.make_null_into(slot, &mut batch, true);
+                unpinned += 1;
+            }
+        }
+        if unpinned > 0 {
+            self.flush_copy_batch(&mut batch);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE (`sfence`) is baseline on x86_64; flushes WC null writes.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
+        }
+        unpinned
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -4485,6 +4588,27 @@ impl HostHeap {
         }
     }
 
+    #[inline]
+    fn set_kept_bit(&self, index: u32, present: bool) {
+        let wi = (index as usize) >> 6;
+        if let Some(w) = self.kept_bits.get(wi) {
+            let bit = 1u64 << (index & 63);
+            if present {
+                if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                    w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+                }
+            } else if w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+                && (self.kept[index as usize]
+                    .ptr
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    & !KeptSlot::LOCK_BIT)
+                    == 0
+            {
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's), avoiding
     /// COM `AddRef`/`Release` and locks when the slot already holds the
     /// exact same live resource (or `None`).
@@ -4492,8 +4616,15 @@ impl HostHeap {
         let Some(entry) = self.kept.get(index as usize) else {
             return;
         };
+        let has_res = resource.is_some();
+        if has_res {
+            self.set_kept_bit(index, true);
+        }
         if let Some(old) = entry.swap_ref(resource) {
             crate::host::retire_resource(old);
+        }
+        if !has_res {
+            self.set_kept_bit(index, false);
         }
     }
 
@@ -4502,10 +4633,17 @@ impl HostHeap {
         let Some(entry) = self.kept.get(index as usize) else {
             return;
         };
+        let has_res = resource.is_some();
+        if has_res {
+            self.set_kept_bit(index, true);
+        }
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = entry.swap_owned(resource) {
             crate::host::retire_resource(old);
+        }
+        if !has_res {
+            self.set_kept_bit(index, false);
         }
     }
 

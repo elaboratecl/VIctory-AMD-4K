@@ -116,6 +116,9 @@ fn compute_static_table_masks(shader: &crate::pipeline::Shader, groups: &[TableG
     let Some(programs) = shader.programs() else {
         return masks;
     };
+    if programs.len() != 1 {
+        return masks;
+    }
     let Some(program) = programs
         .iter()
         .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
@@ -4802,7 +4805,17 @@ impl State {
             if let Some(title) = title_first {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
                 let frame = crate::frame::current();
-                if n <= 64 {
+                if sparse_mask != 0 {
+                    // Only mark slots actually populated by this sparse table so
+                    // `sync_heaps` still mirrors and uploads bindless textures
+                    // residing in skipped holes of `title..title+n`.
+                    let mut m = sparse_mask;
+                    while m != 0 {
+                        let k = m.trailing_zeros();
+                        m &= m - 1;
+                        host.slots_tabled(title + k, 1, frame);
+                    }
+                } else if n <= 64 {
                     host.slots_tabled(title, n, frame);
                 } else {
                     for k in (0..n).filter(|&k| group.entry(k).is_some()) {

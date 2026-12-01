@@ -968,6 +968,26 @@ pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
     }
 }
 
+/// Unmakes and unpins any title descriptor slot across all shader-visible view
+/// heaps that currently pins one of the raw `ID3D12Resource` pointers in `targets`.
+#[cfg(windows)]
+pub(crate) fn unpin_host_resources(
+    targets: &std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0usize;
+    for &(_, _, ptr) in heaps.iter() {
+        // SAFETY: registered heaps stay live while `SHADER_HEAPS` is read-locked.
+        if let Some(Some(host)) = unsafe { &*(ptr as *const Heap) }.host.get() {
+            total += host.unpin_resources(targets);
+        }
+    }
+    total
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

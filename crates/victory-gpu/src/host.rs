@@ -5209,9 +5209,11 @@ impl Host {
         }
         let mem = self.video_memory();
         crate::pool::room(mem, true);
-        crate::shadow::let_go_idle();
-        crate::texture::let_go_idle();
-        crate::resource::let_go_idle();
+        if force_settle || !sweep_async() {
+            crate::shadow::let_go_idle();
+            crate::texture::let_go_idle();
+            crate::resource::let_go_idle();
+        }
         if force_settle && STARTED.load(Ordering::Acquire) == FINISHED.load(Ordering::Acquire) {
             bury_raw(u64::MAX);
         } else {
@@ -11519,13 +11521,14 @@ impl Meter {
                         "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                          levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                          {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
-                         out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free ({} blocks returned); \
+                         out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free ({} blocks returned, {} slots unpinned); \
                          {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
                         bytes >> 20,
                         whole >> 20,
                         crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
                         crate::pool::texture_room() >> 20,
                         crate::pool::texture_blocks_freed(),
+                        crate::resource::UNPINNED_SLOTS.load(Ordering::Relaxed),
                         crate::resource::SWEPT_US[0].load(Ordering::Relaxed),
                         crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
                             / 1e3

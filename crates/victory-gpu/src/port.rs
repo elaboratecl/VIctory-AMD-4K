@@ -368,22 +368,42 @@ fn bounds(regions: &[Region]) {
     BOUNDS[1].store(hi, Ordering::Relaxed);
 }
 
-/// Drops any cached 2 MiB section slab that no live `Shadow` buffer or window
-/// currently references (`Arc::strong_count == 1`), retiring its `OwnedView`
-/// so WDDM unpins the shared memory and `UnmapViewOfFile` runs cleanly.
+/// Drops any cached 2 MiB section slab or non-slab `port 1` region that no live
+/// `Shadow` buffer or window currently references (`Arc::strong_count == 1`),
+/// retiring its `OwnedView` so WDDM unpins the shared memory and `UnmapViewOfFile`
+/// runs cleanly.
 pub(crate) fn trim_slabs() {
-    let retired: Vec<Arc<OwnedView>> = {
+    let mut retired: Vec<Arc<OwnedView>> = {
         let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
         if slabs.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let idle_keys: Vec<(usize, u64)> = slabs
+                .iter()
+                .filter(|(_, owner)| Arc::strong_count(owner) == 1)
+                .map(|(&k, _)| k)
+                .collect();
+            idle_keys.into_iter().filter_map(|k| slabs.remove(&k)).collect()
         }
-        let idle_keys: Vec<(usize, u64)> = slabs
-            .iter()
-            .filter(|(_, owner)| Arc::strong_count(owner) == 1)
-            .map(|(&k, _)| k)
-            .collect();
-        idle_keys.into_iter().filter_map(|k| slabs.remove(&k)).collect()
     };
+    {
+        let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if !regions.is_empty() {
+            let before = regions.len();
+            let mut kept = Vec::with_capacity(before);
+            for r in regions.drain(..) {
+                if Arc::strong_count(&r.owner) == 1 {
+                    retired.push(r.owner);
+                } else {
+                    kept.push(r);
+                }
+            }
+            *regions = kept;
+            if regions.len() != before {
+                bounds(&regions);
+            }
+        }
+    }
     if !retired.is_empty() {
         STATS[7].fetch_add(retired.len() as u64, Ordering::Relaxed);
         for owner in retired {

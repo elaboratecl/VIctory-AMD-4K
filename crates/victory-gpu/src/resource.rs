@@ -2455,10 +2455,10 @@ pub(crate) fn let_go_idle() {
                     + crate::shadow::card_room_kept()
                     + targets_room_kept();
                 // Never let fragmented free bytes inside `pool_tex` mask raw VRAM
-                // pressure once local VRAM crosses 88%: evict idle textures so
+                // pressure once local VRAM crosses 80%: evict idle textures so
                 // old 64 MiB pool blocks can drain and return to WDDM before
                 // VRAM ever approaches budget.
-                let accounted = if used >= budget / 100 * 88 {
+                let accounted = if used >= budget / 100 * 80 {
                     used.max(effective)
                 } else {
                     effective
@@ -2472,7 +2472,7 @@ pub(crate) fn let_go_idle() {
     // `textures()` lock holds of <=256 entries so `victory-sweep` at
     // BELOW_NORMAL priority never priority-inverts `Resource::new`/`Drop`
     // for tens or thousands of milliseconds).
-    let high_vram = memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 100 * 88);
+    let high_vram = memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 100 * 80);
     const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 1_500;
     const CHUNK: usize = 256;
     let pressure_sweep_window: usize = if high_vram { 16_384 } else { 8_192 };
@@ -2503,14 +2503,16 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut to_retire = Vec::new();
+    let mut to_unpin: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
+        Default::default();
     let began = std::time::Instant::now();
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
-    const MAX_PRESSURE_SWEEP_MS: u128 = 50;
+    const MAX_PRESSURE_SWEEP_MS: u128 = 25;
     if high_vram && most != u64::MAX {
         // Under high VRAM pressure, target the 16 sparsest 64 MiB pool blocks
         // first so eviction empties whole blocks and returns physical VRAM to
-        // WDDM instead of scattering holes across 130+ heaps.
+        // WDDM instead of scattering holes across 100+ heaps.
     } else {
         crate::pool::clear_draining();
     }
@@ -2566,7 +2568,7 @@ pub(crate) fn let_go_idle() {
             }
             {
                 let all = textures();
-                for &(_, _, at) in batch {
+                for &(not_in_drain, _, at) in batch {
                     if bytes >= most || lock_checks >= pressure_max_lock_checks {
                         break;
                     }
@@ -2592,12 +2594,27 @@ pub(crate) fn let_go_idle() {
                             r.host.pool_block.store(u32::MAX, Relaxed);
                             None
                         } else {
-                            let idle = made.as_ref().is_some_and(|(host, _)| {
-                                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                                    && std::sync::Arc::strong_count(host) == 1
-                                    && crate::host::references(&host.texture) == 1
-                            });
-                            if idle && crate::texture::try_unstage(at as This) {
+                            let mut evict_now = false;
+                            if let Some((host, _)) = made.as_ref()
+                                && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                                && std::sync::Arc::strong_count(host) == 1
+                            {
+                                let refs = crate::host::references(&host.texture);
+                                if refs == 1 {
+                                    evict_now = true;
+                                } else if refs > 1
+                                    && to_unpin.len() < 2048
+                                    && (!not_in_drain
+                                        || crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES))
+                                {
+                                    // Pinned solely by `HostHeap::kept` / `ListViews`: queue
+                                    // TDR-safe null+retire so the next sweep evicts it and
+                                    // empties its 64 MiB `pool_tex` block back to WDDM.
+                                    use windows::core::Interface;
+                                    to_unpin.insert(host.texture.as_raw() as usize);
+                                }
+                            }
+                            if evict_now && crate::texture::try_unstage(at as This) {
                                 r.host.wanted.store(u32::MAX, Relaxed);
                                 r.host.used.store(0, Relaxed);
                                 r.host.pool_block.store(u32::MAX, Relaxed);
@@ -2623,7 +2640,7 @@ pub(crate) fn let_go_idle() {
             }
             std::thread::yield_now();
         }
-        if bytes >= most || bytes >= MIN_PRESSURE_SWEEP_PROGRESS_BYTES {
+        if bytes >= most || bytes >= MIN_PRESSURE_SWEEP_PROGRESS_BYTES || !to_unpin.is_empty() {
             PRESSURE_STREAK.store(0, Relaxed);
             LAST_EMPTY_PRESSURE_MS.store(0, Relaxed);
         } else {
@@ -2647,6 +2664,9 @@ pub(crate) fn let_go_idle() {
         let mut cursor = if whole { 0 } else { FROM.load(Relaxed) };
         let mut looked = 0usize;
         while looked < total {
+            if began.elapsed().as_millis() >= MAX_PRESSURE_SWEEP_MS {
+                break;
+            }
             let step = CHUNK.min(total - looked);
             let mut chunk_count = 0usize;
             let mut last_at = 0usize;
@@ -2734,11 +2754,24 @@ pub(crate) fn let_go_idle() {
     for host in to_retire {
         crate::host::retire(host);
     }
+    let unpinned = if !to_unpin.is_empty() {
+        crate::descriptor::unpin_host_resources(&to_unpin)
+    } else {
+        0
+    };
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
-    if went > 0 {
+    if went > 0 || unpinned > 0 {
         crate::descriptor::host::bump_texture_view_epoch();
+    }
+    if unpinned > 0 {
+        UNPINNED_SLOTS.fetch_add(unpinned as u64, Relaxed);
+        crate::host::trail(|| {
+            format!("sweep: unpinned {unpinned} idle texture descriptor slots from HostHeap::kept so 64 MiB pool blocks can drain")
+        });
+    }
+    if went > 0 {
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -2753,6 +2786,11 @@ pub(crate) fn let_go_idle() {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Total idle texture/shadow descriptor slots unpinned from `HostHeap::kept`
+/// so evicted textures and windows can release VRAM/RAM back to WDDM.
+#[cfg(windows)]
+pub(crate) static UNPINNED_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the

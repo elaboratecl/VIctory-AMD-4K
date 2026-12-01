@@ -3659,6 +3659,8 @@ pub(crate) fn let_go_idle() {
         // instead of ballooning `shared_copies_mb[1]` under 16 GB RAM pressure.
         crate::descriptor::host::request_list_views_drain_throttled(if vram_critical { 4_000 } else { 8_000 });
     }
+    let mut to_unpin: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
+        Default::default();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3670,11 +3672,26 @@ pub(crate) fn let_go_idle() {
         let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
         let mut gone_keys: Vec<(u64, u64)> = Vec::new();
         for (&key, s) in map.iter() {
-            if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
+            if Arc::strong_count(s) != 1 {
                 continue;
             }
             let used = s.used.load(Ordering::Relaxed);
             let vram_only = s.card_direct() || s.mapped;
+            let refs = crate::host::references(&s.buffer);
+            if refs != 1 {
+                if refs > 1 && to_unpin.len() < 512 {
+                    let idle_here = if vram_only {
+                        !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
+                    } else {
+                        crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES)
+                    };
+                    if idle_here {
+                        use windows::core::Interface;
+                        to_unpin.insert(s.buffer.as_raw() as usize);
+                    }
+                }
+                continue;
+            }
             if vram_only {
                 if !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
                     eligible_vram.push((used, key));
@@ -3707,6 +3724,15 @@ pub(crate) fn let_go_idle() {
         }
         gone_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
+    if !to_unpin.is_empty() {
+        let unpinned = crate::descriptor::unpin_host_resources(&to_unpin);
+        if unpinned > 0 {
+            crate::resource::UNPINNED_SLOTS.fetch_add(unpinned as u64, Ordering::Relaxed);
+            crate::host::trail(|| {
+                format!("sweep: unpinned {unpinned} idle shadow window descriptor slots from HostHeap::kept")
+            });
+        }
+    }
     if !gone.is_empty() {
         for shadow in &gone {
             shadow.mark_removed();
