@@ -3679,13 +3679,15 @@ pub(crate) fn let_go_idle() {
             let vram_only = s.card_direct() || s.mapped;
             let refs = crate::host::references(&s.buffer);
             if refs != 1 {
-                if refs > 1 && to_unpin.len() < 512 {
+                if refs > 1 && to_unpin.len() < 128 {
                     let idle_here = if vram_only {
                         !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
                     } else {
                         crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES)
                     };
-                    if idle_here {
+                    // Only unpin `LOOSE` windows whose title memory is unmapped
+                    // so live bindless buffers are never nulled out mid-scene.
+                    if idle_here && !crate::texture::committed(s.start as *const u8, 1) {
                         use windows::core::Interface;
                         to_unpin.insert(s.buffer.as_raw() as usize);
                     }

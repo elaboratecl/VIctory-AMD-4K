@@ -2603,15 +2603,22 @@ pub(crate) fn let_go_idle() {
                                 if refs == 1 {
                                     evict_now = true;
                                 } else if refs > 1
-                                    && to_unpin.len() < 2048
+                                    && to_unpin.len() < 256
+                                    && stale_checks < 256
+                                    && r.host.placed.load(Relaxed)
                                     && (!not_in_drain
                                         || crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES))
                                 {
-                                    // Pinned solely by `HostHeap::kept` / `ListViews`: queue
-                                    // TDR-safe null+retire so the next sweep evicts it and
-                                    // empties its 64 MiB `pool_tex` block back to WDDM.
-                                    use windows::core::Interface;
-                                    to_unpin.insert(host.texture.as_raw() as usize);
+                                    // ONLY unpin from `HostHeap::kept` when the title itself has
+                                    // unmapped the texture's pages (`!committed`): bindless
+                                    // textures (asphalt, road signs, walls) do not bump `used`
+                                    // on draw, so unpinning still-mapped textures turns live
+                                    // world surfaces pitch-black.
+                                    stale_checks += 1;
+                                    if !crate::texture::committed(r.data().cast_const(), 1) {
+                                        use windows::core::Interface;
+                                        to_unpin.insert(host.texture.as_raw() as usize);
+                                    }
                                 }
                             }
                             if evict_now && crate::texture::try_unstage(at as This) {
@@ -2706,12 +2713,31 @@ pub(crate) fn let_go_idle() {
                             r.host.pool_block.store(u32::MAX, Relaxed);
                             None
                         } else {
-                            let idle = made.as_ref().is_some_and(|(host, _)| {
-                                crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
-                                    && std::sync::Arc::strong_count(host) == 1
-                                    && crate::host::references(&host.texture) == 1
-                            });
-                            if idle && crate::texture::try_unstage(at as This) {
+                            let mut evict_now = false;
+                            if let Some((host, _)) = made.as_ref()
+                                && crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
+                                && std::sync::Arc::strong_count(host) == 1
+                            {
+                                let refs = crate::host::references(&host.texture);
+                                if refs == 1 {
+                                    evict_now = true;
+                                } else if refs > 1
+                                    && to_unpin.len() < 128
+                                    && (stale
+                                        || (stale_checks < STALE_CHECKS
+                                            && chunk_stale < 8
+                                            && r.host.placed.load(Relaxed)
+                                            && {
+                                                stale_checks += 1;
+                                                chunk_stale += 1;
+                                                !crate::texture::committed(r.data().cast_const(), 1)
+                                            }))
+                                {
+                                    use windows::core::Interface;
+                                    to_unpin.insert(host.texture.as_raw() as usize);
+                                }
+                            }
+                            if evict_now && crate::texture::try_unstage(at as This) {
                                 r.host.wanted.store(u32::MAX, Relaxed);
                                 r.host.used.store(0, Relaxed);
                                 r.host.pool_block.store(u32::MAX, Relaxed);
