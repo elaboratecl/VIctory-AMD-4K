@@ -2868,11 +2868,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            // (Renderer port #6: shared, a look only.)
-            let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-            if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
-        });
+        && (PROTECTED.any(first, first + 1)
+            || (!cfg!(test) && port_guard() && VIEWS.any(first, first + 1))
+            || {
+                // (Renderer port #6: shared, a look only.)
+                let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
+                if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
+            });
     if !known && !is_view(start, end) {
         return None;
     }

@@ -1219,9 +1219,11 @@ pub(crate) struct HostTexture {
     /// many levels the copy put in (its views show them).
     pub(crate) prefill: std::sync::Mutex<Option<(u32, std::sync::Arc<Vec<u8>>)>>,
     pub(crate) prefilled: std::sync::atomic::AtomicU32,
-    /// The texture's flags (asked once: the runtime takes 100 ns to say, and
-    /// every texture of every draw is asked about).
+    /// The texture's flags, format, and mip count (asked once: the runtime takes
+    /// ~100 ns per `GetDesc()` COM call, and every texture of every draw asks).
     flags: u32,
+    desc_format: i32,
+    desc_mips: u16,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2753,11 +2755,24 @@ impl HostTexture {
         self.flags
     }
 
+    #[inline]
+    pub(crate) fn desc_format(&self) -> i32 {
+        self.desc_format
+    }
+
+    #[inline]
+    pub(crate) fn desc_mips(&self) -> u16 {
+        self.desc_mips
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let desc_format = desc.Format.0;
+        let desc_mips = desc.MipLevels;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -2774,6 +2789,8 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            desc_format,
+            desc_mips,
         }
     }
 
@@ -2786,7 +2803,10 @@ impl HostTexture {
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let desc_format = desc.Format.0;
+        let desc_mips = desc.MipLevels;
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2801,6 +2821,8 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            desc_format,
+            desc_mips,
         }
     }
 }

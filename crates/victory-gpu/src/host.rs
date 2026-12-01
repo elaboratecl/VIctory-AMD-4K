@@ -3221,6 +3221,60 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// Moves only the resource-holding collections out into a `Deferred` for
+    /// `Held` / `bury_lag`, keeping the integer-only dedup tables (`bound`,
+    /// `refreshed`, `gpu_written`, `filled`, `textures`) and plain scratch vecs
+    /// allocated in place across command-list resets (~4,100 resets/sec).
+    fn take_for_held(&mut self) -> Deferred {
+        let held = Deferred {
+            closed_front: self.closed_front.take(),
+            copies: std::mem::take(&mut self.copies),
+            uploads: std::mem::take(&mut self.uploads),
+            upload_bytes: std::mem::take(&mut self.upload_bytes),
+            kept: std::mem::take(&mut self.kept),
+            bound: Default::default(),
+            refreshed: Default::default(),
+            gpu_written: Default::default(),
+            filled: Default::default(),
+            textures: Default::default(),
+            writes: Vec::new(),
+            backs: std::mem::take(&mut self.backs),
+            back_wanted: Vec::new(),
+            texture_backs: std::mem::take(&mut self.texture_backs),
+            budget_zeroed: false,
+            indirect_readable: 0,
+        };
+        self.bound.clear();
+        if self.bound.capacity() > 4096 {
+            self.bound.shrink_to(256);
+        }
+        self.refreshed.clear();
+        if self.refreshed.capacity() > 4096 {
+            self.refreshed.shrink_to(256);
+        }
+        self.gpu_written.clear();
+        if self.gpu_written.capacity() > 4096 {
+            self.gpu_written.shrink_to(256);
+        }
+        self.filled.clear();
+        if self.filled.capacity() > 4096 {
+            self.filled.shrink_to(256);
+        }
+        self.textures.clear();
+        if self.textures.capacity() > 4096 {
+            self.textures.shrink_to(256);
+        }
+        self.writes.clear();
+        self.back_wanted.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+        held
+    }
+
+    fn clear_preserving_capacity(&mut self) {
+        drop(self.take_for_held());
+    }
 }
 
 impl Drop for Deferred {
@@ -7883,7 +7937,7 @@ impl HostList {
             give_prelude(prelude);
         }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear_preserving_capacity();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.plane_clobbered.store(false, Ordering::Relaxed);
@@ -7927,7 +7981,7 @@ impl HostList {
     /// through `bury_lag` while the list and its allocator reset immediately.
     pub(crate) fn take_held(&self) -> Held {
         Held {
-            _deferred: std::mem::take(&mut *self.deferred()),
+            _deferred: self.deferred().take_for_held(),
             _states: std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner())),
             _twins: std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner())),
             _coming: self.coming.lock().unwrap_or_else(|e| e.into_inner()).take(),
@@ -9258,23 +9312,37 @@ pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::Build
 pub(crate) struct AddressHash(u64);
 
 impl std::hash::Hasher for AddressHash {
+    #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.0 ^ (self.0 >> 32)
     }
-    fn write(&mut self, bytes: &[u8]) {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.write_u64(chunk);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.write_u32(chunk);
+            bytes = &bytes[4..];
+        }
         for &b in bytes {
-            self.write_usize(usize::from(b));
+            self.write_u64(u64::from(b));
         }
     }
+    #[inline]
     fn write_usize(&mut self, n: usize) {
-        let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = h ^ (h >> 32);
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
+    #[inline]
     fn write_u64(&mut self, n: u64) {
-        self.write_usize(n as usize);
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
+    #[inline]
     fn write_u32(&mut self, n: u32) {
-        self.write_usize(n as usize);
+        self.0 = (self.0.rotate_left(5) ^ u64::from(n)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
 

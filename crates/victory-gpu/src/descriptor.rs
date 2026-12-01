@@ -793,15 +793,16 @@ pub(crate) fn sync_line(frames: f64) {
             amd_refused as f64 / frames
         );
     }
-    let [lv_hits, lv_misses, lv_clears, lv_content] =
-        [0, 1, 2, 3].map(|i| host::LIST_VIEWS_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [lv_hits, lv_misses, lv_clears, lv_content, lv_eph_wraps] =
+        [0, 1, 2, 3, 4].map(|i| host::LIST_VIEWS_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if lv_hits + lv_misses > 0 {
         tracing::info!(
-            "ListViews per-frame cache (VICTORY_LIST_VIEWS_FRAME): {:.0} hits, {:.0} misses ({:.0} content hits), {:.1} clears/frame",
+            "ListViews per-frame cache (VICTORY_LIST_VIEWS_FRAME): {:.0} hits, {:.0} misses ({:.0} tex content hits), {:.1} clears/frame ({:.1} ephemeral wraps/frame)",
             lv_hits as f64 / frames,
             lv_misses as f64 / frames,
             lv_content as f64 / frames,
             lv_clears as f64 / frames,
+            lv_eph_wraps as f64 / frames,
         );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));

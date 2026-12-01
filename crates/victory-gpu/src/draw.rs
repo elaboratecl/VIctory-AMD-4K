@@ -4653,9 +4653,9 @@ impl State {
             let port_cbv_on = crate::port_cbv::on();
             let mut shareable = share;
             let mut share_tex_mask = 0u64;
-            // The whole range: a shader may index past the entries its
-            // used-resource list names (descriptor arrays).
-            for k in 0..n {
+            let mut run_slot = |mut lv: Option<&mut crate::descriptor::host::ListViewsSession<'_>>,
+                                copy_batch: &mut crate::descriptor::host::CopyBatch,
+                                k: u32| {
                 let index = first + k;
                 let words = if (k as usize) < 64 {
                     cached_words[k as usize]
@@ -4664,11 +4664,11 @@ impl State {
                     unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
                 };
                 if words[0] != crate::descriptor::VIEW_TAG {
-                    host.make_null_into(index, &mut copy_batch);
+                    host.make_null_into(index, copy_batch);
                     if group.entry(k).is_some() {
                         once!(slot, "a table entry without a view");
                     }
-                    continue;
+                    return;
                 }
                 // Fast path when `PORT_CBV=0`: inline constant views never live
                 // in `ListViews`, so skip the TLS HashMap miss + double `view_at`.
@@ -4683,7 +4683,7 @@ impl State {
                     crate::phase2_prof::inc_by(crate::phase2_prof::c::CBV_OK_COPY_BYTES, u64::from(size));
                     let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                         host.make_null(index);
-                        continue;
+                        return;
                     };
                     let slot = (std::ptr::from_ref(heap) as usize, index);
                     list.defer_constants(to, address as *const u8, size as usize, slot);
@@ -4697,26 +4697,26 @@ impl State {
                         b
                     };
                     host.constant_at_known(index, &buffer, gpu, gpu.saturating_sub(base), size);
-                    continue;
+                    return;
                 }
                 // A view this list has made before: its descriptor copied in a
                 // coalesced batch, and nothing more if nothing changed since.
                 let used = group.entry(k);
                 let is_selected = used.is_none() && selected.binary_search(&k).is_ok();
-                if list_views
+                if let Some(session) = lv.as_deref_mut()
                     && words[0] == crate::descriptor::VIEW_TAG
-                    && let Some((mut listed, listed_view_opt)) = {
+                    && let Some((made_idx, mut listed, listed_view_opt)) = {
                         let _p2_li = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_LISTED);
                         let tested = TESTED_DEPTH.get();
-                        host.make_listed_into(
-                            recording,
+                        session.make_listed_into(
+                            host,
                             words,
                             index,
                             list.write_epoch(),
                             tested.0,
                             used.map(|u| u.kind),
                             is_selected,
-                            &mut copy_batch,
+                            copy_batch,
                         )
                     }
                 {
@@ -4733,17 +4733,15 @@ impl State {
                             let epoch = list.write_epoch();
                             let wgen = GPU_WRITE_GEN.get() as usize;
                             if listed.ready.0 != epoch || listed.ready.1 != wgen {
-                                if let Some((shadow, address, size)) =
-                                    crate::descriptor::host::listed_cbv_shadow(recording, words)
-                                {
+                                if let Some((shadow, address, size)) = session.cbv_shadow_at(made_idx) {
                                     self.refresh_cbv_pages(list, &shadow, address, size);
                                 }
                                 listed.ready = (epoch, wgen, false);
-                                crate::descriptor::host::note_listed(recording, words, listed);
+                                session.note_listed_at(made_idx, listed);
                             }
                             crate::port_cbv::shadow_direct(listed.cbv_size);
                         }
-                        continue;
+                        return;
                     }
                     if listed.kind == Some(victory_shader::native::ResourceType::Cbv) {
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
@@ -4781,9 +4779,9 @@ impl State {
                         share_tex_mask |= 1u64 << k;
                     }
                     if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                        session.note_listed_at(made_idx, listed);
                     }
-                    continue;
+                    return;
                 }
                 match crate::descriptor::view_from_words(words) {
                     Some(View::Constant(address, size)) => {
@@ -4839,7 +4837,7 @@ impl State {
                                             self.refresh_cbv_pages(list, &shadow, address, size);
                                             crate::port_cbv::shadow_direct(size);
                                         }
-                                        continue;
+                                        return;
                                     }
                                     crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_UNALIGNED);
                                     crate::port_cbv::copied(false);
@@ -4852,7 +4850,7 @@ impl State {
                         crate::phase2_prof::inc_by(crate::phase2_prof::c::CBV_OK_COPY_BYTES, u64::from(size));
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
-                            continue;
+                            return;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
@@ -4896,12 +4894,32 @@ impl State {
                     None => {
                         {
                             let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
-                            host.make_null_into(index, &mut copy_batch);
+                            host.make_null_into(index, copy_batch);
                         }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
+                }
+            };
+            // The whole range: a shader may index past the entries its
+            // used-resource list names (descriptor arrays).
+            if list_views {
+                if host
+                    .with_list_views(recording, &mut copy_batch, |session, copy_batch| {
+                        for k in 0..n {
+                            run_slot(Some(session), copy_batch, k);
+                        }
+                    })
+                    .is_none()
+                {
+                    for k in 0..n {
+                        run_slot(None, &mut copy_batch, k);
+                    }
+                }
+            } else {
+                for k in 0..n {
+                    run_slot(None, &mut copy_batch, k);
                 }
             }
             {
