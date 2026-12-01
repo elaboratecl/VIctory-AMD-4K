@@ -1253,7 +1253,9 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
-    made: std::sync::Mutex<Option<Made>>,
+    /// `RwLock` so concurrent `victory-list` threads reading shared G-buffer,
+    /// shadow, and LUT textures never serialize on an exclusive mutex.
+    made: std::sync::RwLock<Option<Made>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1274,6 +1276,10 @@ struct Hosted {
     /// How many largest levels its host copy is made without, for want of
     /// room ([`reduce_levels`]; 0: all of them).
     reduced: std::sync::atomic::AtomicU32,
+    /// Texture pool 64 MiB block index holding this resource's current host
+    /// copy (`u32::MAX` when unpooled or evicted). Lock-free mirror for
+    /// sparse-block eviction prioritization in [`let_go_idle`].
+    pool_block: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1485,7 +1491,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.mip_levels > 1 {
         crate::texlate::viewed(this as usize, first);
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
@@ -1511,6 +1517,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         r.host.used.store(0, Relaxed);
+        r.host.pool_block.store(u32::MAX, Relaxed);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1709,7 +1716,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && r.host.made.read().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1721,7 +1728,23 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // Lock-shared fast path: 99.9%+ of calls hit an already-made texture and
+    // run concurrently across all 6-8 translating threads without contending on
+    // an exclusive mutex.
+    {
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = made.as_ref() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            return Some(existing.clone());
+        }
+        if !make || r.host.refused.load(Relaxed) {
+            return None;
+        }
+    }
+    let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1793,11 +1816,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let (texture, pooled) = match texture {
-            Some(texture) => (Some(texture), false),
+        let (texture, pool_block) = match texture {
+            Some(texture) => (Some(texture), None),
             None => match host_texture(&r.desc.from_level(base), r.host.state, clear) {
-                Some((texture, pooled)) => (Some(texture), pooled),
-                None => (None, false),
+                Some((texture, pool_block)) => (Some(texture), pool_block),
+                None => (None, None),
             },
         };
         let Some(texture) = texture else {
@@ -1806,7 +1829,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // permanently kill a texture on a transient memory/OOM dip.
             let transient = crate::residency::upload_refused()
                 || crate::host::emergency_pressure()
-                || !room_lately();
+                || !room_lately()
+                || crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 100 * 90);
             if !transient {
                 r.host.refused.store(true, Relaxed);
             }
@@ -1829,7 +1855,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
-        host.pooled = pooled;
+        host.pooled = pool_block.is_some();
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1848,6 +1874,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        r.host.pool_block.store(pool_block.unwrap_or(u32::MAX), Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -1958,19 +1985,24 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
         // used.
         Some([budget, used, ..]) => {
             let pool_free = crate::pool::texture_room();
-            // When `pool_tex` already has >=256 MiB of pre-allocated free blocks
-            // and raw DXGI VRAM is still under 94% of budget, reusing those existing
-            // blocks allocates 0 bytes of new VRAM: never starve textures into
-            // `null_no_room` (black surfaces) while hundreds of MiB sit idle in
-            // the texture pool.
-            if pool_free >= (256 << 20) && used < budget / 100 * 94 {
+            // Once VRAM crosses 93% of budget, `pool::texture` stops creating
+            // new 64 MiB heaps (reuse-only mode) and `host_texture_as` refuses
+            // committed fallbacks for filled textures. Allow admission whenever
+            // the pool already holds >=128 MiB of pre-allocated free space so
+            // bindless textures keep reusing existing blocks instead of
+            // deadlocking into `null_no_room` / `refused_no_room` with 0 new VRAM.
+            let reuse_only = budget > 0 && used >= budget / 100 * 93;
+            if pool_free >= (128 << 20)
+                && !crate::host::emergency_pressure()
+                && (reuse_only || (pool_free >= (256 << 20) && targets_room_kept() == 0))
+            {
                 return true;
             }
             // While the PC's memory is short, windows of title memory come
             // first: textures stop three points earlier, so the card keeps
             // room for them (`crate::shadow::ram_tight`).
             let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
-            used < budget / 100 * 95
+            used < budget / 100 * 93
                 && used.saturating_sub(pool_free)
                     + crate::shadow::card_room_kept()
                     + targets_room_kept()
@@ -2075,7 +2107,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
         return None;
     }
     let memory = r.data() as u64;
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
     Some(match made.as_ref() {
         Some((host, _)) => (2, host.bytes, memory),
         None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
@@ -2130,7 +2162,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
             if !fills(&r.desc) {
                 continue;
             }
-            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
             match made.as_ref() {
                 Some((host, _)) => copies.push(match &host.tiled {
                     Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
@@ -2296,7 +2328,7 @@ pub(crate) fn idle_census() -> [u64; 3] {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
         let used = r.host.used.load(Relaxed);
-        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Ok(made) = r.host.made.try_read() else { continue };
         let Some((host, _)) = made.as_ref() else { continue };
         if !host.filled {
             continue;
@@ -2404,15 +2436,28 @@ pub(crate) fn let_go_idle() {
     let began = std::time::Instant::now();
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
+    const MAX_PRESSURE_SWEEP_MS: u128 = 50;
+    if high_vram && most != u64::MAX {
+        // Under high VRAM pressure, target the 16 sparsest 64 MiB pool blocks
+        // first so eviction empties whole blocks and returns physical VRAM to
+        // WDDM instead of scattering holes across 130+ heaps.
+    } else {
+        crate::pool::clear_draining();
+    }
     if most != u64::MAX {
+        let drain_blocks = if high_vram { crate::pool::sparse_blocks(16) } else { Vec::new() };
         // Pressured sweep: gather idle candidates in micro-chunks of `CHUNK`
-        // (releasing `textures()` between chunks), sort oldest-first, then
-        // evict in micro-chunks (re-verifying membership in `all` before deref).
-        let mut by_age: Vec<(u64, usize)> = Vec::new();
+        // (releasing `textures()` between chunks), prioritize textures inside
+        // sparse draining blocks then oldest-first, and evict within a bounded
+        // wall-clock budget so a sweep never drags on for seconds under CPU load.
+        let mut by_age: Vec<(bool, u64, usize)> = Vec::new();
         let mut pressure_scanned = 0usize;
         let mut full_len = 0usize;
         let mut cursor = PRESSURE_FROM.load(Relaxed);
         while pressure_scanned < pressure_sweep_window {
+            if began.elapsed().as_millis() >= MAX_PRESSURE_SWEEP_MS / 2 {
+                break;
+            }
             let step = CHUNK.min(pressure_sweep_window - pressure_scanned);
             let mut chunk_count = 0usize;
             let mut last_at = 0usize;
@@ -2426,7 +2471,9 @@ pub(crate) fn let_go_idle() {
                     let r = unsafe { &*(at as *const Resource) };
                     let used = r.host.used.load(Relaxed);
                     if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                        by_age.push((used & 0xffff_ffff, at));
+                        let block = r.host.pool_block.load(Relaxed);
+                        let in_drain = block != u32::MAX && drain_blocks.binary_search(&block).is_ok();
+                        by_age.push((!in_drain, used & 0xffff_ffff, at));
                     }
                 }
             }
@@ -2441,12 +2488,15 @@ pub(crate) fn let_go_idle() {
         PRESSURE_FROM.store(cursor, Relaxed);
         by_age.sort_unstable();
         for batch in by_age.chunks(CHUNK) {
-            if bytes >= most || lock_checks >= pressure_max_lock_checks {
+            if bytes >= most
+                || lock_checks >= pressure_max_lock_checks
+                || began.elapsed().as_millis() >= MAX_PRESSURE_SWEEP_MS
+            {
                 break;
             }
             {
                 let all = textures();
-                for &(_, at) in batch {
+                for &(_, _, at) in batch {
                     if bytes >= most || lock_checks >= pressure_max_lock_checks {
                         break;
                     }
@@ -2464,11 +2514,12 @@ pub(crate) fn let_go_idle() {
                     }
                     lock_checks += 1;
                     let gone = {
-                        let Ok(mut made) = r.host.made.try_lock() else {
+                        let Ok(mut made) = r.host.made.try_write() else {
                             continue;
                         };
                         if made.is_none() {
                             r.host.used.store(0, Relaxed);
+                            r.host.pool_block.store(u32::MAX, Relaxed);
                             None
                         } else {
                             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -2479,6 +2530,7 @@ pub(crate) fn let_go_idle() {
                             if idle && crate::texture::try_unstage(at as This) {
                                 r.host.wanted.store(u32::MAX, Relaxed);
                                 r.host.used.store(0, Relaxed);
+                                r.host.pool_block.store(u32::MAX, Relaxed);
                                 made.take()
                             } else {
                                 None
@@ -2555,11 +2607,12 @@ pub(crate) fn let_go_idle() {
                         continue;
                     }
                     let gone = {
-                        let Ok(mut made) = r.host.made.try_lock() else {
+                        let Ok(mut made) = r.host.made.try_write() else {
                             continue;
                         };
                         if made.is_none() {
                             r.host.used.store(0, Relaxed);
+                            r.host.pool_block.store(u32::MAX, Relaxed);
                             None
                         } else {
                             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -2570,6 +2623,7 @@ pub(crate) fn let_go_idle() {
                             if idle && crate::texture::try_unstage(at as This) {
                                 r.host.wanted.store(u32::MAX, Relaxed);
                                 r.host.used.store(0, Relaxed);
+                                r.host.pool_block.store(u32::MAX, Relaxed);
                                 made.take()
                             } else {
                                 None
@@ -2648,7 +2702,7 @@ pub(crate) fn targets_census() -> [u64; 12] {
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
         let Some((host, twin)) = made.as_ref() else {
             continue;
         };
@@ -2709,7 +2763,7 @@ pub(crate) fn census() -> [u64; 10] {
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
         match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
@@ -2924,19 +2978,19 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<u32>)> {
     host_texture_as(desc, state, clear, false)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`). Returns `(resource, pooled)`.
+/// tiles level by level (`crate::tiles`). Returns `(resource, pool_block)`.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<u32>)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2998,19 +3052,30 @@ fn host_texture_as(
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        if let Some((t, block)) = unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
             )
+        } {
+            crate::host::name(&t, || {
+                format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+            });
+            return Some((t, Some(block)));
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Some((t, true));
+        // When VRAM is already in reuse-only territory (>=93% budget) and the
+        // texture did not fit in any existing pool block, never fall through to
+        // `CreateCommittedResource` and push WDDM over budget.
+        if crate::pool::on()
+            && host
+                .video_memory()
+                .is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 100 * 93)
+        {
+            return None;
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3062,7 +3127,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|t| (t, false))
+    texture.map(|t| (t, None))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -3195,7 +3260,7 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: Hosted {
-            made: std::sync::Mutex::new(None),
+            made: std::sync::RwLock::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3207,6 +3272,7 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             reduced: std::sync::atomic::AtomicU32::new(0),
+            pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

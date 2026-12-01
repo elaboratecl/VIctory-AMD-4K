@@ -3709,6 +3709,7 @@ pub(crate) fn let_go_idle() {
             shadow.mark_removed();
         }
         BUFFERS_REMOVED.fetch_add(1, Ordering::SeqCst);
+        HELD_ROUND.fetch_add(1, Ordering::Release);
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -3836,6 +3837,10 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.in_place() {
+            list.keep_in_place(self);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -5965,11 +5970,82 @@ impl FoundCache {
     }
 }
 
+/// Monotonic round bumped whenever buffers/windows are removed so translating
+/// threads' strong TLS [`HELD`] caches drop stale references promptly.
+static HELD_ROUND: AtomicU64 = AtomicU64::new(1);
+
+/// Strong-`Arc` TLS cache entry for translating threads (`VICTORY_FOUND_HELD`,
+/// on by default): avoids `Weak::upgrade()` CAS loops and `fence(SeqCst)` on
+/// the 100k+ `shadow::lookup` hits per frame.
+type HeldEntry = (u64, u64, u64, u64, Option<Arc<Shadow>>);
+
+struct HeldCache {
+    frame: u64,
+    round: u64,
+    kept: bool,
+    spans: [HeldEntry; FOUND_SPANS],
+    span_next: usize,
+    exact: Vec<HeldEntry>,
+}
+
+impl HeldCache {
+    const fn new() -> Self {
+        Self {
+            frame: 0,
+            round: 0,
+            kept: false,
+            spans: [const { (0, 0, 0, 0, None) }; FOUND_SPANS],
+            span_next: 0,
+            exact: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn fresh(&mut self) {
+        let frame = crate::frame::current();
+        let round = HELD_ROUND.load(Ordering::Acquire);
+        if self.kept && (round != self.round || frame.saturating_sub(self.frame) >= 8) {
+            self.clear();
+        }
+        self.frame = frame;
+        self.round = round;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear(&mut self) {
+        if !std::mem::take(&mut self.kept) {
+            return;
+        }
+        for slot in &mut self.spans {
+            *slot = (0, 0, 0, 0, None);
+        }
+        for slot in &mut self.exact {
+            slot.4 = None;
+            slot.2 = 0;
+        }
+    }
+}
+
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`] and [`LOOSE`], by safe
     /// span and by exact ask: the same buffers and windows are asked about draw
     /// after draw, from six threads, each time through the maps' locks and nodes.
     static FOUND: std::cell::RefCell<FoundCache> = const { std::cell::RefCell::new(FoundCache::new()) };
+    /// Strong-`Arc` mirror of [`FOUND`] used exclusively by `victory-list-*`
+    /// translation threads (and flushed whenever they park via [`let_go_held`]).
+    static HELD: std::cell::RefCell<HeldCache> = const { std::cell::RefCell::new(HeldCache::new()) };
+}
+
+/// Drops any strong `Arc<Shadow>` entries cached on the current thread so
+/// idle windows can be evicted while the thread is parked.
+pub(crate) fn let_go_held() {
+    let _ = HELD.try_with(|h| h.borrow_mut().clear());
+}
+
+#[inline]
+fn held_here() -> bool {
+    crate::list::thin::translating() && crate::toggled!("VICTORY_FOUND_HELD")
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5982,17 +6058,54 @@ fn exact_key_len(len: u64, any: bool) -> u64 {
     (len & ((1u64 << 63) - 1)) | (u64::from(any) << 63)
 }
 
+#[inline]
 fn found_at(address: u64, key_len: u64) -> usize {
     let h = (address ^ key_len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 52) as usize % FOUND_MOST
+    (h >> 52) as usize & (FOUND_MOST - 1)
+}
+
+#[inline]
+fn touch_window(shadow: &Shadow, address: u64, end: u64, len: u64) {
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if len <= 1 {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    let b_changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let l_changed = LOOSE_CHANGED.load(Ordering::SeqCst);
+    let b_changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let l_changed = LOOSE_CHANGED.load(Ordering::Acquire);
     let key_len = exact_key_len(len, any);
+    if held_here() {
+        let shadow = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.fresh();
+            for (start, safe_end, b_at, _, shadow) in &h.spans {
+                if *b_at == b_changed && address >= *start && end <= *safe_end {
+                    return shadow.clone();
+                }
+            }
+            let (a, n, b_at, l_at, shadow) = h.exact.get(found_at(address, key_len))?;
+            ((*a, *n, *b_at) == (address, key_len, b_changed) && (*l_at == 0 || *l_at == l_changed))
+                .then(|| shadow.clone())
+                .flatten()
+        })?;
+        if shadow.window {
+            touch_window(&shadow, address, end, len);
+        }
+        return Some(shadow);
+    }
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         for (start, safe_end, b_at, _, shadow) in &f.spans {
@@ -6005,29 +6118,16 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             .then(|| shadow.upgrade())
             .flatten()
     })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    if BUFFERS_CHANGED.load(Ordering::SeqCst) != b_changed {
+    // `Weak::upgrade()` on x86-64 executes `lock cmpxchg` (full barrier),
+    // ordering the strong count increment before the generation recheck below.
+    if BUFFERS_CHANGED.load(Ordering::Acquire) != b_changed {
         return None;
     }
     if shadow.window {
-        if LOOSE_CHANGED.load(Ordering::SeqCst) != l_changed {
+        if LOOSE_CHANGED.load(Ordering::Acquire) != l_changed {
             return None;
         }
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if len <= 1 {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
+        touch_window(&shadow, address, end, len);
     }
     Some(shadow)
 }
@@ -6036,6 +6136,18 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// Pass `l_changed = 0` for `BUFFERS` entries (immune to `LOOSE` changes).
 fn remember(address: u64, len: u64, any: bool, b_changed: u64, l_changed: u64, shadow: &Arc<Shadow>) {
     let key_len = exact_key_len(len, any);
+    if held_here() {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.fresh();
+            if h.exact.is_empty() {
+                h.exact.resize_with(FOUND_MOST, || (0, 0, 0, 0, None));
+            }
+            h.exact[found_at(address, key_len)] = (address, key_len, b_changed, l_changed, Some(shadow.clone()));
+            h.kept = true;
+        });
+        return;
+    }
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.exact.is_empty() {
@@ -6049,6 +6161,25 @@ fn remember(address: u64, len: u64, any: bool, b_changed: u64, l_changed: u64, s
 /// guaranteed to resolve to `shadow` for every query contained in it while
 /// `BUFFERS_CHANGED == changed`.
 fn remember_span(start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    if held_here() {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.fresh();
+            h.kept = true;
+            for slot in &mut h.spans {
+                if slot.0 == start && slot.1 == safe_end {
+                    slot.2 = changed;
+                    slot.3 = 0;
+                    slot.4 = Some(shadow.clone());
+                    return;
+                }
+            }
+            let i = h.span_next;
+            h.span_next = (i + 1) & (FOUND_SPANS - 1);
+            h.spans[i] = (start, safe_end, changed, 0, Some(shadow.clone()));
+        });
+        return;
+    }
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         for slot in &mut f.spans {
@@ -6083,6 +6214,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     if let Some(entry) = buffers().remove(&(start, resource)) {
+        HELD_ROUND.fetch_add(1, Ordering::Release);
         if let Some(shadow) = entry.shadow {
             shadow.mark_removed();
         }

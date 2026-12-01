@@ -374,10 +374,22 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+thread_local! {
+    /// True on `victory-list-*` command-list translation threads.
+    static TRANSLATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current thread is one of our `victory-list-*` translation workers.
+#[inline]
+pub(crate) fn translating() -> bool {
+    TRANSLATING.with(|c| c.get())
+}
+
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
+            TRANSLATING.with(|c| c.set(true));
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
@@ -386,7 +398,17 @@ fn start() {
                     loop {
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            None => {
+                                // Release any strong TLS `Arc<Shadow>` cache entries before parking
+                                // so idle shadow windows can be evicted promptly.
+                                drop(ready);
+                                crate::shadow::let_go_held();
+                                ready = held(&READY);
+                                if let Some(r) = ready.pop_front() {
+                                    break r;
+                                }
+                                ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                            }
                         }
                     }
                 };

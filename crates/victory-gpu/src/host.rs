@@ -1902,6 +1902,9 @@ pub(crate) struct HostList {
     /// `DEPTH_READ`) first-use texture transitions: reading a new texture does
     /// not invalidate already-ready SRV caches in the same pass.
     write_epoch: std::sync::atomic::AtomicU64,
+    /// Last in-place Port 1 `Arc<Shadow>` pointer already pinned by this list,
+    /// letting `Shadow::refresh()` on in-place buffers exit lock-free in 2 insns.
+    last_in_place: std::sync::atomic::AtomicUsize,
     resets: std::sync::atomic::AtomicU32,
     oom_retired: AtomicBool,
     /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
@@ -3162,11 +3165,16 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// The pipelines [`HostList::bind_pipeline`] kept, by address.
+    /// In-place Port 1 shadows pinned until this list resets (no `Step::Refresh`
+    /// work needed at submit time since the GPU reads title memory directly).
+    kept_in_place: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// The pipelines [`HostList::bind_pipeline`] and in-place shadows kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Single-entry hot dedup for consecutive identical `defer_refresh` keys.
+    last_refresh: (usize, usize, usize),
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3226,6 +3234,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.last_refresh = (0, 0, 0);
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -3241,8 +3250,10 @@ impl Deferred {
             uploads: std::mem::take(&mut self.uploads),
             upload_bytes: std::mem::take(&mut self.upload_bytes),
             kept: std::mem::take(&mut self.kept),
+            kept_in_place: std::mem::take(&mut self.kept_in_place),
             bound: Default::default(),
             refreshed: Default::default(),
+            last_refresh: (0, 0, 0),
             gpu_written: Default::default(),
             filled: Default::default(),
             textures: Default::default(),
@@ -3258,6 +3269,7 @@ impl Deferred {
             self.bound.shrink_to(256);
         }
         self.refreshed.clear();
+        self.last_refresh = (0, 0, 0);
         if self.refreshed.capacity() > 4096 {
             self.refreshed.shrink_to(256);
         }
@@ -3295,6 +3307,7 @@ impl Drop for Deferred {
         self.closed_front = None;
         self.copies.clear();
         self.kept.clear();
+        self.kept_in_place.clear();
         self.backs.clear();
         self.texture_backs.clear();
         let uploads = std::mem::take(&mut self.uploads);
@@ -5323,6 +5336,7 @@ impl Host {
             coming: Mutex::default(),
             epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+            last_in_place: std::sync::atomic::AtomicUsize::new(0),
             resets: std::sync::atomic::AtomicU32::new(0),
             oom_retired: AtomicBool::new(false),
             plane_clobbered: AtomicBool::new(false),
@@ -7950,6 +7964,7 @@ impl HostList {
             give_prelude(prelude);
         }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.last_in_place.store(0, Ordering::Relaxed);
         self.deferred().clear_preserving_capacity();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8708,6 +8723,22 @@ impl HostList {
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
+    /// Keeps an in-place Port 1 shadow alive until this list resets without
+    /// hashing sub-ranges into `deferred.refreshed` or scheduling no-op
+    /// `Step::Refresh` work at submit time.
+    #[inline]
+    pub(crate) fn keep_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.last_in_place.load(Ordering::Relaxed) == ptr {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if deferred.bound.insert(ptr) {
+            deferred.kept_in_place.push(shadow.clone());
+        }
+        self.last_in_place.store(ptr, Ordering::Relaxed);
+    }
+
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
     /// intervenes), keeping the copy alive until the list is reset.
@@ -8719,6 +8750,10 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.last_refresh == key {
+            return;
+        }
+        deferred.last_refresh = key;
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
@@ -11400,12 +11435,13 @@ impl Meter {
                         "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                          levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                          {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
-                         out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
+                         out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free ({} blocks returned); \
                          {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
                         bytes >> 20,
                         whole >> 20,
                         crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
                         crate::pool::texture_room() >> 20,
+                        crate::pool::texture_blocks_freed(),
                         crate::resource::SWEPT_US[0].load(Ordering::Relaxed),
                         crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
                             / 1e3

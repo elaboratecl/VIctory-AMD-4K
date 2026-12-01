@@ -4450,9 +4450,9 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words). Cache up to
-            // 64 records on the stack so the population loop avoids re-reading
-            // title memory on a `fresh_tables` miss.
-            let mut cached_words = [[0u32; 3]; 64];
+            // 64 records on the stack without zero-initializing unused slots.
+            let mut cached_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
+            let cached_len = (n as usize).min(64);
             let key = {
                 let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
                 let mut h = RecordHash::default();
@@ -4461,11 +4461,15 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
                     if (k as usize) < 64 {
-                        cached_words[k as usize] = w;
+                        cached_words[k as usize].write(w);
                     }
                     h.add(w);
                 }
                 (table, n, h.0)
+            };
+            // SAFETY: indices `0..cached_len` were initialized in the loop above.
+            let cached_slice: &[[u32; 3]] = unsafe {
+                std::slice::from_raw_parts(cached_words.as_ptr().cast(), cached_len)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -4482,7 +4486,7 @@ impl State {
                 if let Some(shared) = shared_tables(cache_key, |tables| {
                     tables.get(&cache_key).and_then(std::sync::Weak::upgrade)
                 })
-                .filter(|s| s.matches(&cached_words[..n as usize], share_gens.0, share_gens.1, share_gens.2))
+                .filter(|s| s.matches(cached_slice, share_gens.0, share_gens.1, share_gens.2))
                 {
                     SHARE_TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
                     if let Some(title) = title_first {
@@ -4504,7 +4508,11 @@ impl State {
                         FreshTable {
                             first: shared.first,
                             epoch: 0,
-                            ready: Vec::new(),
+                            ready: Few::default(),
+                            reads_group: 0,
+                            reads_len: 0,
+                            reads_complete: false,
+                            reads: [const { None }; 8],
                         },
                     );
                     self.shared_held.push(shared);
@@ -4512,6 +4520,7 @@ impl State {
                     SHARE_TABLE_STATS[1].fetch_add(1, Ordering::Relaxed);
                 }
             }
+            let group_id = std::ptr::from_ref(group) as usize;
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
@@ -4531,10 +4540,34 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                // Fast zero-lookup replay using pre-resolved `ReadTarget`s captured
+                // when this `FreshTable` was populated for the same `group`: skips
+                // `view_words`/`view_at`, `placed_texture`, and `shadow::find`.
+                if known.reads_complete && known.reads_group == group_id && selected.is_empty() {
+                    for entry in &known.reads[..usize::from(known.reads_len)] {
+                        if let Some((kind, target)) = entry {
+                            readable_target(list, *kind, target);
+                        }
+                    }
+                    let depth = TESTED_DEPTH.get().1;
+                    TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                    if once {
+                        let epoch = list.write_epoch();
+                        if known.epoch != epoch {
+                            known.epoch = epoch;
+                            known.ready.clear();
+                        }
+                        if known.ready.len() < 16 {
+                            known.ready.push((reader, depth));
+                        }
+                    }
+                    made.push((slot, first * 32));
+                    continue;
+                }
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let k = u.table_offset_dwords / 8;
-                    let w = if (k as usize) < 64 && u.table_offset_dwords.is_multiple_of(8) {
-                        cached_words[k as usize]
+                    let w = if (k as usize) < cached_slice.len() && u.table_offset_dwords.is_multiple_of(8) {
+                        cached_slice[k as usize]
                     } else {
                         // SAFETY: a descriptor slot in title memory.
                         unsafe { ((table + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() }
@@ -4564,8 +4597,8 @@ impl State {
                     if group.entry(k).is_some() {
                         continue;
                     }
-                    let w = if (k as usize) < 64 {
-                        cached_words[k as usize]
+                    let w = if (k as usize) < cached_slice.len() {
+                        cached_slice[k as usize]
                     } else {
                         // SAFETY: a descriptor slot in title memory.
                         unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
@@ -4624,7 +4657,6 @@ impl State {
                     made.push((slot, u32::MAX));
                     continue;
                 };
-                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
                 first
             };
             // The title's own slots of this table: what the draw reads of
@@ -4653,12 +4685,17 @@ impl State {
             let port_cbv_on = crate::port_cbv::on();
             let mut shareable = share;
             let mut share_tex_mask = 0u64;
+            let mut fresh_reads: [Option<(ResourceType, crate::descriptor::host::ReadTarget)>; 8] =
+                [const { None }; 8];
+            let mut fresh_reads_len = 0u8;
+            let mut fresh_reads_complete = selected.is_empty()
+                && entries.iter().all(|u| u.kind == ResourceType::Cbv || u.table_offset_dwords.is_multiple_of(8));
             let mut run_slot = |mut lv: Option<&mut crate::descriptor::host::ListViewsSession<'_>>,
                                 copy_batch: &mut crate::descriptor::host::CopyBatch,
                                 k: u32| {
                 let index = first + k;
-                let words = if (k as usize) < 64 {
-                    cached_words[k as usize]
+                let words = if (k as usize) < cached_slice.len() {
+                    cached_slice[k as usize]
                 } else {
                     // SAFETY: a descriptor slot in title memory.
                     unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
@@ -4705,17 +4742,19 @@ impl State {
                 let is_selected = used.is_none() && selected.binary_search(&k).is_ok();
                 if let Some(session) = lv.as_deref_mut()
                     && words[0] == crate::descriptor::VIEW_TAG
-                    && let Some((made_idx, mut listed, listed_view_opt)) = {
+                    && let Some((made_idx, mut listed, read_target_opt)) = {
                         let _p2_li = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_LISTED);
                         let tested = TESTED_DEPTH.get();
                         session.make_listed_into(
                             host,
+                            list,
                             words,
                             index,
                             list.write_epoch(),
                             tested.0,
                             used.map(|u| u.kind),
                             is_selected,
+                            share,
                             copy_batch,
                         )
                     }
@@ -4747,6 +4786,21 @@ impl State {
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
                     }
                     let kind = used.map(|u| u.kind).or_else(|| is_selected.then_some(()).and(listed.kind));
+                    if fresh_reads_complete
+                        && let Some(u) = used
+                        && u.kind != ResourceType::Cbv
+                    {
+                        if let Some(rt) = read_target_opt.as_ref().cloned().or_else(|| session.read_target_at(made_idx)) {
+                            if (fresh_reads_len as usize) < fresh_reads.len() {
+                                fresh_reads[fresh_reads_len as usize] = Some((u.kind, rt));
+                                fresh_reads_len += 1;
+                            } else {
+                                fresh_reads_complete = false;
+                            }
+                        } else {
+                            fresh_reads_complete = false;
+                        }
+                    }
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
@@ -4754,9 +4808,9 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = listed_view_opt {
+                        } else if let Some(ref target) = read_target_opt {
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            readable_target(list, kind, target);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
@@ -4874,6 +4928,9 @@ impl State {
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
+                        if fresh_reads_complete && used.is_some_and(|u| u.kind != ResourceType::Cbv) {
+                            fresh_reads_complete = false;
+                        }
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
                         }
@@ -4926,6 +4983,18 @@ impl State {
                 let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
                 host.flush_copy_batch(&mut copy_batch);
             }
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    epoch: 0,
+                    ready: Few::default(),
+                    reads_group: if fresh_reads_complete { group_id } else { 0 },
+                    reads_len: fresh_reads_len,
+                    reads_complete: fresh_reads_complete,
+                    reads: fresh_reads,
+                },
+            );
             if share {
                 if shareable
                     && share_gens
@@ -4943,7 +5012,7 @@ impl State {
                         shadow_gen: share_gens.1,
                         tex_epoch: share_gens.2,
                         tex_mask: share_tex_mask,
-                        words: cached_words[..n as usize].into(),
+                        words: cached_slice.into(),
                     });
                     let cache_key = (host.heap.as_raw() as usize, (key.1, key.2));
                     shared_tables(cache_key, |tables| {
@@ -5748,6 +5817,10 @@ impl<T: Copy, const N: usize> Few<T, N> {
             self.many.push(what);
         }
     }
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.many.clear();
+    }
 }
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
@@ -5771,7 +5844,14 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: Few<((usize, usize, bool, usize), bool), 4>,
+    /// Pre-resolved non-CBV `ReadTarget`s for `reads_group` when `reads_complete`
+    /// is true, eliminating `view_words`/`view_at`/`shadow::find` on `fresh_tables`
+    /// hits after a `write_epoch` bump.
+    reads_group: usize,
+    reads_len: u8,
+    reads_complete: bool,
+    reads: [Option<(ResourceType, crate::descriptor::host::ReadTarget)>; 8],
 }
 
 /// Read-only dynamic descriptor table shared across command lists within one frame
@@ -5863,6 +5943,69 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+/// Fast-path [`readable`] using a pre-resolved [`ReadTarget`] cached on
+/// `ListView` or `FreshTable`, skipping `placed_texture` locks and redundant
+/// `shadow::find` lookups.
+fn readable_target(list: &HostList, kind: ResourceType, target: &crate::descriptor::host::ReadTarget) {
+    let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
+    const UNORDERED_ACCESS: u32 = 0x8;
+    match target {
+        crate::descriptor::host::ReadTarget::None => {}
+        crate::descriptor::host::ReadTarget::Buffer { shadow, address, len } => {
+            shadow.refresh(list, *address, *len);
+            if kind == ResourceType::Uav {
+                if STORES.get() || !write_skip() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(*address, *len, 0);
+                    shadow.gpu_writes(list, *address, *len);
+                    note_write(*address, *len);
+                    crate::port_cbv::mark_gpu_written(shadow.id());
+                    GPU_WRITE_GEN.set(GPU_WRITE_GEN.get().wrapping_add(1));
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                        crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, *len);
+                    }
+                }
+            }
+        }
+        crate::descriptor::host::ReadTarget::TextureSrv { resource, first_mip } => {
+            if kind != ResourceType::Srv {
+                return;
+            }
+            let aliased = crate::resource::alias_of(*resource as This)
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            if !aliased
+                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && t.flags() & 0x7 == 0
+            {
+                crate::texture::upload_from(list, *resource as This, *first_mip);
+            }
+            list.twin_use(*resource as This, false, false);
+            let (tested, _) = TESTED_DEPTH.get();
+            let state = if tested != 0 && tested == *resource {
+                TESTED_DEPTH.set((tested, true));
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, *resource as This, state);
+        }
+        crate::descriptor::host::ReadTarget::TextureUav { resource } => {
+            if kind != ResourceType::Uav {
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(*resource as This);
+            list.texture_written(*resource as This);
+            if !list.twin_use(*resource as This, true, true) {
+                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            }
+        }
     }
 }
 

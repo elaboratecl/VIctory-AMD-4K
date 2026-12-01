@@ -3368,8 +3368,10 @@ impl HostHeap {
             };
             if must_clear {
                 batch.flush(self);
-                let is_drain = keep_across && views.drain_epoch != cur_drain;
-                views.clear_preserving_capacity(cur_sg, cur_drain, !is_drain);
+                // Always retire old `ListViews` COM refs through `host::retire`
+                // so dynamic slots never need per-slot `HostHeap::keep_ref`
+                // spinlocks or COM AddRef/Release churn.
+                views.clear_preserving_capacity(cur_sg, cur_drain, true);
                 LIST_VIEWS_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if views.shadow_gen != cur_sg {
                 views.shadow_gen = cur_sg;
@@ -3391,14 +3393,16 @@ impl HostHeap {
     fn make_listed_in_session(
         &self,
         session: &mut ListViewsSession<'_>,
+        list: &crate::host::HostList,
         words: [u32; 3],
         index: u32,
         epoch: u64,
         tested_depth: usize,
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
+        keep_in_heap: bool,
         batch: &mut CopyBatch,
-    ) -> Option<(usize, Listed, Option<View>)> {
+    ) -> Option<(usize, Listed, Option<ReadTarget>)> {
         let views = &mut *session.views;
         let recording = session.recording;
         let cur_sg = session.cur_sg;
@@ -3592,6 +3596,7 @@ impl HostHeap {
                     kept,
                     shadows: [Some(shadow.clone()), None],
                     cbv_shadow: (direct_kind == 2).then_some((shadow, address, size)),
+                    read_target: ReadTarget::None,
                     listed,
                     listed_recording: recording,
                     tex_epoch: cur_te,
@@ -3693,6 +3698,13 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
+                let read_target = resolve_read_target(&view);
+                let mut shadows = shadows;
+                if shadows[0].is_none()
+                    && let ReadTarget::Buffer { ref shadow, .. } = read_target
+                {
+                    shadows[0] = Some(shadow.clone());
+                }
                 let idx = views.alloc_entry(ListView {
                     view,
                     main_at,
@@ -3701,6 +3713,7 @@ impl HostHeap {
                     kept,
                     shadows,
                     cbv_shadow: None,
+                    read_target,
                     listed,
                     listed_recording: recording,
                     tex_epoch: cur_te,
@@ -3712,7 +3725,7 @@ impl HostHeap {
                 idx as usize
             }
         };
-            let made = &views.entries[made_idx];
+            let made = &mut views.entries[made_idx];
             // In shadow_mode == 2, if this cached CBV range later acquired GPU
             // writes, fall back to the normal CBV path for this draw.
             if made.listed.cbv_direct == 2
@@ -3728,20 +3741,43 @@ impl HostHeap {
             batch.push_main(self, index, slot_handle(made.main_at));
             if made.twin && twins {
                 batch.push_twin(self, self.raw + index, slot_handle(made.twin_at));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                if !self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             } else {
                 self.clear_twin_into(index, batch);
             }
-            self.keep_ref(index, made.kept.as_ref());
+            // Dynamic slots (`index >= self.count`) owned by this list already
+            // have their `kept` COM refs held by `ListViews` (and retired via
+            // `host::retire` on wrap/clear/remove), so skip per-slot `KeptSlot`
+            // spinlock + COM AddRef/Release unless sharing across lists.
+            if keep_in_heap || index < self.count {
+                self.keep_ref(index, made.kept.as_ref());
+            }
             let effective_kind = kind_override.or_else(|| is_selected.then_some(()).and(made.listed.kind));
-            let need_view = made.listed.cbv_direct == 0
+            let need_read = made.listed.cbv_direct == 0
                 && effective_kind.is_some_and(|k| {
                     !(k == victory_shader::native::ResourceType::Srv
                         && made.listed.ready.0 == epoch
                         && made.listed.ready.1 == tested_depth)
                 });
-            let view = need_view.then(|| made.view.clone());
-            Some((made_idx, made.listed, view))
+            let read_target = if need_read {
+                // Zero-clone fast path for in-place Port 1 buffer SRVs: pin
+                // the shadow lock-free in 2 instructions and mark ready here.
+                if effective_kind == Some(victory_shader::native::ResourceType::Srv)
+                    && let ReadTarget::Buffer { ref shadow, .. } = made.read_target
+                    && shadow.in_place()
+                {
+                    list.keep_in_place(shadow);
+                    made.listed.ready = (epoch, tested_depth, false);
+                    None
+                } else {
+                    Some(made.read_target.clone())
+                }
+            } else {
+                None
+            };
+            Some((made_idx, made.listed, read_target))
     }
 
     /// Flushes any pending batched descriptor copies for a dynamic table.
@@ -3857,6 +3893,7 @@ impl HostHeap {
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
         if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             null_buffer_view(self.at(self.raw + index));
@@ -3867,6 +3904,7 @@ impl HostHeap {
     /// Batched [`clear_twin`] into `batch` when pre-built null templates are enabled.
     fn clear_twin_into(&self, index: u32, batch: &mut CopyBatch) {
         if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             if let Some(src) = staged_null_handle(0) {
@@ -7916,55 +7954,111 @@ mod tests {
 }
 
 /// Stack-allocated batch of `(dst_slot, src_handle)` descriptor copies for a
-/// dynamic table, flushed as contiguous `CopyDescriptors` runs.
+/// dynamic table, flushed as contiguous `CopyDescriptors` runs. Uses
+/// `MaybeUninit` so creating a batch per table does zero stack `memset`.
 pub(crate) struct CopyBatch {
-    main: [(u32, D3D12_CPU_DESCRIPTOR_HANDLE); Self::CAP],
+    main: [std::mem::MaybeUninit<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)>; Self::CAP],
     main_len: usize,
-    twins: [(u32, D3D12_CPU_DESCRIPTOR_HANDLE); Self::CAP],
+    twins: [std::mem::MaybeUninit<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)>; Self::CAP],
     twin_len: usize,
 }
 
 impl CopyBatch {
     const CAP: usize = 64;
 
+    #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            main: [(0, D3D12_CPU_DESCRIPTOR_HANDLE::default()); Self::CAP],
+            main: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
             main_len: 0,
-            twins: [(0, D3D12_CPU_DESCRIPTOR_HANDLE::default()); Self::CAP],
+            twins: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
             twin_len: 0,
         }
     }
 
     #[inline]
+    fn main_slice(&self) -> &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)] {
+        // SAFETY: indices `0..self.main_len` were initialized via `.write(...)`.
+        unsafe { std::slice::from_raw_parts(self.main.as_ptr().cast(), self.main_len) }
+    }
+
+    #[inline]
+    fn twin_slice(&self) -> &[(u32, D3D12_CPU_DESCRIPTOR_HANDLE)] {
+        // SAFETY: indices `0..self.twin_len` were initialized via `.write(...)`.
+        unsafe { std::slice::from_raw_parts(self.twins.as_ptr().cast(), self.twin_len) }
+    }
+
+    #[inline]
     fn push_main(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
         if self.main_len == Self::CAP {
-            heap.copy_runs(&self.main[..self.main_len]);
+            heap.copy_runs(self.main_slice());
             self.main_len = 0;
         }
-        self.main[self.main_len] = (dst, src);
+        self.main[self.main_len].write((dst, src));
         self.main_len += 1;
     }
 
     #[inline]
     fn push_twin(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
         if self.twin_len == Self::CAP {
-            heap.copy_runs(&self.twins[..self.twin_len]);
+            heap.copy_runs(self.twin_slice());
             self.twin_len = 0;
         }
-        self.twins[self.twin_len] = (dst, src);
+        self.twins[self.twin_len].write((dst, src));
         self.twin_len += 1;
     }
 
     fn flush(&mut self, heap: &HostHeap) {
         if self.main_len > 0 {
-            heap.copy_runs(&self.main[..self.main_len]);
+            heap.copy_runs(self.main_slice());
             self.main_len = 0;
         }
         if self.twin_len > 0 {
-            heap.copy_runs(&self.twins[..self.twin_len]);
+            heap.copy_runs(self.twin_slice());
             self.twin_len = 0;
         }
+    }
+}
+
+/// Pre-resolved read/write target for `draw::readable_target`, cached on
+/// [`ListView`] and `FreshTable` so hits skip `View::clone`, `placed_texture`
+/// locks, and redundant `shadow::find` lookups.
+#[derive(Clone)]
+pub(crate) enum ReadTarget {
+    None,
+    Buffer {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+    },
+    TextureSrv {
+        resource: usize,
+        first_mip: u32,
+    },
+    TextureUav {
+        resource: usize,
+    },
+}
+
+pub(crate) fn resolve_read_target(view: &View) -> ReadTarget {
+    let placed = placed_texture(view);
+    let v = placed.as_ref().unwrap_or(view);
+    if let Some((shadow, address, len)) = buffer_copy(v) {
+        return ReadTarget::Buffer { shadow, address, len };
+    }
+    match v {
+        View::Shader(resource, desc) => {
+            let first_mip = match (&placed, desc) {
+                (Some(_), Some(d)) => crate::resource::first_mip(d),
+                _ => 0,
+            };
+            ReadTarget::TextureSrv {
+                resource: *resource,
+                first_mip,
+            }
+        }
+        View::Unordered(resource, _, _) => ReadTarget::TextureUav { resource: *resource },
+        _ => ReadTarget::None,
     }
 }
 
@@ -7997,6 +8091,7 @@ struct ListView {
     /// so hits verify per-shadow `is_removed()` without wiping the whole cache.
     shadows: [Option<std::sync::Arc<crate::shadow::Shadow>>; 2],
     cbv_shadow: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u32)>,
+    read_target: ReadTarget,
     listed: Listed,
     listed_recording: u64,
     tex_epoch: u64,
@@ -8069,15 +8164,28 @@ impl ListViewsSession<'_> {
     pub(crate) fn make_listed_into(
         &mut self,
         heap: &HostHeap,
+        list: &crate::host::HostList,
         words: [u32; 3],
         index: u32,
         epoch: u64,
         tested_depth: usize,
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
+        keep_in_heap: bool,
         batch: &mut CopyBatch,
-    ) -> Option<(usize, Listed, Option<View>)> {
-        heap.make_listed_in_session(self, words, index, epoch, tested_depth, kind_override, is_selected, batch)
+    ) -> Option<(usize, Listed, Option<ReadTarget>)> {
+        heap.make_listed_in_session(
+            self,
+            list,
+            words,
+            index,
+            epoch,
+            tested_depth,
+            kind_override,
+            is_selected,
+            keep_in_heap,
+            batch,
+        )
     }
 
     #[inline]
@@ -8090,6 +8198,11 @@ impl ListViewsSession<'_> {
     #[inline]
     pub(crate) fn cbv_shadow_at(&self, idx: usize) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u32)> {
         self.views.entries.get(idx)?.cbv_shadow.clone()
+    }
+
+    #[inline]
+    pub(crate) fn read_target_at(&self, idx: usize) -> Option<ReadTarget> {
+        Some(self.views.entries.get(idx)?.read_target.clone())
     }
 }
 
@@ -8221,9 +8334,12 @@ impl ListViews {
                 // Prevent pointer ABA if the freed texture's `ID3D12Resource*` is reused.
                 self.tex_content.clear();
             }
-            e.kept = None;
+            if let Some(kept) = e.kept.take() {
+                crate::host::retire_resource(kept);
+            }
             e.shadows = [None, None];
             e.cbv_shadow = None;
+            e.read_target = ReadTarget::None;
             self.free_entries.push(idx);
         }
     }
@@ -8241,6 +8357,7 @@ impl ListViews {
                 let kept = e.kept.take();
                 let shadows = std::mem::take(&mut e.shadows);
                 let cbv = e.cbv_shadow.take();
+                e.read_target = ReadTarget::None;
                 if kept.is_some() || shadows[0].is_some() || shadows[1].is_some() || cbv.is_some() {
                     old_refs.push((kept, shadows, cbv));
                 }
@@ -8273,6 +8390,7 @@ impl ListViews {
                     let kept = e.kept.take();
                     let shadows = std::mem::take(&mut e.shadows);
                     let cbv = e.cbv_shadow.take();
+                    e.read_target = ReadTarget::None;
                     if kept.is_some() || shadows[0].is_some() || shadows[1].is_some() || cbv.is_some() {
                         old_refs.push((kept, shadows, cbv));
                     }
