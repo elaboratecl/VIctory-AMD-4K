@@ -1559,10 +1559,11 @@ static PLACED_BY_ADDR: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usiz
 static UNMAPPED_RANGES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// Placed `Resource` pointers whose descriptor slots were just unpinned in the
-/// previous sweep so the next sweep evicts them immediately once the GPU fence
-/// drops `HostHeap::kept`'s retired COM ref (instead of waiting for a full scan).
+/// previous sweep `(resource_ptr, retry_count)` so the next sweep evicts them
+/// immediately once the GPU fence drops `HostHeap::kept`'s retired COM ref
+/// (retrying up to 3 sweeps if the fence is still in flight).
 #[cfg(windows)]
-static UNPINNED_PENDING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static UNPINNED_PENDING: std::sync::Mutex<Vec<(usize, u8)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(windows)]
 pub(crate) fn note_unmapped_range(at: usize, len: usize) {
@@ -2475,10 +2476,10 @@ pub(crate) fn let_go_idle() {
     let now_sweep = crate::host::now_ms();
     let mut to_unpin: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
         Default::default();
-    let mut next_pending: Vec<usize> = Vec::new();
+    let mut next_pending: Vec<(usize, u8)> = Vec::new();
     // Fast follow-up: immediately evict ghost textures whose descriptor slots
     // were unpinned on the previous sweep once their retired COM refs drop.
-    let prev_pending: Vec<usize> = {
+    let prev_pending: Vec<(usize, u8)> = {
         let mut p = UNPINNED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if p.is_empty() {
             Vec::new()
@@ -2495,7 +2496,7 @@ pub(crate) fn let_go_idle() {
                 break;
             }
             let all = textures();
-            for &at in batch {
+            for &(at, tries) in batch {
                 if !all.contains(&at) {
                     continue;
                 }
@@ -2504,13 +2505,24 @@ pub(crate) fn let_go_idle() {
                 if !fills(&r.desc) || crate::texture::host_wrote(at) || r.host.used.load(Relaxed) == 0 {
                     continue;
                 }
+                let mut still_waiting = false;
                 let gone = {
                     let Ok(mut made) = r.host.made.try_write() else {
+                        if tries < 3 {
+                            next_pending.push((at, tries + 1));
+                        }
                         continue;
                     };
-                    let can_evict = made.as_ref().is_some_and(|(host, _)| {
-                        std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
-                    });
+                    let can_evict = if let Some((host, _)) = made.as_ref() {
+                        let ready =
+                            std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1;
+                        if !ready {
+                            still_waiting = true;
+                        }
+                        ready
+                    } else {
+                        false
+                    };
                     if can_evict && crate::texture::try_unstage(at as This) {
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
@@ -2521,6 +2533,9 @@ pub(crate) fn let_go_idle() {
                         None
                     }
                 };
+                if still_waiting && tries < 3 {
+                    next_pending.push((at, tries + 1));
+                }
                 if let Some((host, _)) = gone {
                     r.host.gone.store(true, Relaxed);
                     STALE_GONE[0].fetch_add(1, Relaxed);
@@ -2684,7 +2699,7 @@ pub(crate) fn let_go_idle() {
                                     if refs > 1 {
                                         to_unpin.insert(host.texture.as_raw() as usize);
                                     }
-                                    next_pending.push(at);
+                                    next_pending.push((at, 0));
                                 }
                             }
                         }
@@ -2734,15 +2749,17 @@ pub(crate) fn let_go_idle() {
         match memory {
             Some([budget, used, ..]) if keep => {
                 let pool_free = crate::pool::texture_room();
+                let pool_tex_mb = crate::pool::memory()[0];
                 let effective = used.saturating_sub(pool_free)
                     + crate::shadow::card_room_kept()
                     + targets_room_kept();
                 // Never let fragmented free bytes inside `pool_tex` mask raw VRAM
-                // pressure once local VRAM crosses 80%: evict idle textures so
-                // old 64 MiB pool blocks can drain and return to WDDM before
-                // VRAM ever approaches budget.
-                let accounted = if used >= budget / 100 * 80 {
-                    used.max(effective)
+                // pressure once local VRAM crosses 80%, AND proactively start
+                // pressured eviction when `pool_tex` >= 4,608 MiB with < 512 MiB
+                // free so ghosts clear BEFORE the pool hits its soft cap.
+                let pool_tight = pool_tex_mb >= 4_608 && pool_free < (512 << 20);
+                let accounted = if used >= budget / 100 * 80 || pool_tight {
+                    used.max(effective).max(if pool_tight { budget / 100 * 82 } else { 0 })
                 } else {
                     effective
                 };
@@ -2755,11 +2772,12 @@ pub(crate) fn let_go_idle() {
     // `textures()` lock holds of <=256 entries so `victory-sweep` at
     // BELOW_NORMAL priority never priority-inverts `Resource::new`/`Drop`
     // for tens or thousands of milliseconds).
-    let high_vram = memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 100 * 80);
+    let high_vram = memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 100 * 80)
+        || (crate::pool::memory()[0] >= 4_608 && crate::pool::texture_room() < (512 << 20));
     const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 1_500;
     const CHUNK: usize = 256;
     let pressure_sweep_window: usize = if high_vram { 16_384 } else { 8_192 };
-    let pressure_max_lock_checks: usize = if high_vram { 1_024 } else { 512 };
+    let pressure_max_lock_checks: usize = if high_vram { 3_072 } else { 1_024 };
     const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
     static PRESSURE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PRESSURE_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2801,10 +2819,11 @@ pub(crate) fn let_go_idle() {
     if most != u64::MAX && !skip_pressure {
         let drain_blocks = if high_vram { crate::pool::sparse_blocks(16) } else { Vec::new() };
         // Pressured sweep: gather idle candidates in micro-chunks of `CHUNK`
-        // (releasing `textures()` between chunks), prioritize textures inside
-        // sparse draining blocks then oldest-first, and evict within a bounded
-        // wall-clock budget so a sweep never drags on for seconds under CPU load.
-        let mut by_age: Vec<(bool, u64, usize)> = Vec::new();
+        // (releasing `textures()` between chunks), prioritize UNCHECKED textures
+        // before recently-verified live boot textures (`recently_live`), then
+        // sparse draining blocks, then oldest-first so permanent boot textures
+        // never starve streaming ghost eviction.
+        let mut by_age: Vec<(bool, bool, u64, usize)> = Vec::new();
         let mut pressure_scanned = 0usize;
         let mut full_len = 0usize;
         let mut cursor = PRESSURE_FROM.load(Relaxed);
@@ -2827,7 +2846,8 @@ pub(crate) fn let_go_idle() {
                     if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                         let block = r.host.pool_block.load(Relaxed);
                         let in_drain = block != u32::MAX && drain_blocks.binary_search(&block).is_ok();
-                        by_age.push((!in_drain, used & 0xffff_ffff, at));
+                        let recently_live = now_sweep.saturating_sub(r.host.checked_at.load(Relaxed)) < 25_000;
+                        by_age.push((recently_live, !in_drain, used & 0xffff_ffff, at));
                     }
                 }
             }
@@ -2851,7 +2871,7 @@ pub(crate) fn let_go_idle() {
             {
                 let chunk_began = std::time::Instant::now();
                 let all = textures();
-                for &(not_in_drain, _, at) in batch {
+                for &(recently_live, not_in_drain, _, at) in batch {
                     if bytes >= most
                         || lock_checks >= pressure_max_lock_checks
                         || chunk_began.elapsed().as_millis() >= 4
@@ -2888,7 +2908,8 @@ pub(crate) fn let_go_idle() {
                                 let refs = crate::host::references(&host.texture);
                                 if refs == 1 && std::sync::Arc::strong_count(host) == 1 {
                                     evict_now = true;
-                                } else if to_unpin.len() < 1024
+                                } else if !recently_live
+                                    && to_unpin.len() < 1024
                                     && stale_checks < 1024
                                     && r.host.placed.load(Relaxed)
                                     && (!not_in_drain
@@ -2906,7 +2927,6 @@ pub(crate) fn let_go_idle() {
                                         || (content_checks < 256
                                             && content_budget > 0
                                             && crate::host::long_ago(used, 8_000, 20)
-                                            && now_sweep.saturating_sub(r.host.checked_at.load(Relaxed)) >= 25_000
                                             && {
                                                 content_checks += 1;
                                                 let stale = crate::texture::content_stale(
@@ -2925,7 +2945,7 @@ pub(crate) fn let_go_idle() {
                                         if refs > 1 {
                                             to_unpin.insert(host.texture.as_raw() as usize);
                                         }
-                                        next_pending.push(at);
+                                        next_pending.push((at, 0));
                                     }
                                 }
                             }
@@ -3066,7 +3086,7 @@ pub(crate) fn let_go_idle() {
                                 {
                                     use windows::core::Interface;
                                     to_unpin.insert(host.texture.as_raw() as usize);
-                                    next_pending.push(at);
+                                    next_pending.push((at, 0));
                                 }
                             }
                             if evict_now && crate::texture::try_unstage(at as This) {

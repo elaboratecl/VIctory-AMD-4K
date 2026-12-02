@@ -45,6 +45,12 @@ pub(crate) fn texture_blocks_freed() -> u64 {
     TEXTURE_BLOCKS_FREED.load(Ordering::Relaxed)
 }
 
+/// Size-class boundary for 64 MiB pool blocks: textures >= 1 MiB (1K–4K BC7
+/// roads, buildings, characters) live in dedicated large blocks so small
+/// 64 KiB–512 KiB textures cannot punch swiss-cheese holes that cause
+/// external fragmentation and `null_no_room` black surfaces.
+const LARGE_THRESHOLD: u64 = 1 << 20;
+
 /// Whether the texture pool may allocate a brand-new 64 MiB `ID3D12Heap`
 /// given DXGI `[budget, used, ..]`. Above 93% of budget the pool enters
 /// reuse-only mode: existing free space in already-allocated blocks stays
@@ -55,6 +61,33 @@ fn allow_pool_growth(memory: Option<[u64; 4]>) -> bool {
         Some([budget, used, ..]) if budget > 0 => used.saturating_add(BLOCK) <= budget / 100 * 93,
         _ => true,
     }
+}
+
+/// Texture-pool growth guard: respects `allow_pool_growth`, and once the pool
+/// exceeds 88 blocks (5,632 MiB) while VRAM is >= 82% of budget, forces small
+/// (<1 MiB) textures into reuse-only mode while reserving up to 100 blocks
+/// (6,400 MiB, <=90% VRAM) exclusively for large (>=1 MiB) textures.
+fn allow_texture_pool_growth(memory: Option<[u64; 4]>, cur_blocks: usize, len: u64) -> bool {
+    if !allow_pool_growth(memory) {
+        return false;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return true;
+    };
+    if budget == 0 {
+        return true;
+    }
+    const SOFT_CAP_BLOCKS: usize = 88;
+    const LARGE_CAP_BLOCKS: usize = 100;
+    if cur_blocks >= SOFT_CAP_BLOCKS && used >= budget / 100 * 82 {
+        if len < LARGE_THRESHOLD {
+            return false;
+        }
+        if cur_blocks >= LARGE_CAP_BLOCKS || used.saturating_add(BLOCK) > budget / 100 * 90 {
+            return false;
+        }
+    }
+    true
 }
 
 /// `VICTORY_POOL_RECLAIM`: sweep empty 64 MiB texture blocks as soon as VRAM
@@ -261,6 +294,16 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Size class adopted when the first piece is allocated into this block
+    /// (`true`: >= 1 MiB large textures; `false`: < 1 MiB small textures).
+    large: bool,
+    /// Timestamp (`now`) when a piece was last returned to this block.
+    last_freed_at: u64,
+    /// Timestamp (`now`) when this block entered `draining` (0 if not draining).
+    drain_started_at: u64,
+    /// Skip selecting this block for `draining` until `now >= drain_cooldown_until`
+    /// after it showed zero eviction progress for 15 s (stuck on permanent textures).
+    drain_cooldown_until: u64,
 }
 
 struct Pool<B> {
@@ -326,53 +369,107 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        // Best-fit block packing with drain avoidance: prefer higher-occupancy
-        // non-empty, non-draining ripe blocks first so sparse draining blocks
-        // empty to 100% and return 64 MiB heaps to WDDM; fall back to draining
-        // non-empty blocks and then empty ripe blocks only if needed.
+        let want_large = len >= LARGE_THRESHOLD;
+        // Size-class segregated best-fit packing with drain avoidance:
+        // 1) Prefer higher-occupancy non-empty, non-draining ripe blocks of the
+        //    SAME size class (`b.large == want_large`), then same-class draining
+        //    blocks, then empty ripe blocks (which adopt `want_large`).
+        // 2) Only if growth is refused (reuse-only mode) fall back to cross-class
+        //    non-empty blocks so small textures never fragment large-texture blocks
+        //    while the pool still has room to segregate cleanly.
         let mut candidates: Vec<(bool, bool, u64, usize)> = self
             .blocks
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
+                let empty = b.free.whole(BLOCK);
+                if !empty && b.large != want_large {
+                    return None;
+                }
                 let draining = self.draining.binary_search(&(i as u32)).is_ok();
-                (ripe.is(b) && b.free_bytes >= len).then_some((b.free.whole(BLOCK), draining, b.free_bytes, i))
+                (ripe.is(b) && b.free_bytes >= len).then_some((empty, draining, b.free_bytes, i))
             })
             .collect();
         candidates.sort_unstable();
         let mut found = None;
-        for (_, _, _, i) in candidates {
+        for (empty, _, _, i) in candidates {
             if let Some(block) = self.blocks[i].as_mut()
                 && let Some(start) = block.free.take_best_fit(len, align)
             {
+                if empty {
+                    block.large = want_large;
+                }
                 block.free_bytes -= len;
                 found = Some((i, start));
                 break;
             }
         }
         if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            // The one that has been there the longest (preferring empty or same class).
+            let mut unripe: Vec<(bool, u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    let mismatch = !b.free.whole(BLOCK) && b.large != want_large;
+                    Some((mismatch, b.made, i))
+                })
+                .collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| {
+            found = unripe.into_iter().find_map(|(_, _, i)| {
                 let block = self.blocks[i].as_mut()?;
+                let empty = block.free.whole(BLOCK);
                 let start = block.free.take_best_fit(len, align)?;
+                if empty {
+                    block.large = want_large;
+                }
                 block.free_bytes -= len;
                 Some((i, start))
             });
         }
         let (i, start) = match found {
             Some(found) => found,
-            None => {
-                let memory = self.grow(now, &mut make)?;
-                let i = self.add(memory, ripe.started);
-                let block = self.blocks[i].as_mut()?;
-                let start = block.free.take_best_fit(len, align)?;
-                block.free_bytes -= len;
-                (i, start)
-            }
+            None => match self.grow(now, &mut make) {
+                Some(memory) => {
+                    let i = self.add(memory, ripe.started);
+                    let block = self.blocks[i].as_mut()?;
+                    let start = block.free.take_best_fit(len, align)?;
+                    block.large = want_large;
+                    block.free_bytes -= len;
+                    (i, start)
+                }
+                None => {
+                    // Reuse-only cross-class fallback: avoid `null_no_room` if
+                    // another size class has a contiguous hole that fits `len`.
+                    let mut cross: Vec<(bool, u64, usize)> = self
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, b)| {
+                            let b = b.as_ref()?;
+                            if b.free.whole(BLOCK) || b.large == want_large {
+                                return None;
+                            }
+                            let draining = self.draining.binary_search(&(i as u32)).is_ok();
+                            (ripe.is(b) && b.free_bytes >= len).then_some((draining, b.free_bytes, i))
+                        })
+                        .collect();
+                    cross.sort_unstable();
+                    let mut fallback = None;
+                    for (_, _, i) in cross {
+                        if let Some(block) = self.blocks[i].as_mut()
+                            && let Some(start) = block.free.take_best_fit(len, align)
+                        {
+                            block.free_bytes -= len;
+                            fallback = Some((i, start));
+                            break;
+                        }
+                    }
+                    fallback?
+                }
+            },
         };
         self.unavailable += len;
         if ripe.ahead > 0 {
@@ -385,7 +482,7 @@ impl<B: Clone> Pool<B> {
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
             let vram_tight = crate::host::host()
                 .and_then(|h| h.video_memory())
-                .is_some_and(|[budget, used, ..]| budget > 0 && used.saturating_add(BLOCK) > budget / 100 * 90);
+                .is_some_and(|[budget, used, ..]| budget > 0 && used.saturating_add(BLOCK) > budget / 100 * 80);
             if !vram_tight
                 && empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
@@ -428,6 +525,10 @@ impl<B: Clone> Pool<B> {
             used_to: 0,
             made,
             since: crate::host::now_ms(),
+            large: false,
+            last_freed_at: 0,
+            drain_started_at: 0,
+            drain_cooldown_until: 0,
         });
         i
     }
@@ -454,6 +555,8 @@ impl<B: Clone> Pool<B> {
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 block.free_bytes += piece.len;
+                block.last_freed_at = now;
+                block.drain_cooldown_until = 0;
                 self.unavailable -= piece.len;
                 any |= block.free.whole(BLOCK);
             }
@@ -484,11 +587,26 @@ impl<B: Clone> Pool<B> {
     /// Picks up to `max_blocks` non-empty blocks with the largest free space
     /// (lowest live occupancy) and marks them as draining so new placements
     /// pack into fuller blocks while eviction empties these blocks completely.
+    /// Blocks that show zero eviction progress for 15 s (pinned by permanent
+    /// boot textures) are cooled down for 60 s so draining rotates cleanly.
     fn select_sparse_blocks(&mut self, now: u64, max_blocks: usize) -> Vec<u32> {
+        const DRAIN_STUCK_MS: u64 = 15_000;
+        const DRAIN_COOLDOWN_MS: u64 = 60_000;
         let _ = self.rested(now);
         if max_blocks == 0 {
-            self.draining.clear();
+            self.clear_draining();
             return Vec::new();
+        }
+        // Cool down any currently-draining block that made zero progress for 15 s.
+        for &idx in &self.draining {
+            if let Some(Some(b)) = self.blocks.get_mut(idx as usize)
+                && b.drain_started_at != 0
+                && now.saturating_sub(b.drain_started_at) >= DRAIN_STUCK_MS
+                && now.saturating_sub(b.last_freed_at) >= DRAIN_STUCK_MS
+            {
+                b.drain_cooldown_until = now.saturating_add(DRAIN_COOLDOWN_MS);
+                b.drain_started_at = 0;
+            }
         }
         let mut live: Vec<(u64, u32)> = self
             .blocks
@@ -496,18 +614,36 @@ impl<B: Clone> Pool<B> {
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
-                (!b.free.whole(BLOCK) && b.free_bytes > 0).then_some((b.free_bytes, i as u32))
+                (!b.free.whole(BLOCK) && b.free_bytes > 0 && now >= b.drain_cooldown_until)
+                    .then_some((b.free_bytes, i as u32))
             })
             .collect();
         // Largest `free_bytes` first (fewest live bytes to evict to reclaim 64 MiB).
         live.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut chosen: Vec<u32> = live.into_iter().take(max_blocks).map(|(_, idx)| idx).collect();
         chosen.sort_unstable();
+        for (i, slot) in self.blocks.iter_mut().enumerate() {
+            let Some(b) = slot.as_mut() else {
+                continue;
+            };
+            if chosen.binary_search(&(i as u32)).is_ok() {
+                if b.drain_started_at == 0 {
+                    b.drain_started_at = now.max(1);
+                }
+            } else {
+                b.drain_started_at = 0;
+            }
+        }
         self.draining = chosen.clone();
         chosen
     }
 
     fn clear_draining(&mut self) {
+        for slot in &mut self.blocks {
+            if let Some(b) = slot.as_mut() {
+                b.drain_started_at = 0;
+            }
+        }
         self.draining.clear();
     }
 
@@ -925,34 +1061,38 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        // Never grow a new 64 MiB heap once local VRAM is within 7% of budget:
-        // existing free space inside already-allocated blocks stays usable in
-        // reuse-only mode without pushing WDDM over budget.
-        let vmem = crate::host::host().and_then(|h| h.video_memory());
-        if !allow_pool_growth(vmem) {
-            return None;
-        }
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let (piece, heap, again) = {
+        let mut pool = lock(&TEXTURES);
+        let cur_blocks = pool.blocks();
+        pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+            // Never grow a new 64 MiB heap once local VRAM is within 7% of budget
+            // or small textures cross the soft block cap: existing free space stays
+            // usable in reuse-only mode without pushing WDDM into RAM spill.
+            let vmem = crate::host::host().and_then(|h| h.video_memory());
+            if !allow_texture_pool_growth(vmem, cur_blocks, info.SizeInBytes) {
+                return None;
+            }
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            heap
+        })?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -1381,5 +1521,52 @@ mod tests {
         assert!(!allow_pool_growth(Some([budget, 13_800 << 20, 0, 0])));
         assert!(!allow_pool_growth(Some([budget, 15_500 << 20, 0, 0])));
         assert!(allow_pool_growth(None));
+        // Soft texture-pool cap: small textures stop growing at 88 blocks & >=82% VRAM,
+        // while large (>=1 MiB) textures keep headroom up to 100 blocks & <=90% VRAM.
+        assert!(!allow_texture_pool_growth(Some([budget, 12_500 << 20, 0, 0]), 88, 64 << 10));
+        assert!(allow_texture_pool_growth(Some([budget, 12_500 << 20, 0, 0]), 88, 4 << 20));
+        assert!(!allow_texture_pool_growth(Some([budget, 12_500 << 20, 0, 0]), 100, 4 << 20));
+    }
+
+    #[test]
+    fn size_class_segregation_prevents_small_fragmenting_large_blocks() {
+        let mut pool = Pool::new(0);
+        let mut next_id = 1u32;
+        let mut make = || {
+            let id = next_id;
+            next_id += 1;
+            Some(id)
+        };
+        let (big, _, _) = pool.take(4 << 20, 65536, 0, &mut make).unwrap();
+        let (small, _, _) = pool.take(64 << 10, 65536, 0, &mut make).unwrap();
+        assert_ne!(big.block, small.block, "small textures must not fragment large blocks");
+        let (big2, _, _) = pool.take(4 << 20, 65536, 0, &mut make).unwrap();
+        assert_eq!(big2.block, big.block, "large textures pack into large blocks");
+        // In reuse-only mode (make returns None), cross-class fallback still works.
+        let (fallback, _, _) = pool.take(16 << 20, 65536, 0, || None).unwrap();
+        assert_eq!(fallback.block, big.block);
+    }
+
+    #[test]
+    fn stuck_draining_block_rotates_after_cooldown() {
+        let mut pool = Pool::new(0);
+        let mut next_id = 1u32;
+        let mut make = || {
+            let id = next_id;
+            next_id += 1;
+            Some(id)
+        };
+        let (p0, _, _) = pool.take(32 << 20, 1, 0, &mut make).unwrap();
+        let (_p0_pin, _, _) = pool.take(32 << 20, 1, 0, &mut make).unwrap();
+        let (p1, _, _) = pool.take(16 << 20, 1, 0, &mut make).unwrap();
+        let (_p1_pin, _, _) = pool.take(32 << 20, 1, 0, &mut make).unwrap();
+        pool.give(p0, 0);
+        pool.give(p1, 0);
+        // At t=REST, block 0 (32M free) is picked as sparsest (block 1 has 32M too; tie -> 0).
+        let first = pool.select_sparse_blocks(REST, 1);
+        assert_eq!(first, vec![0]);
+        // After 16s with zero frees in block 0, block 0 cools down and block 1 is selected.
+        let second = pool.select_sparse_blocks(REST + 16_000, 1);
+        assert_eq!(second, vec![1]);
     }
 }
