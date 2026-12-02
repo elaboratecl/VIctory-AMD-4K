@@ -1280,6 +1280,10 @@ struct Hosted {
     /// copy (`u32::MAX` when unpooled or evicted). Lock-free mirror for
     /// sparse-block eviction prioritization in [`let_go_idle`].
     pool_block: std::sync::atomic::AtomicU32,
+    /// Last `now_ms()` when `texture::content_stale` confirmed this texture's
+    /// title bytes were still intact, so sweeps skip re-hashing live permanent
+    /// textures for 25 s instead of starving newer streaming textures.
+    checked_at: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1509,6 +1513,11 @@ pub(crate) fn want_level(this: This, first: u32) {
         }
         r.host.reduced.store(0, Relaxed);
         REDUCED_COUNTS[1].fetch_add(1, Relaxed);
+    } else if !LAST_ROOM.load(Relaxed) {
+        // Never tear down an already-uploaded mip copy when the card has no
+        // room for the larger replacement (avoids `refused_no_room` / black
+        // slot cascades and orphaned `REPLACED` copies).
+        return;
     }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
@@ -1543,11 +1552,17 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 static PLACED_BY_ADDR: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Bounded queue of `(start, end)` title address ranges recently unmapped or freed
-/// by `xmem` / `VirtualFree`, drained by `let_go_idle` to immediately reclaim dead
-/// VRAM texture copies.
+/// Bounded queue of `(start, end)` title address ranges recently unmapped,
+/// remapped, freed, or overwritten by a newer texture upload, drained by
+/// `let_go_idle` to immediately reclaim dead VRAM texture copies.
 #[cfg(windows)]
 static UNMAPPED_RANGES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Placed `Resource` pointers whose descriptor slots were just unpinned in the
+/// previous sweep so the next sweep evicts them immediately once the GPU fence
+/// drops `HostHeap::kept`'s retired COM ref (instead of waiting for a full scan).
+#[cfg(windows)]
+static UNPINNED_PENDING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(windows)]
 pub(crate) fn note_unmapped_range(at: usize, len: usize) {
@@ -2457,31 +2472,112 @@ pub(crate) fn let_go_idle() {
         return;
     }
     let began = std::time::Instant::now();
+    let now_sweep = crate::host::now_ms();
     let mut to_unpin: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
         Default::default();
+    let mut next_pending: Vec<usize> = Vec::new();
+    // Fast follow-up: immediately evict ghost textures whose descriptor slots
+    // were unpinned on the previous sweep once their retired COM refs drop.
+    let prev_pending: Vec<usize> = {
+        let mut p = UNPINNED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if p.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *p)
+        }
+    };
+    if !prev_pending.is_empty() {
+        let mut pend_retire = Vec::new();
+        let mut pend_went = 0u64;
+        let mut pend_bytes = 0u64;
+        for batch in prev_pending.chunks(128) {
+            if began.elapsed().as_millis() >= 6 {
+                break;
+            }
+            let all = textures();
+            for &at in batch {
+                if !all.contains(&at) {
+                    continue;
+                }
+                // SAFETY: `at` is live while `all` (`textures()`) is locked.
+                let r = unsafe { &*(at as *const Resource) };
+                if !fills(&r.desc) || crate::texture::host_wrote(at) || r.host.used.load(Relaxed) == 0 {
+                    continue;
+                }
+                let gone = {
+                    let Ok(mut made) = r.host.made.try_write() else {
+                        continue;
+                    };
+                    let can_evict = made.as_ref().is_some_and(|(host, _)| {
+                        std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
+                    });
+                    if can_evict && crate::texture::try_unstage(at as This) {
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        r.host.used.store(0, Relaxed);
+                        r.host.pool_block.store(u32::MAX, Relaxed);
+                        RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        made.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((host, _)) = gone {
+                    r.host.gone.store(true, Relaxed);
+                    STALE_GONE[0].fetch_add(1, Relaxed);
+                    STALE_GONE[1].fetch_add(host.bytes, Relaxed);
+                    KINDS[2].fetch_add(1, Relaxed);
+                    KINDS[3].fetch_add(host.bytes, Relaxed);
+                    pend_went += 1;
+                    pend_bytes += host.bytes;
+                    pend_retire.push(host);
+                }
+            }
+        }
+        for host in pend_retire {
+            crate::host::retire(host);
+        }
+        if pend_went > 0 {
+            crate::descriptor::host::bump_texture_view_epoch();
+            crate::host::trail(|| {
+                format!(
+                    "sweep: follow-up evicted {pend_went} unpinned ghost textures ({} KiB)",
+                    pend_bytes >> 10
+                )
+            });
+        }
+    }
     // Copies replaced by ones with more levels (`want_level`), retired after a
-    // grace window; if an older descriptor slot still pins the replaced COM
-    // resource >3 s after replacement, unpin it so its 64 MiB pool slice frees.
+    // 2.5 s / 10-frame grace window. Any replaced copy STILL pinned by an old
+    // descriptor slot (`refs > 1`) is unpinned before retirement (or kept in
+    // `REPLACED` if this sweep's unpin batch is full) so replaced mip copies
+    // can never leak as invisible zombies inside `HostHeap::kept` / `pool_tex`.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+        let (gone, mut keep): (Vec<_>, Vec<_>) =
+            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 2_500, 10));
+        let mut to_retire_replaced = Vec::with_capacity(gone.len());
+        for (at, made) in gone {
+            if crate::host::references(&made.0.texture) > 1 {
+                if to_unpin.len() < 1024 {
+                    use windows::core::Interface;
+                    to_unpin.insert(made.0.texture.as_raw() as usize);
+                    to_retire_replaced.push(made);
+                } else {
+                    keep.push((at, made));
+                }
+            } else {
+                to_retire_replaced.push(made);
+            }
+        }
         *replaced = keep;
         drop(replaced);
-        for (at, made) in gone {
-            if crate::host::long_ago(at, 3_000, 12)
-                && to_unpin.len() < 128
-                && crate::host::references(&made.0.texture) > 1
-            {
-                use windows::core::Interface;
-                to_unpin.insert(made.0.texture.as_raw() as usize);
-            }
+        for made in to_retire_replaced {
             crate::host::retire(made);
         }
     }
-    // Event-driven eviction of placed textures whose title pages were unmapped
-    // or remapped by `xmem`: runs unconditionally (even below VRAM keep watermark)
-    // and checks BOTH `!committed` and `content_stale` (AES-NI digest mismatch)
+    // Event-driven eviction of placed textures whose title pages were unmapped,
+    // remapped, or overwritten by a newer upload: runs unconditionally and
+    // checks BOTH `!committed` and `content_stale` (AES-NI digest mismatch)
     // so textures overwritten in-place inside GTA VI's 4 GiB streaming pool
     // never linger as ghosts in `pool_tex`.
     let unmapped_ranges: Vec<(u64, u64)> = {
@@ -2500,11 +2596,22 @@ pub(crate) fn let_go_idle() {
             for &(start, end) in &unmapped_ranges {
                 for (_, list) in by_addr.range(start..end) {
                     candidates.extend_from_slice(list);
-                    if candidates.len() >= 1024 {
+                    if candidates.len() >= 1536 {
                         break;
                     }
                 }
-                if candidates.len() >= 1024 {
+                // Also inspect up to 8 preceding placed textures so large 2K/4K
+                // textures whose middle/tail was overwritten by a smaller asset
+                // are caught immediately.
+                if candidates.len() < 1536 {
+                    for (_, list) in by_addr.range(..start).rev().take(8) {
+                        candidates.extend_from_slice(list);
+                        if candidates.len() >= 1536 {
+                            break;
+                        }
+                    }
+                }
+                if candidates.len() >= 1536 {
                     break;
                 }
             }
@@ -2516,15 +2623,15 @@ pub(crate) fn let_go_idle() {
             let mut stale_went = 0u64;
             let mut stale_bytes = 0u64;
             let mut digest_checks = 0usize;
-            let mut event_content_budget: usize = 16 << 20;
+            let mut event_content_budget: usize = 20 << 20;
             for batch in candidates.chunks(128) {
-                if began.elapsed().as_millis() >= 10 {
+                if began.elapsed().as_millis() >= 12 {
                     break;
                 }
                 let chunk_began = std::time::Instant::now();
                 let all = textures();
                 for &at in batch {
-                    if chunk_began.elapsed().as_millis() >= 4 || began.elapsed().as_millis() >= 10 {
+                    if chunk_began.elapsed().as_millis() >= 4 || began.elapsed().as_millis() >= 12 {
                         break;
                     }
                     if !all.contains(&at) {
@@ -2535,34 +2642,49 @@ pub(crate) fn let_go_idle() {
                     if !fills(&r.desc) || crate::texture::host_wrote(at) {
                         continue;
                     }
-                    if r.host.used.load(Relaxed) == 0 {
+                    let used = r.host.used.load(Relaxed);
+                    if used == 0 {
                         continue;
                     }
                     let unmapped = !crate::texture::committed(r.data().cast_const(), 1);
+                    // Skip freshly uploaded textures (like the new texture that
+                    // just triggered this range notification) unless unmapped.
+                    if !unmapped && !crate::host::long_ago(used, 4_000, 12) {
+                        continue;
+                    }
                     let gone = {
                         let Ok(mut made) = r.host.made.try_write() else {
                             continue;
                         };
                         let mut evict_now = false;
-                        if let Some((host, _)) = made.as_ref()
-                            && std::sync::Arc::strong_count(host) == 1
-                        {
-                            let ghost = unmapped || (digest_checks < 64 && event_content_budget > 0 && {
-                                digest_checks += 1;
-                                crate::texture::content_stale(
-                                    r.data().cast_const(),
-                                    &r.desc,
-                                    &host.holds,
-                                    &mut event_content_budget,
-                                )
-                            });
+                        if let Some((host, _)) = made.as_ref() {
+                            let ghost = unmapped
+                                || (digest_checks < 128
+                                    && event_content_budget > 0
+                                    && now_sweep.saturating_sub(r.host.checked_at.load(Relaxed)) >= 15_000
+                                    && {
+                                        digest_checks += 1;
+                                        let stale = crate::texture::content_stale(
+                                            r.data().cast_const(),
+                                            &r.desc,
+                                            &host.holds,
+                                            &mut event_content_budget,
+                                        );
+                                        if !stale {
+                                            r.host.checked_at.store(now_sweep, Relaxed);
+                                        }
+                                        stale
+                                    });
                             if ghost {
                                 let refs = crate::host::references(&host.texture);
-                                if refs == 1 {
+                                if refs == 1 && std::sync::Arc::strong_count(host) == 1 {
                                     evict_now = true;
-                                } else if refs > 1 && to_unpin.len() < 256 {
+                                } else if to_unpin.len() < 1024 {
                                     use windows::core::Interface;
-                                    to_unpin.insert(host.texture.as_raw() as usize);
+                                    if refs > 1 {
+                                        to_unpin.insert(host.texture.as_raw() as usize);
+                                    }
+                                    next_pending.push(at);
                                 }
                             }
                         }
@@ -2644,7 +2766,6 @@ pub(crate) fn let_go_idle() {
     static LAST_EMPTY_PRESSURE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_EMPTY_IDLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-    let now_sweep = crate::host::now_ms();
     let mut skip_pressure = false;
     if most != u64::MAX {
         // Release per-thread `ListViews::kept` COM refs periodically under VRAM pressure
@@ -2668,7 +2789,7 @@ pub(crate) fn let_go_idle() {
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
     let mut content_checks = 0usize;
-    let mut content_budget: usize = if most != u64::MAX { 24 << 20 } else { 8 << 20 };
+    let mut content_budget: usize = if most != u64::MAX { 32 << 20 } else { 8 << 20 };
     const MAX_PRESSURE_SWEEP_MS: u128 = MAX_SWEEP_MS;
     if high_vram && most != u64::MAX {
         // Under high VRAM pressure, target the 16 sparsest 64 MiB pool blocks
@@ -2763,14 +2884,12 @@ pub(crate) fn let_go_idle() {
                             let mut evict_now = false;
                             if let Some((host, _)) = made.as_ref()
                                 && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                                && std::sync::Arc::strong_count(host) == 1
                             {
                                 let refs = crate::host::references(&host.texture);
-                                if refs == 1 {
+                                if refs == 1 && std::sync::Arc::strong_count(host) == 1 {
                                     evict_now = true;
-                                } else if refs > 1
-                                    && to_unpin.len() < 256
-                                    && stale_checks < 256
+                                } else if to_unpin.len() < 1024
+                                    && stale_checks < 1024
                                     && r.host.placed.load(Relaxed)
                                     && (!not_in_drain
                                         || crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES))
@@ -2780,24 +2899,33 @@ pub(crate) fn let_go_idle() {
                                     // the texture's bytes in its streaming pool (`content_stale`,
                                     // verified via AES-NI digest). Live bindless surfaces
                                     // (asphalt, road signs, walls) keep identical bytes and are
-                                    // never nulled.
+                                    // marked with `checked_at` so sweeps skip re-hashing them
+                                    // for 25 s instead of starving newer streaming textures.
                                     stale_checks += 1;
                                     let ghost = !crate::texture::committed(r.data().cast_const(), 1)
-                                        || (content_checks < 96
+                                        || (content_checks < 256
                                             && content_budget > 0
-                                            && crate::host::long_ago(used, 15_000, 30)
+                                            && crate::host::long_ago(used, 8_000, 20)
+                                            && now_sweep.saturating_sub(r.host.checked_at.load(Relaxed)) >= 25_000
                                             && {
                                                 content_checks += 1;
-                                                crate::texture::content_stale(
+                                                let stale = crate::texture::content_stale(
                                                     r.data().cast_const(),
                                                     &r.desc,
                                                     &host.holds,
                                                     &mut content_budget,
-                                                )
+                                                );
+                                                if !stale {
+                                                    r.host.checked_at.store(now_sweep, Relaxed);
+                                                }
+                                                stale
                                             });
                                     if ghost {
                                         use windows::core::Interface;
-                                        to_unpin.insert(host.texture.as_raw() as usize);
+                                        if refs > 1 {
+                                            to_unpin.insert(host.texture.as_raw() as usize);
+                                        }
+                                        next_pending.push(at);
                                     }
                                 }
                             }
@@ -2906,7 +3034,7 @@ pub(crate) fn let_go_idle() {
                                 if refs == 1 {
                                     evict_now = true;
                                 } else if refs > 1
-                                    && to_unpin.len() < 128
+                                    && to_unpin.len() < 256
                                     && (stale
                                         || (stale_checks < STALE_CHECKS
                                             && chunk_stale < 8
@@ -2915,22 +3043,30 @@ pub(crate) fn let_go_idle() {
                                                 stale_checks += 1;
                                                 chunk_stale += 1;
                                                 !crate::texture::committed(r.data().cast_const(), 1)
-                                                    || (content_checks < 24
+                                                    || (content_checks < 32
                                                         && content_budget > 0
                                                         && crate::host::long_ago(used, 20_000, 30)
+                                                        && now_sweep
+                                                            .saturating_sub(r.host.checked_at.load(Relaxed))
+                                                            >= 25_000
                                                         && {
                                                             content_checks += 1;
-                                                            crate::texture::content_stale(
+                                                            let is_stale = crate::texture::content_stale(
                                                                 r.data().cast_const(),
                                                                 &r.desc,
                                                                 &host.holds,
                                                                 &mut content_budget,
-                                                            )
+                                                            );
+                                                            if !is_stale {
+                                                                r.host.checked_at.store(now_sweep, Relaxed);
+                                                            }
+                                                            is_stale
                                                         })
                                             }))
                                 {
                                     use windows::core::Interface;
                                     to_unpin.insert(host.texture.as_raw() as usize);
+                                    next_pending.push(at);
                                 }
                             }
                             if evict_now && crate::texture::try_unstage(at as This) {
@@ -2981,9 +3117,18 @@ pub(crate) fn let_go_idle() {
     } else {
         0
     };
+    let has_pending = !next_pending.is_empty();
+    if has_pending {
+        let mut p = UNPINNED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let room = 2048usize.saturating_sub(p.len());
+        p.extend(next_pending.into_iter().take(room));
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if went > 0 || unpinned > 0 || has_pending {
+        RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     if went > 0 || unpinned > 0 {
         crate::descriptor::host::bump_texture_view_epoch();
     }
@@ -3673,6 +3818,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             reduced: std::sync::atomic::AtomicU32::new(0),
             pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
+            checked_at: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

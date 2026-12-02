@@ -1018,6 +1018,9 @@ impl PreludeUpload {
         } else {
             *self.staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
                 hash.map(|hash| (self.staging.first, hash));
+            if self.staging.read >= 4096 {
+                crate::resource::note_unmapped_range(self.staging.memory as usize, self.staging.read);
+            }
         }
         Some(first_upload)
     }
@@ -1355,6 +1358,9 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        if self.read >= 4096 {
+            crate::resource::note_unmapped_range(self.memory as usize, self.read);
+        }
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
