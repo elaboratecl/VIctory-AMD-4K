@@ -66,11 +66,11 @@ function Save-Settings($s) { $s.GetEnumerator() | ForEach-Object { "$($_.Key)=$(
 # Proven base (RAZDA4A-XEN balanced profile): every tier starts here.
 $Base = [ordered]@{
     VICTORY_FSR_PC = 1; VICTORY_AMBIENT = 0.75; VICTORY_AMBIENT_AIR = 1.5; VICTORY_AMBIENT_REFLECT = 1.0; VICTORY_SCALAR_SPLITS = 0
-    VICTORY_FRAMEGEN_AHEAD = 1; VICTORY_FRAMEGEN_HUDLESS = 1; VICTORY_COMPUTE_WAIT_MS = 5000; VICTORY_COMPUTE_LATE_WAIT_MS = 400
+    VICTORY_FRAMEGEN_AHEAD = 1; VICTORY_FRAMEGEN_ASYNC = 0; VICTORY_FRAMEGEN_HUDLESS = 1; VICTORY_COMPUTE_WAIT_MS = 5000; VICTORY_COMPUTE_LATE_WAIT_MS = 20
     VICTORY_HELPER_PRIORITY = 1; VICTORY_SUBMIT_FRAMES = 2; VICTORY_SUBMIT_DEPTH = 128; VICTORY_CARD_STEPS = 2; VICTORY_PLACED_ORDER = 1; VICTORY_FETCH_CHECK = 1
-    VICTORY_TEXTURE_NO_WAIT = 1; VICTORY_TEXTURE_LOOK_MS = 1000; VICTORY_TEXTURE_STAGE_MS = 12; VICTORY_TEXTURE_HASH_RARE = 1; VICTORY_NULL_COPIED = 1; VICTORY_RELAY = 2; VICTORY_WIDE_BACK = 1; VICTORY_WIDE_SPIN = 100
+    VICTORY_TEXTURE_NO_WAIT = 1; VICTORY_TEXTURE_LOOK_MS = 1000; VICTORY_TEXTURE_STAGE_MS = 5; VICTORY_EARLY_TEXTURES_MS = 4; VICTORY_TEXTURE_HASH_RARE = 1; VICTORY_NULL_COPIED = 1; VICTORY_RELAY = 2; VICTORY_WIDE_BACK = 1; VICTORY_WIDE_SPIN = 0
     VICTORY_CARD_REHASH_RUNS = 1; VICTORY_JOIN_COPIES = 1; VICTORY_JOIN_BARRIERS = 1; VICTORY_UP_QUEUE = 1; VICTORY_INDIRECT_WINDOW = 0
-    VICTORY_RELAY_COPY = 1; VICTORY_INDIRECT_BATCH = 1; VICTORY_MAP_THREADS = 1; VICTORY_CARD_AWAKE = 1; VICTORY_SHOW_AFTER = 1
+    VICTORY_RELAY_COPY = 1; VICTORY_INDIRECT_BATCH = 2; VICTORY_MAP_THREADS = 1; VICTORY_CARD_AWAKE = 1; VICTORY_SHOW_AFTER = 1
     VICTORY_KEEP_SHOWN = 2; VICTORY_TEXTURE_AWAY_MS = 10000; VICTORY_THIN = 1; VICTORY_THIN_THREADS = 4; VICTORY_LAND_THREADS = 3
     VICTORY_LAND_SKIP = 1; VICTORY_JOIN_PARTS = 16; VICTORY_UPLOAD_AHEAD = 1; VICTORY_HOLES_ONCE = 30; VICTORY_FILE_CACHE = 1
     # GPU writes stay on the card (fast); the CPU's own stores go up dword by dword so they never
@@ -96,9 +96,11 @@ $Base = [ordered]@{
     # mimalloc gives freed memory back at once instead of holding it: steadier frames, lower peak RAM.
     MIMALLOC_PURGE_DELAY = 0; MIMALLOC_ARENA_EAGER_COMMIT = 0
     # Windows in CPU-mapped card memory: the default policy lets them grow until the GPU slows down; capped.
-    VICTORY_WINDOWS_BAR_MB = 1024; VICTORY_CARD_WINDOWS_MB = 2560
+    VICTORY_WINDOWS_BAR_MB = 1024; VICTORY_CARD_WINDOWS_MB = 1024
     # RDNA2/3/4 indirect raw twin move (fixes unaligned raw twins on RX 6800 without nulling them).
     VICTORY_RAW_MOVE_AMD = 1; VICTORY_SHARE_TABLES = 0
+    # Keep per-pass texture upload budget flat at VICTORY_TEXTURE_STAGE_MS (5 ms) instead of 3x catchup.
+    VICTORY_TEXTURE_CATCHUP = 0
 }
 
 # Tier: what this PC gets. Returns env overrides and a one-line summary.
@@ -110,7 +112,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         # Leave headroom under the VRAM budget: Windows can shrink the budget during play, and what
         # does not fit spills into system RAM, where the GPU reads it slowly over PCIe (textures load
         # late or stay black). Texture room/keep and window caps below the base's policy corrupted textures.
-        'High'   { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_CARD_BUFFERS_MB = 1024 }
+        'High'   { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_CARD_BUFFERS_MB = 1536; if ($hw.RamGB -ge 24) { $e.VICTORY_CARD_WINDOWS_MB = 2560 } }
         'Medium' { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_TEXTURE_ROOM_PERCENT = 75; $e.VICTORY_TEXTURE_KEEP_PERCENT = 60
                    $e.VICTORY_CARD_BUFFERS_MB = 1024; $e.VICTORY_CARD_WINDOWS_MB = 768; $e.VICTORY_CARD_WINDOWS_PERCENT = 70
                    $e.VICTORY_CARD_ROOM_FOR_TARGETS_MB = 2560 }
@@ -124,12 +126,12 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # PCs under 24 GB (less commit, at the cost of disk reads): on 32 GB it went out to disk and came
     # back while the world streamed in, frames of 200+ ms while moving.
     if ($hw.RamGB -lt 24) { $e.VICTORY_FILE_PHYSICAL = 1 } else { $e.VICTORY_FILE_PHYSICAL = 0 }
-    $e.VICTORY_LIST_IDLE_MOST = 384; $e.VICTORY_LIST_IDLE_TRIM_S = 30
-    $e.VICTORY_LATE_WAIT_LISTS = 384; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
+    $e.VICTORY_LIST_IDLE_MOST = 256; $e.VICTORY_LIST_IDLE_TRIM_S = 20
+    $e.VICTORY_LATE_WAIT_LISTS = 384; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 64
     $e.VICTORY_STAGING_IDLE_MS = 1000; $e.VICTORY_WINDOW_IDLE_MS = 2000
-    # Copies of title memory in the card's memory nothing read for 30 s go (they were kept ten minutes): beach
-    # save, RX 9070 XT, VRAM 11.7-11.8 -> 11.1 GB and 0.3 GB less RAM, fps the same (2 runs).
-    $e.VICTORY_CARD_WINDOW_IDLE_MS = 30000
+    # Copies of title memory in the card's memory nothing read for 15 s go (was 30 s / 10 min):
+    # rotates old district windows out cleanly now that ListViews unpins idle ephemeral refs.
+    $e.VICTORY_CARD_WINDOW_IDLE_MS = 10000
     $e.VICTORY_READ_KEEP_MB = 8
     # Upload spares stay 128 MB: at 8/24 MB every frame made its upload memory anew (~330 buffers a
     # second, GBs zeroed), which cost p10 fps and slow frames and raised peak RAM, not lowered it.
@@ -139,7 +141,8 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $e.VICTORY_PIPELINE_WORKERS = [math]::Max(2, [math]::Min(6, [int]($t / 4)))
     # List translation: more threads on big CPUs (4 cannot keep up there), fewer on smaller ones.
     if ($t -ge 16) { $e.VICTORY_THIN_THREADS = 8; $e.VICTORY_LAND_THREADS = 4 }
-    elseif ($t -ge 12) { $e.VICTORY_THIN_THREADS = 6 }
+    elseif ($t -gt 12) { $e.VICTORY_THIN_THREADS = 6 }
+    elseif ($t -eq 12) { $e.VICTORY_THIN_THREADS = 4 }
     if ($t -lt 12) { $e.VICTORY_THIN_THREADS = 4; $e.VICTORY_LAND_THREADS = 2; $e.VICTORY_JOIN_PARTS = 12 }
     if ($t -le 12) { $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 2 }
 
@@ -218,7 +221,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # smaller textures, native output instead of FSR to 4K, tight pools.
     if ($s.Performance -eq 'On') {
         $e.VICTORY_TEXTURE_MAX = 512; $e.VICTORY_FSR_4K = '0'
-        $e.VICTORY_STAGING_MAX_MB = 96
+        $e.VICTORY_STAGING_MAX_MB = 64
         $e.VICTORY_READ_KEEP_MB = 8; $e.VICTORY_LIST_IDLE_MOST = 128
         # On Series X the PC upscaler only runs as FSR to 4K, so with it off there is no FSR and no frame gen.
         if ($console -eq 'series-x' -and $up -ne 'Off') {

@@ -63,10 +63,12 @@ fn allow_pool_growth(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
-/// Texture-pool growth guard: respects `allow_pool_growth`, and once the pool
-/// exceeds 88 blocks (5,632 MiB) while VRAM is >= 82% of budget, forces small
-/// (<1 MiB) textures into reuse-only mode while reserving up to 100 blocks
-/// (6,400 MiB, <=90% VRAM) exclusively for large (>=1 MiB) textures.
+/// Texture-pool growth guard: respects `allow_pool_growth`, holds small
+/// textures (< 1 MiB) below 88 blocks (5,632 MiB) and 82% of local VRAM
+/// budget so headroom stays clean for render targets, and allows larger
+/// textures (>= 1 MiB) up to 92 blocks (5,888 MiB) / 87% (leaving cushion
+/// below the 90% hard cliff when DXGI budget dips). Reuse-only cross-class
+/// fallback in `take_ripe` prevents fragmented spillovers.
 fn allow_texture_pool_growth(memory: Option<[u64; 4]>, cur_blocks: usize, len: u64) -> bool {
     if !allow_pool_growth(memory) {
         return false;
@@ -78,14 +80,12 @@ fn allow_texture_pool_growth(memory: Option<[u64; 4]>, cur_blocks: usize, len: u
         return true;
     }
     const SOFT_CAP_BLOCKS: usize = 88;
-    const LARGE_CAP_BLOCKS: usize = 100;
-    if cur_blocks >= SOFT_CAP_BLOCKS && used >= budget / 100 * 82 {
-        if len < LARGE_THRESHOLD {
-            return false;
-        }
-        if cur_blocks >= LARGE_CAP_BLOCKS || used.saturating_add(BLOCK) > budget / 100 * 90 {
-            return false;
-        }
+    const MAX_CAP_BLOCKS: usize = 92;
+    if len < LARGE_THRESHOLD && (cur_blocks >= SOFT_CAP_BLOCKS || used.saturating_add(BLOCK) > budget / 100 * 82) {
+        return false;
+    }
+    if cur_blocks >= MAX_CAP_BLOCKS || used.saturating_add(BLOCK) > budget / 100 * 87 {
+        return false;
     }
     true
 }
@@ -123,14 +123,24 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
 }
 
 fn staging_spares(limit: usize, host_pressure: bool, critical_commit: bool) -> usize {
-    if critical_commit {
+    static MAX_SPARES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let max_spares = *MAX_SPARES.get_or_init(|| {
+        crate::residency::env_override_u64("VICTORY_STAGING_MAX_MB")
+            .filter(|&mb| mb > 0)
+            .map(|mb| (mb / 64).max(1) as usize)
+    });
+    let base = if critical_commit {
         0
     } else if host_pressure {
         limit.min(1)
     } else if crate::residency::limited_host_ram() {
-        limit.min(4)
+        limit.min(1)
     } else {
         limit
+    };
+    match max_spares {
+        Some(cap) => base.min(cap),
+        None => base,
     }
 }
 
@@ -153,7 +163,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
-const STAGING_REST: u64 = 250;
+const STAGING_REST: u64 = 100;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -326,14 +336,16 @@ struct Pool<B> {
     draining: Vec<u32>,
     /// Empty blocks returned to the OS/WDDM by [`Pool::reclaim`].
     blocks_freed: u64,
+    /// Segregate blocks by `< LARGE_THRESHOLD` vs `>= LARGE_THRESHOLD` (on for `TEXTURES`, off for `STAGING`).
+    segregate: bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Self::with_rest(most, REST)
+        Self::with_rest(most, REST, true)
     }
 
-    const fn with_rest(most: usize, rest: u64) -> Pool<B> {
+    const fn with_rest(most: usize, rest: u64, segregate: bool) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
@@ -344,6 +356,7 @@ impl<B: Clone> Pool<B> {
             rest,
             draining: Vec::new(),
             blocks_freed: 0,
+            segregate,
         }
     }
 
@@ -384,7 +397,7 @@ impl<B: Clone> Pool<B> {
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
                 let empty = b.free.whole(BLOCK);
-                if !empty && b.large != want_large {
+                if self.segregate && !empty && b.large != want_large {
                     return None;
                 }
                 let draining = self.draining.binary_search(&(i as u32)).is_ok();
@@ -413,7 +426,7 @@ impl<B: Clone> Pool<B> {
                 .enumerate()
                 .filter_map(|(i, b)| {
                     let b = b.as_ref()?;
-                    let mismatch = !b.free.whole(BLOCK) && b.large != want_large;
+                    let mismatch = self.segregate && !b.free.whole(BLOCK) && b.large != want_large;
                     Some((mismatch, b.made, i))
                 })
                 .collect();
@@ -441,8 +454,9 @@ impl<B: Clone> Pool<B> {
                     (i, start)
                 }
                 None => {
-                    // Reuse-only cross-class fallback: avoid `null_no_room` if
-                    // another size class has a contiguous hole that fits `len`.
+                    // Reuse-only cross-class fallback: avoid committed fallthrough if
+                    // another size class has a contiguous hole that fits `len`
+                    // (try non-draining blocks first, then draining blocks).
                     let mut cross: Vec<(bool, u64, usize)> = self
                         .blocks
                         .iter()
@@ -453,7 +467,7 @@ impl<B: Clone> Pool<B> {
                                 return None;
                             }
                             let draining = self.draining.binary_search(&(i as u32)).is_ok();
-                            (ripe.is(b) && b.free_bytes >= len).then_some((draining, b.free_bytes, i))
+                            (b.free_bytes >= len).then_some((draining, b.free_bytes, i))
                         })
                         .collect();
                     cross.sort_unstable();
@@ -667,7 +681,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST, false));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -759,11 +773,14 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     let bytes = bytes.next_multiple_of(512);
     let mut pool = lock(&STAGING);
     let current_blocks = pool.blocks() as u64;
-    let (piece, memory, again) = pool.take(bytes, 512, now(), || {
+    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    let tick = now();
+    let mut policy_deferred = false;
+    let taken = pool.take(bytes, 512, tick, || {
         // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
         // while commit is short; those a draw samples now still get one.)
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
         if speculative && !crate::residency::allow_staging_growth(false) {
+            policy_deferred = true;
             crate::residency::note_staging_deferred();
             return None;
         }
@@ -783,12 +800,18 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // Falling back to NON_LOCAL (system GPU memory): enforce ring cap and
         // shared-segment headroom for speculative bindless textures so we never
         // exhaust WDDM's 50%-of-RAM shared GPU segment.
-        if speculative && let Some([_, _, s_budget, s_used]) = vmem {
-            let cap = staging_nonlocal_cap_bytes(s_budget);
-            let at_ring_cap = (current_blocks + 1) * BLOCK > cap;
-            let over_shared = s_budget > 0 && u128::from(s_used + BLOCK) * 100 >= u128::from(s_budget) * 72;
-            if at_ring_cap || over_shared {
-                crate::residency::note_staging_deferred();
+        if let Some([_, _, s_budget, s_used]) = vmem {
+            if speculative {
+                let cap = staging_nonlocal_cap_bytes(s_budget).max(192 << 20);
+                let at_ring_cap = (current_blocks + 1) * BLOCK > cap;
+                let over_shared = s_budget > 0 && u128::from(s_used + BLOCK) * 100 >= u128::from(s_budget) * 72;
+                if at_ring_cap || over_shared {
+                    policy_deferred = true;
+                    crate::residency::note_staging_deferred();
+                    return None;
+                }
+            } else if crate::residency::limited_host_ram() && (current_blocks + 1) * BLOCK > (256 << 20) {
+                // Prevent decoration bake from ballooning NON_LOCAL staging to 512 MiB on 16 GB RAM.
                 return None;
             }
         }
@@ -796,7 +819,20 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         STAGING_NONLOCAL.fetch_add(1, Ordering::Relaxed);
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
-    })?;
+    });
+    let (piece, memory, again) = match taken {
+        Some(hit) => hit,
+        None => {
+            if policy_deferred {
+                // Do not poison `retry_growth_at` on a speculative policy refusal;
+                // only real D3D12 OOM should arm the 500 ms growth backoff.
+                pool.retry_growth_at = 0;
+            } else if speculative && tick < pool.retry_growth_at {
+                crate::residency::note_staging_deferred();
+            }
+            return None;
+        }
+    };
     drop(pool);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -1521,11 +1557,28 @@ mod tests {
         assert!(!allow_pool_growth(Some([budget, 13_800 << 20, 0, 0])));
         assert!(!allow_pool_growth(Some([budget, 15_500 << 20, 0, 0])));
         assert!(allow_pool_growth(None));
-        // Soft texture-pool cap: small textures stop growing at 88 blocks & >=82% VRAM,
-        // while large (>=1 MiB) textures keep headroom up to 100 blocks & <=90% VRAM.
+        // Texture-pool two-tier cap: small textures (< 1 MiB) cap at 88 blocks / 82% VRAM,
+        // while large textures (>= 1 MiB) grow up to 92 blocks / 87% VRAM.
         assert!(!allow_texture_pool_growth(Some([budget, 12_500 << 20, 0, 0]), 88, 64 << 10));
+        assert!(!allow_texture_pool_growth(Some([budget, 12_250 << 20, 0, 0]), 80, 64 << 10));
+        assert!(allow_texture_pool_growth(Some([budget, 11_000 << 20, 0, 0]), 80, 64 << 10));
         assert!(allow_texture_pool_growth(Some([budget, 12_500 << 20, 0, 0]), 88, 4 << 20));
-        assert!(!allow_texture_pool_growth(Some([budget, 12_500 << 20, 0, 0]), 100, 4 << 20));
+        assert!(!allow_texture_pool_growth(Some([budget, 12_500 << 20, 0, 0]), 92, 4 << 20));
+        assert!(!allow_texture_pool_growth(Some([budget, 12_950 << 20, 0, 0]), 90, 4 << 20));
+    }
+
+    #[test]
+    fn unsegregated_pool_packs_small_and_large_into_same_block() {
+        let mut pool = Pool::with_rest(0, 0, false);
+        let mut next_id = 1u32;
+        let mut make = || {
+            let id = next_id;
+            next_id += 1;
+            Some(id)
+        };
+        let (big, _, _) = pool.take(4 << 20, 512, 0, &mut make).unwrap();
+        let (small, _, _) = pool.take(64 << 10, 512, 0, &mut make).unwrap();
+        assert_eq!(big.block, small.block, "unsegregated staging packs small and large together");
     }
 
     #[test]

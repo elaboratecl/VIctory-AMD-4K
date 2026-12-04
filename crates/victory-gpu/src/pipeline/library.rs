@@ -47,19 +47,24 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `VICTORY_LIBRARY_HANDLE=0`: closed, as before.
 //!
-//! A save holds the library alone while it asks the size of and writes out
-//! all of it (1.3 to 1.5 GB), and a pipeline made meanwhile waited to be
-//! stored before it was handed out: 270 to 660 s of a run had frames over
-//! 200 ms, nearly all while pipelines were being made (`docs/findings.md`).
-//! `VICTORY_LIBRARY_STORE_LATER=1` hands such a pipeline out at once and
-//! stores it with the save ([`store_later`]); `VICTORY_LIBRARY=0` keeps no
-//! library at all ([`library`]); `VICTORY_LIBRARY_SAVE_S` sets how often a
-//! save may come ([`save_every`]). All three off or unset: as before.
+//! A save holds the mutable delta library alone while it asks the size of and
+//! writes it out: keeping the existing `host-pipelines.bin` (1.3 to 1.7 GB) as
+//! an immutable read-only base shard and storing newly compiled pipelines into
+//! a small mutable delta shard (`shards/delta-NNNN.plib`, <= 64 MB by default,
+//! rolled over once full) eliminates 1.5 GB rewrites during gameplay. Combined
+//! with `VICTORY_STORE_LATER=1` (now ON by default; rollback
+//! `VICTORY_STORE_LATER=0` or `VICTORY_LIBRARY_STORE_LATER=0`) and offloading
+//! periodic saves to a dedicated low-priority background thread
+//! (`victory-library-save`) with synchronous flush on shutdown, runtime PSO
+//! compilation never stalls behind disk serialization.
+//! `VICTORY_LIBRARY_SHARDS=0` reverts to monolithic saves;
+//! `VICTORY_LIBRARY=0` keeps no library at all ([`library`]);
+//! `VICTORY_LIBRARY_SAVE_S` sets how often a save may come ([`save_every`]).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -68,7 +73,12 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
-    let _ = DIR.set(dir);
+    if DIR.set(dir).is_err() && warm_shard_name().is_some() {
+        // Isolated `victory warm` worker processes call `use_shader_cache`
+        // once at startup and once at batch end to flush their standalone
+        // per-chunk `.plib` shard without modifying `victory-hle`.
+        save(true);
+    }
 }
 
 /// The folder the library is kept in.
@@ -215,23 +225,25 @@ enum Blob {
 }
 
 impl Blob {
-    /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
-    fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
-        if next.exists() && std::fs::rename(&next, &path).is_err() {
-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
-        }
+    /// The file at `path`: a sibling `.next` file left by an earlier save
+    /// takes its place first.
+    fn of_path(path: &Path) -> Blob {
+        promote_next_file(path);
         if mapped()
-            && let Some(file) = Mapped::open(&path)
+            && let Some(file) = Mapped::open(path)
         {
             return Blob::Mapped(file);
         }
-        match std::fs::read(&path) {
+        match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
             _ => Blob::None,
         }
+    }
+
+    /// The legacy monolithic library file in `dir` (`host-pipelines.bin`).
+    #[cfg(test)]
+    fn of(dir: &Path) -> Blob {
+        Blob::of_path(&dir.join(LIBRARY_FILE))
     }
 
     fn bytes(&self) -> &[u8] {
@@ -243,19 +255,30 @@ impl Blob {
     }
 }
 
-/// The mapped library file's view (address, bytes; 0: not mapped), when a
-/// pipeline was last loaded from the library (`crate::host::now_ms`), and
-/// whether the view's pages were let go since ([`trim`]).
-static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// All mapped library/shard views `(address, bytes)` belonging to the process-wide
+/// `LIBRARY`, when a pipeline was last loaded (`crate::host::now_ms`), and whether
+/// their pages were let go since ([`trim`]).
+static MAPPED_VIEWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static HAS_MAPPED: AtomicBool = AtomicBool::new(false);
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
-/// The bytes of the view let go so far, for the memory line.
+/// The bytes of mapped views let go so far, for the memory line.
 pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
-/// When the view's pages were last let go (`crate::host::now_ms`), and how
-/// often and when a save of this run last renamed a new library over the
+/// When mapped pages were last let go (`crate::host::now_ms`), and how
+/// often and when a save of this run last renamed a new library over a
 /// mapped file: for [`removal_note`].
 static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
 static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn register_mapped_view(blob: &Blob) {
+    if let Blob::Mapped(file) = blob {
+        MAPPED_VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((file.at.Value as usize, file.len));
+        HAS_MAPPED.store(true, Ordering::Release);
+    }
+}
 
 /// The library calls running now: thread, what (load, make, store,
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
@@ -318,15 +341,17 @@ pub(crate) fn removal_note() -> String {
             );
         }
     }
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0 {
+    let views = MAPPED_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if views.is_empty() {
         text.push_str("; its file is not mapped");
         return text;
     }
+    let total_len: usize = views.iter().map(|&(_, len)| len).sum();
     let ago = |ms: u64| crate::host::now_ms().saturating_sub(ms) as f64 / 1000.0;
     let _ = write!(
         text,
-        "; its file is mapped ({len} bytes), the handle {}",
+        "; its file is mapped ({total_len} bytes across {} views), the handle {}",
+        views.len(),
         if holds() { "kept open" } else { "closed (VICTORY_LIBRARY_HANDLE=0)" }
     );
     match REPLACED[0].load(Ordering::Relaxed) {
@@ -344,18 +369,20 @@ pub(crate) fn removal_note() -> String {
     }
     // Within two seconds: pages not in memory come from the disk.
     let started = std::time::Instant::now();
-    // SAFETY: the view lives as long as the library, which is never dropped.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
     let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
-    for (n, page) in bytes.chunks(4096).enumerate() {
-        if n % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(2) {
-            break;
-        }
-        looked += 1;
-        if page.iter().all(|&b| b == 0) {
-            zero += 1;
-            if first.is_none() {
-                first = Some(n);
+    'views: for &(at, len) in &views {
+        // SAFETY: each view lives as long as `LIBRARY`, which is never dropped.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        for (n, page) in bytes.chunks(4096).enumerate() {
+            if n % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(2) {
+                break 'views;
+            }
+            looked += 1;
+            if page.iter().all(|&b| b == 0) {
+                zero += 1;
+                if first.is_none() {
+                    first = Some(looked - 1);
+                }
             }
         }
     }
@@ -378,8 +405,7 @@ pub(crate) fn removal_note() -> String {
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
 pub(crate) fn trim() {
     static ON: OnceLock<bool> = OnceLock::new();
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0
+    if !HAS_MAPPED.load(Ordering::Acquire)
         || TRIMMED.load(Ordering::Relaxed)
         || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
     {
@@ -391,25 +417,85 @@ pub(crate) fn trim() {
     {
         return;
     }
+    let views = MAPPED_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if views.is_empty() {
+        TRIMMED.store(false, Ordering::Relaxed);
+        return;
+    }
     let work = move || {
-        // SAFETY: the view lives as long as the library, which is never
-        // dropped. Unlocking pages that are not locked fails, as expected,
-        // and takes them out of the working set: the documented way to let
-        // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
-        TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        let mut total_len = 0u64;
+        for (at, len) in views {
+            // SAFETY: each view lives as long as `LIBRARY`, which is never
+            // dropped. Unlocking pages that are not locked fails, as expected,
+            // and takes them out of the working set: the documented way to let
+            // pages of a mapped file go.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+            total_len += len as u64;
+        }
+        TRIMMED_BYTES.fetch_add(total_len, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-        crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
+        crate::host::trail(|| format!("pipeline library: mapped files' pages let go from memory ({total_len} bytes)"));
     };
     if std::thread::Builder::new().name("victory-library-trim".into()).spawn(work).is_err() {
         TRIMMED.store(false, Ordering::Relaxed);
     }
 }
 
-struct Library {
+static ACTIVE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PipelineActivity;
+
+impl PipelineActivity {
+    fn new() -> Self {
+        ACTIVE_CALLS.fetch_add(1, Ordering::AcqRel);
+        crate::drivercache::loaded();
+        Self
+    }
+}
+
+impl Drop for PipelineActivity {
+    fn drop(&mut self) {
+        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        TRIMMED.store(false, Ordering::Relaxed);
+        crate::drivercache::loaded();
+        ACTIVE_CALLS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Milliseconds since pipeline loading or compilation last completed, or `None`
+/// while any pipeline call is in flight or before the first call completes.
+pub(crate) fn quiet_ms() -> Option<u64> {
+    if ACTIVE_CALLS.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    let loaded_at = LOADED_AT.load(Ordering::Relaxed);
+    if loaded_at == 0 {
+        return None;
+    }
+    Some(crate::host::now_ms().saturating_sub(loaded_at))
+}
+
+/// An immutable read-only pipeline library shard (`host-pipelines.bin`, sealed
+/// `shards/delta-*.plib`, or `shards/warm-*.plib`): only ever read via
+/// `Load*Pipeline`, never stored into or re-serialized during gameplay.
+struct ReadOnlyShard {
     library: ID3D12PipelineLibrary1,
-    /// The blob the library was made from: it must outlive the library.
+    /// The blob the shard was made from: it must outlive the library.
     _blob: Blob,
+}
+
+/// The active mutable delta shard where newly compiled PSOs are stored and
+/// serialized (`shards/delta-NNNN.plib`, or `host-pipelines.bin` when
+/// `VICTORY_LIBRARY_SHARDS=0`).
+struct DeltaLibrary {
+    library: ID3D12PipelineLibrary1,
+    /// The blob the delta was made from: it must outlive the library.
+    _blob: Blob,
+    /// Destination path for serialization of this delta shard.
+    path: PathBuf,
+    /// Whether this delta contains at least one stored/loaded PSO, so an empty
+    /// delta skips redundant `Load*Pipeline` calls on base-shard misses.
+    populated: AtomicBool,
     /// Pipelines stored since the last save.
     added: AtomicU64,
     /// Stores share it and a save takes it alone: the size the library
@@ -417,12 +503,23 @@ struct Library {
     saving: RwLock<()>,
 }
 
-// SAFETY: D3D12 objects are free-threaded, and the library synchronises
+/// Multi-library lookup set: immutable read-only base shards plus one small
+/// mutable delta shard.
+struct LibrarySet {
+    bases: Vec<ReadOnlyShard>,
+    delta: DeltaLibrary,
+    /// True in `victory warm` isolated shard workers: only writes `delta.path`
+    /// and never touches `early-pipelines.txt` or `slow-pipelines.txt`.
+    warm_only: bool,
+}
+
+// SAFETY: D3D12 objects are free-threaded, and each library synchronises
 // its own calls (see the module's notes); what it does not, two loads of
 // one name, is serialised by `same_name`.
-unsafe impl Send for Library {}
-// SAFETY: as above; the other fields are an atomic and a lock.
-unsafe impl Sync for Library {}
+unsafe impl Send for LibrarySet {}
+// SAFETY: as above; the remaining fields are atomics, immutable paths/blobs,
+// and an `RwLock`.
+unsafe impl Sync for LibrarySet {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
@@ -445,20 +542,173 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
-/// start renames it over the library first ([`Blob::of`]).
+/// start renames it over the library first.
+#[cfg(test)]
 const NEXT_FILE: &str = "host-pipelines.next";
+const SHARDS_DIR: &str = "shards";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+/// Default maximum bytes of the mutable delta shard before the next run
+/// seals it read-only and starts a fresh delta shard (`VICTORY_LIBRARY_SHARD_MB`).
+const DEFAULT_SHARD_MAX_BYTES: u64 = 64 << 20;
 
-/// The host's pipeline library, made on first use.
+fn shards_enabled_from(raw: Option<&str>) -> bool {
+    raw.map(str::trim).filter(|v| !v.is_empty()).is_none_or(|v| v != "0")
+}
+
+/// Whether sharded `.plib` storage is enabled (ON by default;
+/// `VICTORY_LIBRARY_SHARDS=0` reverts to monolithic `host-pipelines.bin` saves).
+fn shards_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shards_enabled_from(std::env::var("VICTORY_LIBRARY_SHARDS").ok().as_deref()))
+}
+
+fn shard_max_bytes_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.max(1) << 20)
+        .unwrap_or(DEFAULT_SHARD_MAX_BYTES)
+}
+
+fn shard_max_bytes() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| shard_max_bytes_from(std::env::var("VICTORY_LIBRARY_SHARD_MB").ok().as_deref()))
+}
+
+fn warm_shard_name() -> Option<&'static str> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::var("VICTORY_WARM_SHARD")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && v != "0")
+    })
+    .as_deref()
+}
+
+fn parse_delta_index(file_name: &str) -> Option<u32> {
+    let stem = file_name.strip_prefix("delta-")?.strip_suffix(".plib")?;
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse().ok()
+}
+
+fn delta_file_name(index: u32) -> String {
+    format!("delta-{index:04}.plib")
+}
+
+/// Promotes a sibling `.next` file over `path` if a previous save could not
+/// replace a mapped file in place.
+fn promote_next_file(path: &Path) {
+    let next = path.with_extension("next");
+    if next.exists() && std::fs::rename(&next, path).is_err() {
+        tracing::warn!(
+            path = %path.display(),
+            "the host pipeline library saved last could not take the old one's place"
+        );
+    }
+}
+
+/// Promotes any pending `*.next` shard files in `shards_dir` over their
+/// target `*.plib` files before shard discovery.
+fn promote_next_in_dir(shards_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(shards_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "next") {
+            let target = path.with_extension("plib");
+            if std::fs::rename(&path, &target).is_err() {
+                tracing::warn!(
+                    path = %target.display(),
+                    "a saved host pipeline shard could not take the old one's place"
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShardPlan {
+    read_only: Vec<PathBuf>,
+    active_delta_existing: Option<PathBuf>,
+    active_delta_path: PathBuf,
+}
+
+/// Plans which `.bin`/`.plib` files are opened as immutable read-only bases
+/// and which file backs the mutable delta shard.
+fn plan_shards(dir: &Path, max_delta_bytes: u64, sharded: bool) -> ShardPlan {
+    let base = dir.join(LIBRARY_FILE);
+    promote_next_file(&base);
+    if !sharded {
+        let active_delta_existing =
+            std::fs::metadata(&base).is_ok_and(|m| m.is_file() && m.len() > 0).then(|| base.clone());
+        return ShardPlan {
+            read_only: Vec::new(),
+            active_delta_existing,
+            active_delta_path: base,
+        };
+    }
+    let mut read_only = Vec::new();
+    if std::fs::metadata(&base).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        read_only.push(base);
+    }
+    let shards_dir = dir.join(SHARDS_DIR);
+    promote_next_in_dir(&shards_dir);
+    let mut deltas: Vec<(u32, PathBuf)> = Vec::new();
+    let mut others: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&shards_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "plib") {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(index) = parse_delta_index(name) {
+                deltas.push((index, path));
+            } else {
+                others.push(path);
+            }
+        }
+    }
+    deltas.sort_by_key(|&(idx, _)| idx);
+    others.sort();
+    let (active_delta_existing, active_delta_path) = if let Some((last_idx, last_path)) = deltas.pop() {
+        for (_, sealed) in deltas {
+            read_only.push(sealed);
+        }
+        let last_len = std::fs::metadata(&last_path).map_or(0, |m| m.len());
+        if last_len < max_delta_bytes {
+            (Some(last_path.clone()), last_path)
+        } else {
+            read_only.push(last_path);
+            (None, shards_dir.join(delta_file_name(last_idx.saturating_add(1))))
+        }
+    } else {
+        (None, shards_dir.join(delta_file_name(0)))
+    };
+    read_only.extend(others);
+    ShardPlan {
+        read_only,
+        active_delta_existing,
+        active_delta_path,
+    }
+}
+
+static LIBRARY: OnceLock<Option<LibrarySet>> = OnceLock::new();
+
+/// The host's pipeline library set, made on first use.
 ///
 /// `VICTORY_LIBRARY=0`: none, said once. Every pipeline is then made
 /// ([`pipeline`]), nothing is saved, the early and slow lists included
 /// ([`save`]), and there are no pages to let go ([`trim`]): for measuring
 /// the run's memory and frames without the library.
-fn library() -> Option<&'static Library> {
-    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+fn library() -> Option<&'static LibrarySet> {
     LIBRARY
         .get_or_init(|| {
             if std::env::var_os("VICTORY_LIBRARY").is_some_and(|v| v == "0") {
@@ -467,58 +717,179 @@ fn library() -> Option<&'static Library> {
             }
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
-            if library.is_none() {
+            let set = open_set(
+                &device,
+                DIR.get().map(PathBuf::as_path),
+                shard_max_bytes(),
+                shards_enabled(),
+                warm_shard_name(),
+                true,
+            );
+            if set.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
-            library
+            set
         })
         .as_ref()
 }
 
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
-    };
+fn create_plib(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    // SAFETY: the bytes outlive the library (kept beside it in `Blob`).
+    unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast() }
+}
+
+/// Opens a mutable delta library from `blob`, or an empty one if the host
+/// rejects the blob (adapter/driver change or damage).
+fn open_delta(device: &ID3D12Device1, blob: Blob, path: PathBuf) -> Option<DeltaLibrary> {
     if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
+        match create_plib(device, blob.bytes()) {
             Ok(library) => {
-                let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-                }
-                return Some(Library {
+                return Some(DeltaLibrary {
                     library,
                     _blob: blob,
+                    path,
+                    populated: AtomicBool::new(true),
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            Err(e) => tracing::info!(
+                path = %path.display(),
+                error = %e,
+                "host pipeline delta rejected; starting an empty one"
+            ),
         }
-    } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
     }
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    let library = make(&[]).ok()?;
-    Some(Library {
+    let library = create_plib(device, &[]).ok()?;
+    Some(DeltaLibrary {
         library,
         _blob: Blob::None,
+        path,
+        populated: AtomicBool::new(false),
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
     })
+}
+
+/// Opens the read-only base shards and the mutable delta shard in `dir`.
+fn open_set(
+    device: &ID3D12Device1,
+    dir: Option<&Path>,
+    max_delta_bytes: u64,
+    sharded: bool,
+    warm_shard: Option<&str>,
+    record_globals: bool,
+) -> Option<LibrarySet> {
+    if let (Some(dir), Some(shard_name)) = (dir, warm_shard) {
+        let path = dir.join(SHARDS_DIR).join(shard_name);
+        let delta = open_delta(device, Blob::None, path)?;
+        return Some(LibrarySet {
+            bases: Vec::new(),
+            delta,
+            warm_only: true,
+        });
+    }
+    let Some(dir) = dir else {
+        let delta = open_delta(device, Blob::None, PathBuf::new())?;
+        return Some(LibrarySet {
+            bases: Vec::new(),
+            delta,
+            warm_only: false,
+        });
+    };
+    let plan = plan_shards(dir, max_delta_bytes, sharded);
+    let mut bases = Vec::with_capacity(plan.read_only.len());
+    let mut total_bytes = 0u64;
+    let mut any_mapped = false;
+    for path in &plan.read_only {
+        let blob = Blob::of_path(path);
+        if blob.bytes().is_empty() {
+            continue;
+        }
+        match create_plib(device, blob.bytes()) {
+            Ok(library) => {
+                total_bytes += blob.bytes().len() as u64;
+                if matches!(blob, Blob::Mapped(_)) {
+                    any_mapped = true;
+                    if record_globals {
+                        register_mapped_view(&blob);
+                    }
+                }
+                bases.push(ReadOnlyShard { library, _blob: blob });
+            }
+            Err(e) => {
+                tracing::info!(
+                    path = %path.display(),
+                    error = %e,
+                    "host pipeline base shard rejected; skipping"
+                );
+                drop(blob);
+            }
+        }
+    }
+    let delta_blob = plan
+        .active_delta_existing
+        .as_deref()
+        .map_or(Blob::None, Blob::of_path);
+    let delta = open_delta(device, delta_blob, plan.active_delta_path)?;
+    if !delta._blob.bytes().is_empty() {
+        total_bytes += delta._blob.bytes().len() as u64;
+        if matches!(delta._blob, Blob::Mapped(_)) {
+            any_mapped = true;
+            if record_globals {
+                register_mapped_view(&delta._blob);
+            }
+        }
+    }
+    if record_globals {
+        BLOB.store(total_bytes, Ordering::Relaxed);
+        if any_mapped {
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        }
+        if total_bytes > 0 {
+            tracing::info!(
+                bytes = total_bytes,
+                base_shards = bases.len(),
+                delta = %delta.path.display(),
+                delta_populated = delta.populated.load(Ordering::Relaxed),
+                mapped = any_mapped,
+                "host pipeline library loaded"
+            );
+        } else {
+            tracing::info!(
+                delta = %delta.path.display(),
+                "no host pipeline library yet; starting an empty one"
+            );
+        }
+    }
+    Some(LibrarySet {
+        bases,
+        delta,
+        warm_only: false,
+    })
+}
+
+/// Attempts `load` across immutable base shards first (hitting `host-pipelines.bin`
+/// in one call on existing caches), then the mutable delta shard if populated.
+fn load_from_set(
+    set: &LibrarySet,
+    wide: PCWSTR,
+    load: &mut impl FnMut(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let mut last_err = None;
+    for base in &set.bases {
+        match load(&base.library, wide) {
+            Ok(pso) => return Ok(pso),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if set.delta.populated.load(Ordering::Acquire) || last_err.is_none() {
+        return load(&set.delta.library, wide);
+    }
+    Err(last_err.unwrap())
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -532,13 +903,15 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
-/// The pipeline named `name`: loaded from the library by `load` if it is
-/// there with the same description, else made by `create` and stored.
+/// The pipeline named `name`: loaded from the library set by `load` if it is
+/// there with the same description, else made by `create` and stored into the
+/// mutable delta shard.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    mut load: impl FnMut(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let _activity = PipelineActivity::new();
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         create()
@@ -555,7 +928,7 @@ pub(crate) fn pipeline(
         let _one = same_name(name);
         let _call = call("load", name);
         loading.next("pipeline: load a PSO from the driver library");
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        load_from_set(library, PCWSTR(wide.as_ptr()), &mut load)
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -588,36 +961,51 @@ pub(crate) fn pipeline(
     let _all = one_call();
     if stores_later() {
         let made = Later(wide, pso.clone());
-        let stored = |Later(wide, pso)| store(library, &wide, &pso);
-        store_or_defer(&library.saving, &LATER, made, stored);
+        let stored = |Later(wide, pso)| store_delta(&library.delta, &wide, &pso);
+        store_or_defer(&library.delta.saving, &LATER, made, stored);
         return Ok(pso);
     }
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    let _stores = library.delta.saving.read().unwrap_or_else(|e| e.into_inner());
     storing.next("pipeline: store a PSO in the driver library");
-    store(library, &wide, &pso);
+    store_delta(&library.delta, &wide, &pso);
     Ok(pso)
 }
 
-/// Stores `pso` as `wide`; the caller holds [`one_call`] and a read of
-/// `saving`, in that order.
-fn store(library: &Library, wide: &HSTRING, pso: &ID3D12PipelineState) {
+/// Stores `pso` as `wide` into `delta`; the caller holds [`one_call`] and a
+/// read of `delta.saving`, in that order.
+fn store_delta(delta: &DeltaLibrary, wide: &HSTRING, pso: &ID3D12PipelineState) {
     let _call = call("store", &wide.to_string_lossy());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs, or one made twice at once) is refused, which leaves the
     // library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    if unsafe { delta.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+        delta.populated.store(true, Ordering::Release);
+        delta.added.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Whether a pipeline made while a save holds the library is handed out at
-/// once and stored by the save ([`store_later`]) instead of waiting for it.
-/// Off by default; `VICTORY_LIBRARY_STORE_LATER=1` turns it on. With
-/// `VICTORY_LIBRARY_LOCK=1` it changes nothing: a save holds [`one_call`]
-/// throughout, and the store waits on that first.
+fn stores_later_from(store_later: Option<&str>, legacy: Option<&str>) -> bool {
+    if let Some(v) = store_later.map(str::trim).filter(|v| !v.is_empty()) {
+        return v != "0";
+    }
+    if let Some(v) = legacy.map(str::trim).filter(|v| !v.is_empty()) {
+        return v != "0";
+    }
+    true
+}
+
+/// Whether a pipeline made while a save holds the delta library is handed out
+/// at once and stored by the save ([`store_later`]) instead of waiting for it.
+/// ON by default; `VICTORY_STORE_LATER=0` (or `VICTORY_LIBRARY_STORE_LATER=0`)
+/// turns it off. With `VICTORY_LIBRARY_LOCK=1` it changes nothing: a save holds
+/// [`one_call`] throughout, and the store waits on that first.
 fn stores_later() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let primary = std::env::var("VICTORY_STORE_LATER").ok();
+        let legacy = std::env::var("VICTORY_LIBRARY_STORE_LATER").ok();
+        stores_later_from(primary.as_deref(), legacy.as_deref())
+    })
 }
 
 /// A pipeline made while a save held the library, with its name: stored by
@@ -637,7 +1025,8 @@ fn store_or_defer<T>(saving: &RwLock<()>, later: &Mutex<Vec<T>>, item: T, store:
         Ok(stores) => stores,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => {
-            later.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+            let mut q = later.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(item);
             LATER_PENDING.store(true, Ordering::Release);
             return;
         }
@@ -659,23 +1048,107 @@ fn drain<T, G>(later: &Mutex<Vec<T>>, locks: impl FnOnce() -> G, mut store: impl
 }
 
 /// Stores the pipelines a save kept waiting ([`stores_later`]), under
-/// [`one_call`] then a read of `saving`, as [`pipeline`] does. A name
+/// [`one_call`] then a read of `delta.saving`, as [`pipeline`] does. A name
 /// stored meanwhile (made again by another thread) is refused, as there.
-fn store_later(library: &Library) {
-    if !LATER_PENDING.swap(false, Ordering::AcqRel) {
+fn store_later(delta: &DeltaLibrary, force: bool) {
+    if !force && !LATER_PENDING.swap(false, Ordering::AcqRel) {
         return;
+    }
+    if force {
+        LATER_PENDING.store(false, Ordering::Release);
     }
     let locks = || {
         let all = one_call();
-        let stores = library.saving.read();
+        let stores = delta.saving.read();
         (all, stores.unwrap_or_else(|e| e.into_inner()))
     };
-    let stored = |Later(wide, pso)| store(library, &wide, &pso);
+    let stored = |Later(wide, pso)| store_delta(delta, &wide, &pso);
     drain(&LATER, locks, stored);
 }
 
+/// Dedicated low-priority background saver so periodic `.plib` serialization
+/// never stalls render/submit or pipeline worker threads, and `Drop` drains
+/// any pending save before joining.
+struct AsyncSaver {
+    inner: Arc<(Mutex<SaverState>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct SaverState {
+    pending: bool,
+    shutdown: bool,
+}
+
+impl AsyncSaver {
+    fn start(name: &str, mut run: impl FnMut() + Send + 'static) -> std::io::Result<Self> {
+        let inner = Arc::new((
+            Mutex::new(SaverState {
+                pending: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&inner);
+        let handle = std::thread::Builder::new().name(name.into()).spawn(move || {
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            }
+            let (lock, wake) = &*bg;
+            loop {
+                let should_run = {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !st.pending && !st.shutdown {
+                        st = wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if st.pending {
+                        st.pending = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_run {
+                    run();
+                    continue;
+                }
+                break;
+            }
+        })?;
+        Ok(Self {
+            inner,
+            worker: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn notify(&self) {
+        let (lock, wake) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending = true;
+        wake.notify_one();
+    }
+}
+
+impl Drop for AsyncSaver {
+    fn drop(&mut self) {
+        {
+            let (lock, wake) = &*self.inner;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            wake.notify_one();
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static SAVE_MUTEX: Mutex<()> = Mutex::new(());
+static SAVER: OnceLock<Option<AsyncSaver>> = OnceLock::new();
+
 /// How often a save may come: `VICTORY_LIBRARY_SAVE_S` seconds, 20 by
-/// default and at least 5 (each writes the whole library).
+/// default and at least 5.
 fn save_every() -> std::time::Duration {
     static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     *EVERY.get_or_init(|| {
@@ -689,23 +1162,57 @@ fn save_seconds(value: Option<&str>) -> u64 {
     seconds.unwrap_or(20).max(5)
 }
 
-/// Writes the library and the early list if pipelines were added since the
-/// last save and [`save_every`] has passed (or `now`). With no library
-/// (`VICTORY_LIBRARY=0`) nothing is written, the early and slow lists
-/// neither.
-///
-/// The pipelines kept waiting by a save ([`store_later`]) are stored first,
-/// and again once the save lets the library go: one kept waiting by a save
-/// that returns early is stored by the next. Not before the interval is
-/// looked at: the workers call this after every pipeline, and would wait
-/// there for a save that holds the library.
+/// Serializes `delta` to a sibling `.tmp` file under `delta.saving.write()`
+/// and atomically renames it over `delta.path` (or `.next` if locked).
+/// Returns `Ok(None)` if `delta.added == 0`.
+fn flush_delta_to_disk(delta: &DeltaLibrary) -> std::io::Result<Option<(usize, bool)>> {
+    if delta.path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let tmp = delta.path.with_extension("tmp");
+    let size = {
+        let _all = one_call();
+        // No store between asking the size and writing; loads go on.
+        let _alone = delta.saving.write().unwrap_or_else(|e| e.into_inner());
+        if delta.added.load(Ordering::Relaxed) == 0 {
+            return Ok(None);
+        }
+        if let Some(parent) = delta.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // SAFETY: a plain query.
+        let size = unsafe { delta.library.GetSerializedSize() };
+        let _call = call("serialise", "the delta library");
+        let _writing = crate::timeline::span("pipeline: serialize the delta library to disk");
+        if let Err(e) = serialise(&delta.library, &tmp, size) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        delta.added.store(0, Ordering::Relaxed);
+        size
+    };
+    let in_place = replace_file(&delta.path, &tmp)?;
+    Ok(Some((size, in_place)))
+}
+
+/// Schedules an async background save of the delta shard and early list when
+/// `now == false` (returning immediately so pipeline workers and render/submit
+/// never stall), or performs a synchronous, exhaustive flush when `now == true`
+/// (process shutdown / warm shard finish) so zero compiled PSOs are dropped.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let Some(dir) = DIR.get() else { return };
+    let Some(library) = (if now {
+        LIBRARY.get().and_then(Option::as_ref)
+    } else {
+        library()
+    }) else {
+        return;
+    };
     if !now {
         if !USED_CHANGED.load(Ordering::Relaxed)
-            && library.added.load(Ordering::Relaxed) == 0
+            && library.delta.added.load(Ordering::Relaxed) == 0
             && !LATER_PENDING.load(Ordering::Relaxed)
         {
             return;
@@ -715,100 +1222,152 @@ pub(crate) fn save(now: bool) {
         if last_ms != 0 && now_ms.saturating_sub(last_ms) < save_every().as_millis() as u64 {
             return;
         }
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < save_every()) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+            LAST_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+        }
+        let saver = SAVER.get_or_init(|| {
+            AsyncSaver::start("victory-library-save", || {
+                if let (Some(dir), Some(library)) =
+                    (DIR.get(), LIBRARY.get().and_then(Option::as_ref))
+                {
+                    save_sync(dir, library, false);
+                }
+            })
+            .ok()
+        });
+        if let Some(saver) = saver {
+            saver.notify();
+            return;
+        }
+        save_sync(dir, library, false);
+        return;
     }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < save_every()) {
-            return;
-        }
         *last = Some(std::time::Instant::now());
         LAST_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
+    save_sync(dir, library, true);
+}
+
+fn save_sync(dir: &Path, library: &LibrarySet, flush_all: bool) {
+    let _serial = SAVE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _saving = crate::timeline::span("pipeline: save the library and early list");
-    store_later(library);
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        tracing::warn!(error = %e, "host pipeline library not saved");
-        return;
-    }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
-    let bytes = {
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+    let max_passes = if flush_all { 3 } else { 1 };
+    for pass in 0..max_passes {
+        store_later(&library.delta, flush_all);
+        let added = library.delta.added.load(Ordering::Relaxed);
+        let used_dirty = !library.warm_only && USED_CHANGED.load(Ordering::Relaxed);
+        if added == 0 && !used_dirty {
+            break;
+        }
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            tracing::warn!(error = %e, "host pipeline library not saved");
             return;
         }
-        if added == 0 {
-            0
+        let (bytes, library_written) = if added == 0 {
+            (0usize, Ok(()))
         } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            let _writing = crate::timeline::span("pipeline: serialize the library to disk");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return;
+            match flush_delta_to_disk(&library.delta) {
+                Ok(Some((size, in_place))) => {
+                    SAVED.store(size as u64, Ordering::Relaxed);
+                    if in_place && matches!(library.delta._blob, Blob::Mapped(_)) {
+                        REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
+                        REPLACED[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                    crate::host::trail(|| {
+                        format!(
+                            "pipeline library: saved delta {} ({size} bytes), {}",
+                            library.delta.path.display(),
+                            if in_place {
+                                "renamed over the shard file"
+                            } else {
+                                "left beside the shard file for the next start"
+                            }
+                        )
+                    });
+                    (size, Ok(()))
+                }
+                Ok(None) => (0usize, Ok(())),
+                Err(e) => {
+                    tracing::warn!(error = %e, path = %library.delta.path.display(), "host pipeline delta not serialised");
+                    (0usize, Err(e))
+                }
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
+        };
+        store_later(&library.delta, flush_all);
+        if library.warm_only {
+            if let Err(e) = library_written {
+                tracing::warn!(error = %e, "warm pipeline shard not saved");
+            }
+            if !flush_all
+                || (library.delta.added.load(Ordering::Relaxed) == 0
+                    && !LATER_PENDING.load(Ordering::Relaxed))
+            {
+                break;
+            }
+            continue;
         }
-    };
-    store_later(library);
-    // Through `used`: a process that asked for none yet (`victory shaders`)
-    // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used_lock().read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
-            REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
-            REPLACED[0].fetch_add(1, Ordering::Relaxed);
+        // Clear `USED_CHANGED` before reading `used`/`slow` so a concurrent
+        // `note_used` during disk I/O stays marked for the next save.
+        let write_lists = used_dirty || (pass == 0 && bytes > 0);
+        let written = if write_lists {
+            USED_CHANGED.store(false, Ordering::Relaxed);
+            // Through `used`: a process that asked for none yet (`victory shaders`)
+            // must not write the earlier runs' list over with nothing.
+            let used: Vec<String> = used_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            let slow: Vec<String> = slow_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(key, ms)| format!("{key} {ms}"))
+                .collect();
+            let res = library_written
+                .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+                .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+            match &res {
+                Ok(()) => tracing::info!(
+                    bytes,
+                    delta = %library.delta.path.display(),
+                    early = used.len(),
+                    made = MADE.load(Ordering::Relaxed),
+                    loaded = LOADED.load(Ordering::Relaxed),
+                    started_early = EARLY.load(Ordering::Relaxed),
+                    slow_this_run = SLOW_NOW.load(Ordering::Relaxed),
+                    new_static_samplers = super::sampler_order::NEW.load(Ordering::Relaxed),
+                    "host pipeline library saved"
+                ),
+                Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+            }
+            res
+        } else {
+            library_written
+        };
+        if written.is_err()
+            || !flush_all
+            || (library.delta.added.load(Ordering::Relaxed) == 0
+                && !LATER_PENDING.load(Ordering::Relaxed))
+        {
+            break;
         }
-        crate::host::trail(|| {
-            format!(
-                "pipeline library: saved {bytes} bytes, {}",
-                if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
-            )
-        });
-    }
-    let slow: Vec<String> = slow_lock()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(key, ms)| format!("{key} {ms}"))
-        .collect();
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
-    match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            slow_this_run = SLOW_NOW.load(Ordering::Relaxed),
-            new_static_samplers = super::sampler_order::NEW.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
 /// a mapping of that file, so that the bytes are the file's pages and not
-/// 1.3 GB more of the process's own memory for the seconds a save takes;
-/// through a buffer where the file cannot be mapped (and with
-/// `VICTORY_LIBRARY_MAP=0`).
-fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize) -> std::io::Result<()> {
+/// heap memory for the duration of the save; through a buffer where the file
+/// cannot be mapped (and with `VICTORY_LIBRARY_MAP=0`).
+fn serialise(library: &ID3D12PipelineLibrary1, tmp: &Path, size: usize) -> std::io::Result<()> {
     let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
     if mapped()
         && let Some(mut file) = Mapped::create(tmp, size)
@@ -817,8 +1376,7 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
     // Fallible: an infallible buffer of the library's whole size aborted
-    // the process when the file could not be mapped (upstream `321a4bc1`,
-    // about 1.7 GB of pipeline machine code). The pipelines stay counted
+    // the process when the file could not be mapped. The pipelines stay counted
     // as added, and a later save tries again.
     let mut bytes = Vec::new();
     bytes
@@ -830,14 +1388,28 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
     std::fs::write(tmp, &bytes)
 }
 
-/// Renames the written library `tmp` over the library's file in `dir`. This
-/// run may have that file mapped: Windows 11 replaces a mapped file, and
-/// the mapping goes on reading the old one for as long as a handle on it
-/// is open ([`holds`]; with none, only the pages in memory at that moment
-/// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+/// Renames `tmp` over `path` (cleaning up any stale sibling `.next`), or
+/// falls back to `path.with_extension("next")` if `path` cannot be replaced
+/// while mapped. Returns `Ok(true)` if replaced in place, `Ok(false)` if left
+/// as `.next`.
+fn replace_file(path: &Path, tmp: &Path) -> std::io::Result<bool> {
+    let next = path.with_extension("next");
+    match std::fs::rename(tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&next);
+            Ok(true)
+        }
+        Err(_) => {
+            std::fs::rename(tmp, &next)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Renames the written library `tmp` over the legacy library file in `dir`.
+#[cfg(test)]
+fn replace_library(dir: &Path, tmp: &Path) -> std::io::Result<()> {
+    replace_file(&dir.join(LIBRARY_FILE), tmp).map(|_| ())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -972,10 +1544,16 @@ mod tests {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
+        let library = open_delta(
+            &device,
+            Blob::Held(b"not a pipeline library".repeat(16)),
+            PathBuf::new(),
+        )
+        .expect("an empty library");
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+        assert!(!library.populated.load(Ordering::Relaxed));
     }
 
     /// A mapped file reads as the file's bytes, a file written through a
@@ -1158,5 +1736,233 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn store_later_defaults_on_and_respects_zero_override() {
+        assert!(stores_later_from(None, None), "STORE_LATER must default ON");
+        assert!(stores_later_from(Some(""), Some("")));
+        assert!(stores_later_from(Some("1"), None));
+        assert!(stores_later_from(None, Some("1")));
+        assert!(!stores_later_from(Some("0"), None), "VICTORY_STORE_LATER=0 disables");
+        assert!(!stores_later_from(Some(" 0 "), None));
+        assert!(!stores_later_from(None, Some("0")), "VICTORY_LIBRARY_STORE_LATER=0 disables");
+        assert!(stores_later_from(Some("1"), Some("0")), "primary env takes precedence");
+        assert!(!stores_later_from(Some("0"), Some("1")));
+
+        assert!(shards_enabled_from(None));
+        assert!(shards_enabled_from(Some("1")));
+        assert!(!shards_enabled_from(Some("0")));
+        assert_eq!(shard_max_bytes_from(None), DEFAULT_SHARD_MAX_BYTES);
+        assert_eq!(shard_max_bytes_from(Some("32")), 32 << 20);
+        assert_eq!(shard_max_bytes_from(Some("0")), 1 << 20);
+    }
+
+    #[test]
+    fn async_saver_offloads_and_flushes_on_drop() {
+        let runs = Arc::new(AtomicU64::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let runs_bg = Arc::clone(&runs);
+        let saver = AsyncSaver::start("victory-library-save-test", move || {
+            let n = runs_bg.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == 1 {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        })
+        .unwrap();
+
+        // First notify kicks off the background worker without blocking the caller.
+        saver.notify();
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        // Second notify while the first save is blocked returns immediately and
+        // queues a follow-up flush that must complete before `Drop` returns.
+        saver.notify();
+        release_tx.send(()).unwrap();
+        drop(saver);
+        assert_eq!(runs.load(Ordering::Acquire), 2, "Drop must flush queued save before returning");
+    }
+
+    #[test]
+    fn sharded_plan_preserves_base_and_rotates_full_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(LIBRARY_FILE);
+        let shards = dir.path().join(SHARDS_DIR);
+        std::fs::write(&base, b"monolithic-base").unwrap();
+
+        // Run 1: existing host-pipelines.bin becomes read-only base; new delta-0000.plib.
+        let p1 = plan_shards(dir.path(), 1024, true);
+        assert_eq!(p1.read_only, vec![base.clone()]);
+        assert_eq!(p1.active_delta_existing, None);
+        assert_eq!(p1.active_delta_path, shards.join("delta-0000.plib"));
+
+        // Run 2: small delta-0000.plib (< limit) is reused as active delta; warm shard is read-only.
+        std::fs::create_dir_all(&shards).unwrap();
+        let d0 = shards.join("delta-0000.plib");
+        let warm = shards.join("warm-abcd1234-000000.plib");
+        std::fs::write(&d0, [1u8; 256]).unwrap();
+        std::fs::write(&warm, [2u8; 128]).unwrap();
+        // Pending `.next` for delta-0000 promotes over delta-0000.plib first.
+        std::fs::write(d0.with_extension("next"), [3u8; 512]).unwrap();
+        let p2 = plan_shards(dir.path(), 1024, true);
+        assert_eq!(p2.read_only, vec![base.clone(), warm.clone()]);
+        assert_eq!(p2.active_delta_existing, Some(d0.clone()));
+        assert_eq!(p2.active_delta_path, d0);
+        assert_eq!(std::fs::metadata(&d0).unwrap().len(), 512);
+
+        // Run 3: delta-0000.plib reaches limit -> sealed as read-only, opens delta-0001.plib.
+        std::fs::write(&d0, [4u8; 1024]).unwrap();
+        let p3 = plan_shards(dir.path(), 1024, true);
+        assert_eq!(p3.read_only, vec![base.clone(), d0, warm]);
+        assert_eq!(p3.active_delta_existing, None);
+        assert_eq!(p3.active_delta_path, shards.join("delta-0001.plib"));
+
+        // Legacy monolithic rollback (`VICTORY_LIBRARY_SHARDS=0`).
+        let legacy = plan_shards(dir.path(), 1024, false);
+        assert!(legacy.read_only.is_empty());
+        assert_eq!(legacy.active_delta_existing, Some(base.clone()));
+        assert_eq!(legacy.active_delta_path, base);
+    }
+
+    #[test]
+    fn sharded_plib_round_trip_persistence() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        let compile_cs = |src: &str| -> ID3DBlob {
+            let mut blob: Option<ID3DBlob> = None;
+            unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    s!("shard_test"),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut blob,
+                    None,
+                )
+                .expect("compile test CS");
+            }
+            blob.expect("CS bytecode blob")
+        };
+        let make_pso = |src: &str| -> (ID3D12RootSignature, ID3DBlob, ID3D12PipelineState) {
+            let blob = compile_cs(src);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+            };
+            let root: ID3D12RootSignature =
+                unsafe { device.CreateRootSignature(0, bytes) }.expect("root sig");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: unsafe { blob.GetBufferPointer() },
+                    BytecodeLength: unsafe { blob.GetBufferSize() },
+                },
+                ..Default::default()
+            };
+            let pso = unsafe { device.CreateComputePipelineState(&desc) }.expect("compute PSO");
+            (root, blob, pso)
+        };
+        let make_desc = |root: &ID3D12RootSignature, blob: &ID3DBlob| -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(root) },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: unsafe { blob.GetBufferPointer() },
+                    BytecodeLength: unsafe { blob.GetBufferSize() },
+                },
+                ..Default::default()
+            }
+        };
+
+        let (root_a, blob_a, pso_a) =
+            make_pso("#define RS \"\"\n[RootSignature(RS)][numthreads(1,1,1)] void main() {}");
+        let (root_b, blob_b, pso_b) =
+            make_pso("#define RS \"\"\n[RootSignature(RS)][numthreads(2,1,1)] void main() {}");
+        let desc_a = make_desc(&root_a, &blob_a);
+        let desc_b = make_desc(&root_b, &blob_b);
+        let name_a = HSTRING::from("sharded_test_pso_a");
+        let name_b = HSTRING::from("sharded_test_pso_b");
+        let name_w = HSTRING::from("sharded_test_pso_warm");
+
+        let dir = tempfile::tempdir().unwrap();
+        // Run 1: store pso_a in delta-0000.plib and flush to disk.
+        {
+            let set = open_set(&device, Some(dir.path()), 64 << 20, true, None, false).unwrap();
+            assert!(set.bases.is_empty());
+            store_delta(&set.delta, &name_a, &pso_a);
+            let (written, _) = flush_delta_to_disk(&set.delta).unwrap().expect("delta-0000 written");
+            assert!(written > 0);
+            assert!(dir.path().join(SHARDS_DIR).join("delta-0000.plib").is_file());
+        }
+
+        // Run 2: force-seal delta-0000.plib (limit=1 B) -> loads pso_a from read-only base,
+        // stores pso_b into fresh delta-0001.plib and flushes to disk.
+        {
+            let set = open_set(&device, Some(dir.path()), 1, true, None, false).unwrap();
+            assert_eq!(set.bases.len(), 1, "delta-0000.plib must be sealed as read-only base");
+            assert!(!set.delta.populated.load(Ordering::Relaxed));
+            assert!(set.delta.path.ends_with("delta-0001.plib"));
+            let loaded_a = load_from_set(&set, PCWSTR(name_a.as_ptr()), &mut |lib, n| unsafe {
+                lib.LoadComputePipeline(n, &desc_a)
+            });
+            assert!(loaded_a.is_ok(), "pso_a must load from sealed read-only shard");
+            store_delta(&set.delta, &name_b, &pso_b);
+            let (written, _) = flush_delta_to_disk(&set.delta).unwrap().expect("delta-0001 written");
+            assert!(written > 0);
+        }
+
+        // Warm worker: writes standalone warm-*.plib without mapping base shards.
+        {
+            let warm = open_set(
+                &device,
+                Some(dir.path()),
+                64 << 20,
+                true,
+                Some("warm-test-000000.plib"),
+                false,
+            )
+            .unwrap();
+            assert!(warm.warm_only);
+            assert!(warm.bases.is_empty());
+            store_delta(&warm.delta, &name_w, &pso_b);
+            let (written, _) = flush_delta_to_disk(&warm.delta).unwrap().expect("warm shard written");
+            assert!(written > 0);
+        }
+
+        // Run 3: loads pso_a (sealed delta-0000), pso_warm (warm shard), and pso_b (active delta-0001).
+        {
+            let set = open_set(&device, Some(dir.path()), 64 << 20, true, None, false).unwrap();
+            assert_eq!(set.bases.len(), 2, "sealed delta-0000 + warm shard");
+            assert!(set.delta.populated.load(Ordering::Relaxed));
+            assert!(set.delta.path.ends_with("delta-0001.plib"));
+            assert!(
+                load_from_set(&set, PCWSTR(name_a.as_ptr()), &mut |lib, n| unsafe {
+                    lib.LoadComputePipeline(n, &desc_a)
+                })
+                .is_ok()
+            );
+            assert!(
+                load_from_set(&set, PCWSTR(name_b.as_ptr()), &mut |lib, n| unsafe {
+                    lib.LoadComputePipeline(n, &desc_b)
+                })
+                .is_ok()
+            );
+            assert!(
+                load_from_set(&set, PCWSTR(name_w.as_ptr()), &mut |lib, n| unsafe {
+                    lib.LoadComputePipeline(n, &desc_b)
+                })
+                .is_ok()
+            );
+        }
     }
 }

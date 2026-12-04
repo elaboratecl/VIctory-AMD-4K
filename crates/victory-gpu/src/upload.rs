@@ -15,8 +15,8 @@
 
 use std::sync::{Mutex, OnceLock};
 
-/// What blocks are cut on: a page of the directory of memory by address.
-const BLOCK: usize = 64 << 10;
+/// What blocks are cut on: 4 KiB OS page granularity (1024 blocks per 4 MiB arena).
+const BLOCK: usize = 4 << 10;
 /// An arena's size, if one request does not need more.
 const ARENA: usize = 4 << 20;
 

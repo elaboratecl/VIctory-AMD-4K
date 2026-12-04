@@ -1129,6 +1129,7 @@ fn show_planes(
         return;
     };
     let shown = host.present_planes(texture, state, overlay, what.frame);
+    crate::frame::note_flipped(what.frame);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1278,10 +1279,22 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
+extern "system" fn suspend_x(_this: This, _flags: u32) -> HRESULT {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::debug!("ID3D12CommandQueue::SuspendX (stubbed S_OK)"));
+    S_OK
+}
+
+extern "system" fn resume_x(_this: This) -> HRESULT {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::debug!("ID3D12CommandQueue::ResumeX (stubbed S_OK)"));
+    S_OK
+}
+
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1292,6 +1305,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 old / 0xb8 newer
+    (22, resume_x as *const ()),             // 0xb0 old / 0xc0 newer
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0

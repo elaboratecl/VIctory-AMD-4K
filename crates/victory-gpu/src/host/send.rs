@@ -110,6 +110,16 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    last_used_ms: u64,
+    on_card: bool,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if self.on_card {
+            crate::shadow::release_send_bar(self.size);
+        }
+    }
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -118,19 +128,96 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept: 128 MiB on tight-RAM hosts (enough for two
-/// 64 MiB in-flight upload buffers without per-frame CreateCommittedResource
-/// thrashing), 768 MiB otherwise, or 256 MiB of the card's memory with
-/// [`on_card`]. `VICTORY_SEND_SPARE_MB` overrides it (`0`: none kept; `auto`
-/// or unset uses the scaled default).
+fn send_spare_trim_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+fn spare_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| send_spare_trim_enabled(std::env::var("VICTORY_SEND_SPARE_TRIM").ok().as_deref()))
+}
+
+fn send_spare_limit(on_card: bool, critical: bool, pressured: bool, limited_ram: bool, trim_on: bool) -> u64 {
+    if !trim_on {
+        return if on_card { 256 << 20 } else { 768 << 20 };
+    }
+    if critical {
+        0
+    } else if pressured {
+        if on_card { 64 << 20 } else { 48 << 20 }
+    } else if limited_ram {
+        if on_card { 128 << 20 } else { 96 << 20 }
+    } else if on_card {
+        128 << 20
+    } else {
+        192 << 20
+    }
+}
+
+fn send_alloc_size(size: u64) -> u64 {
+    const MIN: u64 = 1 << 20;
+    const POWER_OF_TWO_CAP: u64 = 16 << 20;
+    const STEP: u64 = 8 << 20;
+    if size <= POWER_OF_TWO_CAP {
+        size.max(MIN).next_power_of_two()
+    } else {
+        size.next_multiple_of(STEP)
+    }
+}
+
+/// Removes stale entries first (largest-first down to `stale_floor`), then removes
+/// remaining largest entries until total bytes fit within `limit`, returning removed
+/// items so callers drop D3D12 allocations outside locks.
+fn trim_spare_items<T>(
+    spare: &mut Vec<T>,
+    size_of: impl Fn(&T) -> u64,
+    last_used_of: impl Fn(&T) -> u64,
+    now: u64,
+    idle_ms: Option<u64>,
+    stale_floor: u64,
+    limit: u64,
+) -> Vec<T> {
+    let is_stale = |item: &T| idle_ms.is_some_and(|ms| now.saturating_sub(last_used_of(item)) >= ms);
+    spare.sort_by_key(|item| std::cmp::Reverse((is_stale(item), size_of(item))));
+    let mut total: u64 = spare.iter().map(&size_of).sum();
+    let mut freed = Vec::new();
+    if idle_ms.is_some() {
+        while total > stale_floor && spare.first().is_some_and(&is_stale) {
+            let item = spare.remove(0);
+            total = total.saturating_sub(size_of(&item));
+            freed.push(item);
+        }
+    }
+    spare.sort_by_key(|item| std::cmp::Reverse(size_of(item)));
+    while total > limit && !spare.is_empty() {
+        let item = spare.remove(0);
+        total = total.saturating_sub(size_of(&item));
+        freed.push(item);
+    }
+    freed
+}
+
+/// At most this much is kept. `VICTORY_SEND_SPARE_MB` overrides it (`0`: none
+/// kept; `auto` or unset uses `send_spare_limit`).
 fn kept() -> u64 {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| crate::residency::env_override_u64("VICTORY_SEND_SPARE_MB"));
-    match asked {
+    let base = match asked {
         Some(mb) => mb.saturating_mul(1 << 20),
-        None if on_card() => 256 << 20,
-        None if crate::residency::limited_host_ram() => 256 << 20,
-        None => 768 << 20,
+        None => send_spare_limit(
+            on_card(),
+            crate::residency::critical_commit(),
+            crate::residency::pressured(),
+            crate::residency::limited_host_ram(),
+            spare_trim_on(),
+        ),
+    };
+    if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        base.min(64 << 20)
+    } else {
+        base
     }
 }
 
@@ -160,19 +247,32 @@ static ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static DIRECT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            let mut m = spare.swap_remove(i);
+            m.last_used_ms = now;
+            return Some(m);
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame. At least 1 MiB (it was
-    // 8: a submission sends ~0.4 MB on average, and every one in the air
-    // held 8 MiB of shared memory, 434 of them = 3.4 GB in run t-trust3).
-    let size = size.max(1 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let size = send_alloc_size(size);
+    let mut allocated_on_card = false;
+    let mapped = if on_card() && crate::shadow::try_reserve_send_bar(size) {
+        match host.mapped_card_buffer(size, false) {
+            Some(made) => {
+                allocated_on_card = true;
+                Some(made)
+            }
+            None => {
+                crate::shadow::release_send_bar(size);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
@@ -183,36 +283,59 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        last_used_ms: now,
+        on_card: allocated_on_card,
     })
 }
 
-/// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+/// Returns `memory` to `SPARE` immediately for reuse, returning any over-budget
+/// buffers so the caller (`relay_land` -> `late_helper`) can drop D3D12 resources
+/// off the hot landing thread.
+pub(super) fn give_back_deferred(mut memory: Memory) -> Vec<Memory> {
+    let now = now_ms();
+    memory.last_used_ms = now;
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    trim_spare_items(
+        &mut spare,
+        |m| m.size,
+        |m| m.last_used_ms,
+        now,
+        None,
+        u64::MAX,
+        kept(),
+    )
 }
 
 pub(super) fn trim() {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::residency::critical_commit() {
-        let dropped = std::mem::take(&mut *spare);
-        drop(dropped);
-        return;
-    }
-    // Under moderate host pressure, keep up to 128 MiB of warm upload ring
-    // buffers so active frames do not thrash `CreateCommittedResource` across
-    // in-flight submissions.
-    const WARM_CAP: u64 = 128 << 20;
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    let mut dropped = Vec::new();
-    while spare.iter().map(|m| m.size).sum::<u64>() > WARM_CAP {
-        dropped.push(spare.remove(0));
-    }
-    drop(spare);
+    let critical = crate::residency::critical_commit();
+    let limit = if spare_trim_on() {
+        let cap = send_spare_limit(
+            on_card(),
+            critical,
+            crate::residency::pressured(),
+            crate::residency::limited_host_ram(),
+            true,
+        );
+        cap.min(kept())
+    } else if critical {
+        0
+    } else {
+        (128 << 20).min(kept())
+    };
+    let stale_floor = if on_card() { 64 << 20 } else { 48 << 20 };
+    let dropped = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        trim_spare_items(
+            &mut spare,
+            |m| m.size,
+            |m| m.last_used_ms,
+            now_ms(),
+            spare_trim_on().then_some(10_000),
+            if critical { 0 } else { stale_floor },
+            limit,
+        )
+    };
     drop(dropped);
 }
 
@@ -315,20 +438,13 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let one = |i: usize| {
         let (from, ranges, to, direct) = work[i];
         let mut to = (memory.data + to as usize) as *mut [u32; 2];
-        let mut scratch = [0u8; SHORT];
-        for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
-            if direct {
-                let len = b - a;
-                crate::host::copy_mapped(scratch.as_mut_ptr(), (from + a) as *const u8, len, false);
-                for (k, chunk) in scratch[..len].chunks_exact(4).enumerate() {
-                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    // SAFETY: inside `memory`, room reserved by `plan_copy`.
-                    unsafe {
-                        to.write([(a + k * 4) as u32, word]);
-                        to = to.add(1);
-                    }
-                }
-            } else {
+        if direct {
+            let mut scratch = [0u8; 4096];
+            to = emit_short_direct_pairs(ranges, to, &mut scratch, |dst, off, len| {
+                crate::host::copy_mapped(dst, (from + off) as *const u8, len, false);
+            });
+        } else {
+            for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
                 for offset in (a..b).step_by(4) {
                     // SAFETY: inside the copy's mapping (its CPU side, which
                     // the thread that asked, and waits, alone writes in these
@@ -342,6 +458,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 }
             }
         }
+        let _ = to;
     };
     if !work.is_empty() {
         let _p2_sp = crate::phase2_prof::span(crate::phase2_prof::t::SEND_PAIRS);
@@ -411,10 +528,61 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     Some(Own { memory, copies, used: at })
 }
 
+/// Returns `(SyncBefore, SyncAfter, AccessBefore, AccessAfter)` for the
+/// pre-SCATTER Enhanced Buffer Barrier (`CopyBufferRegion` -> `SCATTER` CS UAV).
+/// Strictly RX 6800-compliant: no `S_ALL` OR, no `DEPTH_STENCIL_WRITE`,
+/// no multi-bit exclusive writes, every sync bit paired with >=1 compatible access bit.
+fn enhanced_first_flags() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    )
+}
+
+/// Returns `(SyncBefore, SyncAfter, AccessBefore, AccessAfter)` for the
+/// post-send Enhanced Buffer Barrier ordering `CopyBufferRegion` (`from_uav == false`)
+/// or `SCATTER` CS (`from_uav == true`) writes into `CARD_COMPARE` CS and
+/// subsequent graphics/compute/indirect/copy title lists (including fused `sync` CLs).
+fn enhanced_last_flags(
+    from_uav: bool,
+) -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_ACCESS,
+) {
+    let (sync_before, access_before) = if from_uav {
+        (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)
+    } else {
+        (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
+    };
+    let sync_after = D3D12_BARRIER_SYNC_ALL_SHADING
+        | D3D12_BARRIER_SYNC_INDEX_INPUT
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        | D3D12_BARRIER_SYNC_COPY;
+    let access_after = D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    (sync_before, sync_after, access_before, access_after)
+}
+
 impl Own {
-    /// Records the sends into `list`; the copies that `looked` says are in
-    /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// Records the sends into `list`; when Enhanced Barriers are active and no
+    /// `upcheck` legacy transitions (`looked`) are on `list`, emits pure
+    /// RX 6800-compliant `D3D12_BUFFER_BARRIER`s leaving written buffers ready
+    /// for `CARD_COMPARE` CS and subsequent title lists (including fused `sync`
+    /// CLs). Otherwise falls back to legacy `ResourceBarrier` transitions.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -428,6 +596,108 @@ impl Own {
     ) {
         // (With `crate::host::upq`: a copy of the memory in the card's.)
         let source = from.unwrap_or(&self.memory.buffer);
+        let any_looked = dirty.iter().any(|(shadow, _)| looked(shadow));
+        let list7 = (!any_looked && enhanced_barriers())
+            .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+            .flatten();
+
+        if let Some(l7) = list7 {
+            let (mut first_seen, mut first_enh): (Vec<*mut std::ffi::c_void>, Vec<D3D12_BUFFER_BARRIER>) =
+                (Vec::new(), Vec::new());
+            let (mut last_seen, mut last_enh): (Vec<(*mut std::ffi::c_void, usize)>, Vec<D3D12_BUFFER_BARRIER>) =
+                (Vec::new(), Vec::new());
+            let (f_sb, f_sa, f_ab, f_aa) = enhanced_first_flags();
+            for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+                for &(a, from, n) in &copy.runs {
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                }
+                let raw = shadow.buffer.as_raw();
+                if copy.pairs.1 > 0 && !copy.runs.is_empty() && !first_seen.contains(&raw) {
+                    first_seen.push(raw);
+                    first_enh.push(D3D12_BUFFER_BARRIER {
+                        SyncBefore: f_sb,
+                        SyncAfter: f_sa,
+                        AccessBefore: f_ab,
+                        AccessAfter: f_aa,
+                        // SAFETY: borrowed live buffer pointer (ManuallyDrop).
+                        pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+                        Offset: 0,
+                        Size: u64::MAX,
+                    });
+                }
+                if !copy.runs.is_empty() || copy.pairs.1 > 0 {
+                    let from_uav = copy.pairs.1 > 0;
+                    if let Some(&(_, idx)) = last_seen.iter().find(|&&(p, _)| p == raw) {
+                        if from_uav {
+                            let (l_sb, l_sa, l_ab, l_aa) = enhanced_last_flags(true);
+                            last_enh[idx].SyncBefore = l_sb;
+                            last_enh[idx].SyncAfter = l_sa;
+                            last_enh[idx].AccessBefore = l_ab;
+                            last_enh[idx].AccessAfter = l_aa;
+                        }
+                    } else {
+                        let (l_sb, l_sa, l_ab, l_aa) = enhanced_last_flags(from_uav);
+                        last_seen.push((raw, last_enh.len()));
+                        last_enh.push(D3D12_BUFFER_BARRIER {
+                            SyncBefore: l_sb,
+                            SyncAfter: l_sa,
+                            AccessBefore: l_ab,
+                            AccessAfter: l_aa,
+                            // SAFETY: borrowed live buffer pointer (ManuallyDrop).
+                            pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+                            Offset: 0,
+                            Size: u64::MAX,
+                        });
+                    }
+                }
+            }
+            // SAFETY: open list7 and borrowed live buffer pointers.
+            unsafe {
+                if !first_enh.is_empty() {
+                    let group = [D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: first_enh.len() as u32,
+                        Anonymous: D3D12_BARRIER_GROUP_0 {
+                            pBufferBarriers: first_enh.as_ptr(),
+                        },
+                    }];
+                    l7.Barrier(&group);
+                }
+                if let Some(pass) = pass(host)
+                    && self.copies.iter().any(|c| c.pairs.1 > 0)
+                {
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetPipelineState(&pass.pso);
+                    list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                    for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                        list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                        const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let (at, words) = copy.pairs;
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            done += n;
+                        }
+                    }
+                }
+                if !last_enh.is_empty() {
+                    let group = [D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: last_enh.len() as u32,
+                        Anonymous: D3D12_BARRIER_GROUP_0 {
+                            pBufferBarriers: last_enh.as_ptr(),
+                        },
+                    }];
+                    l7.Barrier(&group);
+                }
+            }
+            return;
+        }
+
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -567,4 +837,190 @@ mod tests {
         }
         assert_eq!(new_work, old_work);
     }
+
+    #[test]
+    fn send_alloc_size_steps_above_16_mib() {
+        assert_eq!(send_alloc_size(128 << 10), 1 << 20);
+        assert_eq!(send_alloc_size(12 << 20), 16 << 20);
+        assert_eq!(send_alloc_size(17 << 20), 24 << 20);
+        assert_eq!(send_alloc_size(25 << 20), 32 << 20);
+    }
+
+    #[test]
+    fn send_spare_limit_bounds_default_pool() {
+        assert_eq!(send_spare_limit(false, true, true, true, true), 0);
+        assert_eq!(send_spare_limit(false, false, true, true, true), 48 << 20);
+        assert_eq!(send_spare_limit(false, false, false, true, true), 96 << 20);
+        assert_eq!(send_spare_limit(false, false, false, false, true), 192 << 20);
+        assert_eq!(send_spare_limit(false, false, false, false, false), 768 << 20);
+    }
+
+    #[test]
+    fn trim_spare_items_prefers_stale_before_warm() {
+        let mut spare = vec![
+            (32 << 20, 1_000u64),
+            (64 << 20, 2_000u64),
+            (32 << 20, 19_000u64),
+        ];
+        let freed = trim_spare_items(
+            &mut spare,
+            |&(s, _)| s,
+            |&(_, t)| t,
+            20_000,
+            Some(10_000),
+            48 << 20,
+            96 << 20,
+        );
+        assert_eq!(freed, vec![(64 << 20, 2_000u64), (32 << 20, 1_000u64)]);
+        assert_eq!(spare, vec![(32 << 20, 19_000u64)]);
+    }
+
+    #[test]
+    fn short_direct_batching_coalesces_nearby_ranges_and_matches_pairs() {
+        let mut src = vec![0u8; 8192];
+        for (idx, chunk) in src.chunks_exact_mut(4).enumerate() {
+            chunk.copy_from_slice(&((idx as u32).wrapping_mul(0x9e37_79b9) ^ 0x1234_5678).to_le_bytes());
+        }
+        // Two nearby short ranges (inside 4 KiB) + one distant range (> 4 KiB) + one long (skipped).
+        let ranges = [(64, 128), (512, 576), (5000, 5032), (6000, 6400)];
+        let mut out = vec![[0u32; 2]; 128];
+        let mut scratch = [0u8; 4096];
+        let mut copy_calls = 0usize;
+        let end_ptr = emit_short_direct_pairs(&ranges, out.as_mut_ptr(), &mut scratch, |dst, off, len| {
+            copy_calls += 1;
+            unsafe { std::ptr::copy_nonoverlapping(src[off..off + len].as_ptr(), dst, len) };
+        });
+        assert_eq!(copy_calls, 2, "two nearby ranges should coalesce into 1 copy_mapped call");
+        let count = unsafe { end_ptr.offset_from(out.as_ptr()) as usize };
+        let expected_words: usize = ranges
+            .iter()
+            .filter(|&&(a, b)| short(a, b - a))
+            .map(|&(a, b)| (b - a) / 4)
+            .sum();
+        assert_eq!(count, expected_words);
+        let mut idx = 0;
+        for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+            for off in (a..b).step_by(4) {
+                let w = u32::from_le_bytes(src[off..off + 4].try_into().unwrap());
+                assert_eq!(out[idx], [off as u32, w]);
+                idx += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn send_enhanced_barrier_flags_satisfy_rx6800_rules() {
+        let s_all = D3D12_BARRIER_SYNC_ALL.0 as u32;
+        let a_dsw = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+        let a_excl_write = (D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0
+            | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0) as u32;
+
+        let sync_supports = |bit: u32| -> u32 {
+            if bit == D3D12_BARRIER_SYNC_COPY.0 as u32 {
+                (D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32
+            } else if bit == D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32 {
+                (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0) as u32
+            } else if bit == D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32 {
+                (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0) as u32
+            } else if bit == D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32 {
+                D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32
+            } else if bit == D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32 {
+                (D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_PREDICATION.0) as u32
+            } else {
+                0
+            }
+        };
+
+        let check = |sb: D3D12_BARRIER_SYNC,
+                     sa: D3D12_BARRIER_SYNC,
+                     ab: D3D12_BARRIER_ACCESS,
+                     aa: D3D12_BARRIER_ACCESS| {
+            let (sb, sa, ab, aa) = (sb.0 as u32, sa.0 as u32, ab.0 as u32, aa.0 as u32);
+            // Rule 1: never OR S_ALL with other sync bits.
+            assert!(sb == s_all || (sb & s_all) == 0);
+            assert!(sa == s_all || (sa & s_all) == 0);
+            // Rule 2: never put DEPTH_STENCIL_WRITE (0x20) in AccessBefore.
+            assert_eq!(ab & a_dsw, 0);
+            // Rule 3: exclusive write accesses cannot be combined with other access bits.
+            if (ab & a_excl_write) != 0 {
+                assert_eq!(ab.count_ones(), 1);
+            }
+            if (aa & a_excl_write) != 0 {
+                assert_eq!(aa.count_ones(), 1);
+            }
+            // Rule 4: every non-ALL sync bit must pair with >=1 compatible access bit.
+            for (s, a) in [(sb, ab), (sa, aa)] {
+                assert_ne!(s, 0);
+                assert_ne!(a, 0);
+                let mut rem = s;
+                while rem != 0 {
+                    let bit = rem & rem.wrapping_neg();
+                    assert_ne!(
+                        sync_supports(bit) & a,
+                        0,
+                        "sync bit {bit:#x} has no compatible access bit in {a:#x}"
+                    );
+                    rem ^= bit;
+                }
+            }
+        };
+
+        let (sb, sa, ab, aa) = enhanced_first_flags();
+        check(sb, sa, ab, aa);
+        for from_uav in [false, true] {
+            let (sb, sa, ab, aa) = enhanced_last_flags(from_uav);
+            check(sb, sa, ab, aa);
+        }
+    }
+}
+
+/// Groups nearby short (`<= SHORT`) `CardCpu::Direct` ranges within a `scratch`
+/// window (`4 KiB`) into a single `copy_fn` call to amortize SEH `copy_mapped`
+/// overhead while emitting `[offset, word]` upload pairs identically.
+fn emit_short_direct_pairs<F>(
+    ranges: &[(usize, usize)],
+    mut to: *mut [u32; 2],
+    scratch: &mut [u8],
+    mut copy_fn: F,
+) -> *mut [u32; 2]
+where
+    F: FnMut(*mut u8, usize, usize),
+{
+    let mut short_iter = ranges.iter().copied().filter(|&(a, b)| short(a, b - a)).peekable();
+    while let Some((win_start, mut win_end)) = short_iter.next() {
+        // Peek upcoming ranges that fit inside `scratch` starting at `win_start`.
+        let mut group: [(usize, usize); 64] = [(0, 0); 64];
+        group[0] = (win_start, win_end);
+        let mut group_len = 1usize;
+        while group_len < group.len()
+            && let Some(&(na, nb)) = short_iter.peek()
+            && na >= win_start
+            && nb.saturating_sub(win_start) <= scratch.len()
+        {
+            short_iter.next();
+            win_end = win_end.max(nb);
+            group[group_len] = (na, nb);
+            group_len += 1;
+        }
+        let span = win_end - win_start;
+        copy_fn(scratch.as_mut_ptr(), win_start, span);
+        for &(ga, gb) in &group[..group_len] {
+            for (k, chunk) in scratch[ga - win_start..gb - win_start].chunks_exact(4).enumerate() {
+                let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                // SAFETY: inside `memory`, room reserved by `plan_copy`.
+                unsafe {
+                    to.write([(ga + k * 4) as u32, word]);
+                    to = to.add(1);
+                }
+            }
+        }
+    }
+    to
 }

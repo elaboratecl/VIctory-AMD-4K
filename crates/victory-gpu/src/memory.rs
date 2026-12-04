@@ -71,6 +71,7 @@ use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
@@ -151,8 +152,8 @@ struct Memory {
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
-    arenas: Vec<(usize, usize)>,
+    /// Arenas: place in `copies`, address, and byte size (progressive: 4 MiB -> 16 MiB -> 64 MiB).
+    arenas: Vec<(usize, usize, u64)>,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -211,23 +212,219 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
-/// View heap `key` was released: drop its entry in [`Memory::heaps`] so
-/// reused heap addresses never inherit stale descriptors or bindings.
+/// Lightweight RT-OFF by-address memory backing: avoids allocating the 16 MiB
+/// dual-backed directory + 4 MiB arena0 (`20 MiB` VRAM + `20 MiB` Host RAM) and
+/// `4,096` UAV heap slots per view heap when `VICTORY_RT_MODE=off` (default).
+///
+/// The `16 MiB` directory GPU VA range (`MEMORY_PAGES * 8`) is backed by a
+/// single zeroed `64 KiB` GPU-only `DEFAULT` tile mapped across all 256 tiles
+/// via `CreateReservedResource` + `D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE`
+/// (`64 KiB` physical VRAM, `0 B` Host RAM, zero GPU page faults at any root
+/// SRV offset in `[0 .. 16 MiB)`). Because every entry reads `(0, 0)`, shaders
+/// only ever index `USER_MEMORY_BASE + 0`, so each view heap consumes `1` null
+/// UAV slot instead of `4,096`.
+struct NullMemory {
+    _tile_heap: Option<ID3D12Heap>,
+    directory: ID3D12Resource,
+    directory_gpu: u64,
+    faults: ID3D12Resource,
+    faults_gpu: u64,
+    /// Per host view heap (by address): the single null raw UAV slot (`base + 0`).
+    heaps: HashMap<usize, u32>,
+}
+
+// SAFETY: D3D12 heaps and resources are free-threaded; `heaps` is guarded by the mutex.
+unsafe impl Send for NullMemory {}
+
+static NULL_MEMORY: Mutex<Option<NullMemory>> = Mutex::new(None);
+
+fn builder_env_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Whether `ready()` should use the lightweight 64 KiB `NullMemory` fast path
+/// instead of allocating the full 16 MiB + 4 MiB dual-backed `Memory` arenas.
+fn use_null_memory(use_: Use, mode: crate::rtas::RtMode, builder_env: bool) -> bool {
+    use_ == Use::Reads
+        && matches!(mode, crate::rtas::RtMode::Off | crate::rtas::RtMode::Hw)
+        && !builder_env
+}
+
+/// Creates a `16 MiB` zero-filled read-only directory buffer backed by a single
+/// `64 KiB` GPU-only `DEFAULT` heap tile (`D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE`),
+/// eliminating `16 MiB` VRAM + `16 MiB` RAM while remaining 100% safe for
+/// unbounded root-SRV reads across `[0 .. MEMORY_PAGES * 8)`.
+fn create_null_directory(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+) -> Option<(Option<ID3D12Heap>, ID3D12Resource, u64)> {
+    let dir_bytes = u64::from(MEMORY_PAGES) * 8;
+    let num_tiles = (dir_bytes / PAGE) as u32;
+
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: PAGE,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut tile_heap: Option<ID3D12Heap> = None;
+    // SAFETY: valid 64 KiB DEFAULT heap description (D3D12 guarantees zero-init).
+    let heap_ok = unsafe { device.CreateHeap(&heap_desc, &mut tile_heap) }.is_ok();
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: dir_bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    if heap_ok && let Some(tile_heap) = tile_heap {
+        let mut dir_res: Option<ID3D12Resource> = None;
+        // SAFETY: valid 16 MiB reserved buffer description (multiple of 64 KiB).
+        if unsafe {
+            device.CreateReservedResource(
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut dir_res,
+            )
+        }
+        .is_ok()
+            && let Some(dir_res) = dir_res
+        {
+            let coord = D3D12_TILED_RESOURCE_COORDINATE {
+                X: 0,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            };
+            let region = D3D12_TILE_REGION_SIZE {
+                NumTiles: num_tiles,
+                UseBox: false.into(),
+                Width: 0,
+                Height: 0,
+                Depth: 0,
+            };
+            let range_flags = [D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE];
+            let heap_starts = [0u32];
+            let range_counts = [num_tiles];
+            // SAFETY: maps all `num_tiles` 64 KiB virtual tiles to tile 0 of `tile_heap`
+            // on `queue` ahead of any subsequent command list execution on `queue`.
+            unsafe {
+                queue.UpdateTileMappings(
+                    &dir_res,
+                    1,
+                    Some(&raw const coord),
+                    Some(&raw const region),
+                    &tile_heap,
+                    1,
+                    Some(range_flags.as_ptr()),
+                    Some(heap_starts.as_ptr()),
+                    Some(range_counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            // SAFETY: live reserved buffer.
+            let gpu = unsafe { dir_res.GetGPUVirtualAddress() };
+            return Some((Some(tile_heap), dir_res, gpu));
+        }
+    }
+
+    // Fallback on hypothetical Tier 0 devices without reserved buffers: GPU-only DEFAULT buffer (0 B Host RAM).
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut fallback: Option<ID3D12Resource> = None;
+    // SAFETY: valid DEFAULT buffer description.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut fallback,
+            )
+            .ok()?;
+    }
+    let fallback = fallback?;
+    // SAFETY: live buffer.
+    let gpu = unsafe { fallback.GetGPUVirtualAddress() };
+    Some((None, fallback, gpu))
+}
+
+impl NullMemory {
+    fn new() -> Option<Self> {
+        let host = host()?;
+        let (tile_heap, directory, directory_gpu) =
+            create_null_directory(&host.device, host.queue())?;
+        crate::host::name(&directory, || "title memory by address: null directory (64 KiB tile)".into());
+        let faults = host.uav_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        crate::host::name(&faults, || "title memory by address: null faults sink (16 KiB)".into());
+        // SAFETY: live UAV buffer.
+        let faults_gpu = unsafe { faults.GetGPUVirtualAddress() };
+        tracing::info!(
+            tiled = tile_heap.is_some(),
+            "title memory by address: RT off -> bound 64 KiB null directory + 16 KiB sink (reclaimed 20 MiB VRAM + 20 MiB RAM + 4,095 heap slots)"
+        );
+        Some(Self {
+            _tile_heap: tile_heap,
+            directory,
+            directory_gpu,
+            faults,
+            faults_gpu,
+            heaps: HashMap::new(),
+        })
+    }
+}
+
+/// View heap `key` was released: drop its entry in [`Memory::heaps`] and
+/// [`NullMemory::heaps`] so reused heap addresses never inherit stale
+/// descriptors or bindings.
 #[cfg(windows)]
 pub(crate) fn release_heap(key: usize) {
+    if let Some(nm) = &mut *NULL_MEMORY.lock().unwrap_or_else(|e| e.into_inner()) {
+        nm.heaps.remove(&key);
+    }
     if let Some(m) = &mut *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) {
         m.heaps.remove(&key);
     }
 }
 
-/// Whether `Memory::heaps` currently tracks view heap `key`.
+/// Whether `Memory::heaps` or `NullMemory::heaps` currently tracks view heap `key`.
 #[cfg(test)]
 pub(crate) fn has_heap(key: usize) -> bool {
-    MEMORY
+    let in_null = NULL_MEMORY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|m| m.heaps.contains_key(&key))
+        .is_some_and(|nm| nm.heaps.contains_key(&key));
+    in_null
+        || MEMORY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|m| m.heaps.contains_key(&key))
+}
+
+/// Whether the full 16 MiB directory + 4 MiB arena `MEMORY` singleton has been allocated.
+#[cfg(test)]
+pub(crate) fn full_memory_allocated() -> bool {
+    MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
 /// What a draw binds.
@@ -407,17 +604,23 @@ impl Memory {
         true
     }
 
-    /// Another arena's pages.
+    /// Another arena's pages, sized progressively (4 MiB, 16 MiB, then 64 MiB)
+    /// so light usage (e.g. a few pages) does not commit 64 MiB VRAM + 64 MiB RAM.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let bytes = match self.arenas.len() {
+            0 => 4 << 20,
+            1 => 16 << 20,
+            _ => ARENA,
+        };
+        let Some(at) = crate::upload::reserve(bytes as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = crate::shadow::by_address(at as u64, bytes).and_then(|s| self.number(s)) else {
             return false;
         };
-        self.arenas.push((n, at));
+        self.arenas.push((n, at, bytes));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(bytes / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
     }
 
@@ -1005,6 +1208,37 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    // RT-OFF fast path: skip allocating the 16 MiB directory + 4 MiB arena0 +
+    // 4,096 UAV heap slots when only read-only dispatches run with RT disabled.
+    if use_null_memory(use_, crate::rtas::rt_mode(), builder_env_on()) {
+        let mut guard = NULL_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = NullMemory::new();
+        }
+        let nm = guard.as_mut()?;
+        let key = std::ptr::from_ref(heap) as usize;
+        let base = match nm.heaps.get(&key).copied() {
+            Some(slot) => slot,
+            None => {
+                // Only slot 0 (`base + 0`) is ever indexed because every directory entry reads 0.
+                let slot = heap.dynamic(1)?;
+                heap.null_raw_uav_at(slot);
+                nm.heaps.insert(key, slot);
+                slot
+            }
+        };
+        const NULL_READ: usize = usize::MAX - 0x6e;
+        if list.first_use(NULL_READ) {
+            list.keep(&nm.directory);
+            list.keep(&nm.faults);
+        }
+        return Some(Ready {
+            directory: nm.directory_gpu,
+            faults: nm.faults_gpu,
+            base,
+        });
+    }
+
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
@@ -1346,9 +1580,10 @@ mod dump {
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
                 for (n, (_, data)) in copies.iter().enumerate() {
+                    let bytes_len = self.arenas.get(n).map_or(ARENA, |a| a.2) as usize;
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, bytes_len) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1360,14 +1595,14 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
+            for &(n, _, bytes) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let Some((to, data)) = host.shared_buffer(bytes) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, bytes);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
@@ -1414,5 +1649,214 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn rt_off_null_memory_gate_rules() {
+        use crate::rtas::RtMode;
+        assert!(use_null_memory(Use::Reads, RtMode::Off, false));
+        assert!(use_null_memory(Use::Reads, RtMode::Hw, false));
+        assert!(!use_null_memory(Use::Reads, RtMode::Sw, false));
+        assert!(!use_null_memory(Use::Reads, RtMode::Shadow, false));
+        assert!(!use_null_memory(Use::Reads, RtMode::Off, true));
+        assert!(!use_null_memory(Use::Builds { back: false }, RtMode::Off, false));
+        assert!(!use_null_memory(Use::Builds { back: true }, RtMode::Off, false));
+    }
+
+    #[test]
+    fn rt_off_null_memory_directory_zero_faults_across_16mib() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        // Compile a tiny cs_5_1 shader that reads directory at 0, 512 KiB, and 16 MiB - 8
+        // (matching `lower.rs:3794` `MEMORY_PAGES - 1`), and writes faults at 16 KiB - 4.
+        const PROBE_HLSL: &str = r#"
+#define RS "SRV(t0), UAV(u0), UAV(u1)"
+ByteAddressBuffer directory : register(t0);
+RWByteAddressBuffer faults : register(u0);
+RWByteAddressBuffer out_buf : register(u1);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void probe() {
+    uint2 a = directory.Load2(0u);
+    uint2 b = directory.Load2(524288u);
+    uint2 c = directory.Load2(16777208u); // (MEMORY_PAGES - 1) * 8 = 16 MiB - 8
+    faults.Store(16380u, 12345u);         // (MEMORY_FAULTS - 1) * 4 = 16 KiB - 4
+    out_buf.Store4(0u, uint4(a.x, a.y, b.x, b.y));
+    out_buf.Store2(16u, uint2(c.x, c.y));
+}
+"#;
+        let bc = crate::rtas::compile_cs_5_1_strict(PROBE_HLSL, windows::core::s!("probe"))
+            .expect("FXC compile probe");
+
+        let adapter = match crate::host::warp_adapter() {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        unsafe {
+            let mut dbg: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut dbg).is_ok()
+                && let Some(d) = dbg
+            {
+                d.EnableDebugLayer();
+            }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.unwrap();
+            let info_queue = device.cast::<ID3D12InfoQueue>().ok();
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event: HANDLE = CreateEventW(None, false, false, None).unwrap();
+
+            let (tile_heap, dir_res, dir_gpu) =
+                create_null_directory(&device, &queue).expect("create_null_directory");
+            assert!(tile_heap.is_some(), "WARP supports Tier-1 reserved buffers");
+            assert_ne!(dir_gpu, 0);
+
+            let make_buf = |ht: D3D12_HEAP_TYPE, sz: u64, flags: D3D12_RESOURCE_FLAGS, st: D3D12_RESOURCE_STATES| {
+                let hp = D3D12_HEAP_PROPERTIES { Type: ht, ..Default::default() };
+                let ds = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: sz,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ds, st, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let faults_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                u64::from(MEMORY_FAULTS) * 4,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            let out_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                256,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let rb_buf = make_buf(
+                D3D12_HEAP_TYPE_READBACK,
+                256,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+
+            let rs: ID3D12RootSignature = device.CreateRootSignature(0, &bc).unwrap();
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bc.as_ptr().cast(),
+                    BytecodeLength: bc.len(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).unwrap();
+            std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+            list.SetComputeRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootShaderResourceView(0, dir_gpu);
+            list.SetComputeRootUnorderedAccessView(1, faults_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, out_buf.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&out_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[barrier]);
+            list.CopyBufferRegion(&rb_buf, 0, &out_buf, 0, 24);
+            list.Close().unwrap();
+
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            queue.Signal(&fence, 1).unwrap();
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            }
+            assert!(device.GetDeviceRemovedReason().is_ok());
+
+            let mut ptr = std::ptr::null_mut();
+            rb_buf.Map(0, None, Some(&mut ptr)).unwrap();
+            let got = std::slice::from_raw_parts(ptr.cast::<u32>(), 6);
+            assert_eq!(got, &[0, 0, 0, 0, 0, 0], "all 16 MiB directory reads must return 0");
+            rb_buf.Unmap(0, None);
+
+            if let Some(iq) = info_queue {
+                for i in 0..iq.GetNumStoredMessages() {
+                    let mut len = 0usize;
+                    if iq.GetMessage(i, None, &mut len).is_ok() && len > 0 {
+                        let mut buf = vec![0u64; len.div_ceil(8)];
+                        if iq.GetMessage(i, Some(buf.as_mut_ptr().cast()), &mut len).is_ok() {
+                            let msg = &*(buf.as_ptr().cast::<D3D12_MESSAGE>());
+                            assert!(
+                                msg.Severity != D3D12_MESSAGE_SEVERITY_ERROR
+                                    && msg.Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION,
+                                "D3D12 debug error on null directory: {}",
+                                std::ffi::CStr::from_ptr(msg.pDescription.cast()).to_string_lossy()
+                            );
+                        }
+                    }
+                }
+            }
+            drop(dir_res);
+            drop(tile_heap);
+            let _ = CloseHandle(event);
+        }
+    }
+
+    #[test]
+    fn rt_off_ready_uses_null_memory_without_allocating_full_memory() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some(heap) = crate::descriptor::host::HostHeap::new(false, 1000) else {
+            return;
+        };
+        let key = std::ptr::from_ref(&heap) as usize;
+        let ready = ready(&list, &heap, &[], &[], &[], Use::Reads, None).expect("null ready");
+        assert_ne!(ready.directory, 0);
+        assert_ne!(ready.faults, 0);
+        assert!(has_heap(key));
+        assert!(
+            !full_memory_allocated(),
+            "RT-OFF Use::Reads must not allocate full 20 MiB MEMORY arenas"
+        );
+        release_heap(key);
+        assert!(!has_heap(key));
     }
 }

@@ -376,8 +376,68 @@ impl Bools {
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+    /// Number of non-terminal BDD nodes reachable from `b`.
+    fn node_count(&self, b: Bool) -> usize {
+        let mut seen = HashSet::new();
+        let mut stack = vec![b];
+        while let Some(x) = stack.pop() {
+            let (v, lo, hi) = self.nodes[x.0 as usize];
+            if v == TERMINAL || !seen.insert(x) {
+                continue;
+            }
+            stack.extend([lo, hi]);
+        }
+        seen.len()
+    }
+
+    /// Coudert-Madre `restrict` (`simplify_assuming`): returns `r` satisfying
+    /// `r & known == b & known` and `support(r) ⊆ support(b)`.
+    fn constrain_rec(
+        &mut self,
+        b: Bool,
+        known: Bool,
+        memo: &mut Map<(Bool, Bool), Bool>,
+    ) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        if known == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        if b == known {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = memo.get(&(b, known)) {
+            return r;
+        }
+        let (vb, blo, bhi) = self.nodes[b.0 as usize];
+        let (vk, klo, khi) = self.nodes[known.0 as usize];
+        let r = if vk < vb {
+            // `known` branches on a variable outside `b`: existentially project
+            // it out so `r` never introduces variables outside `support(b)`.
+            let projected = self.or(klo, khi);
+            self.constrain_rec(b, projected, memo)
+        } else {
+            let (k0, k1) = if vk == vb { (klo, khi) } else { (known, known) };
+            if k0 == Bool::FALSE {
+                self.constrain_rec(bhi, k1, memo)
+            } else if k1 == Bool::FALSE {
+                self.constrain_rec(blo, k0, memo)
+            } else {
+                let lo = self.constrain_rec(blo, k0, memo);
+                let hi = self.constrain_rec(bhi, k1, memo);
+                self.mk(vb, lo, hi)
+            }
+        };
+        memo.insert((b, known), r);
+        r
+    }
+
+    /// Prior single-variable `given` (restored by `VICTORY_SHADER_GUARD_MERGE=0`).
+    fn given_single_var(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
@@ -388,6 +448,39 @@ impl Bools {
             }
         }
         b
+    }
+
+    /// `b` simplified assuming `known` holds (`r & known == b & known`,
+    /// `support(r) ⊆ support(b)`).
+    fn given_with(&mut self, b: Bool, known: Bool, full_constrain: bool) -> Bool {
+        if !full_constrain {
+            return self.given_single_var(b, known);
+        }
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        if known == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        let one_var = self.given_single_var(b, known);
+        if one_var == Bool::FALSE || one_var == Bool::TRUE {
+            return one_var;
+        }
+        let constrained = self.constrain_rec(one_var, known, &mut Map::default());
+        if self.overflow {
+            return one_var;
+        }
+        if self.node_count(constrained) <= self.node_count(one_var) {
+            constrained
+        } else {
+            one_var
+        }
+    }
+
+    /// `b` with each atom (and multi-atom relation when guard merge is on) that
+    /// `known` decides simplified.
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        self.given_with(b, known, guard_merge_enabled())
     }
 }
 
@@ -445,6 +538,91 @@ pub struct Structured {
     pub scc_some: HashMap<Value, Bool>,
 }
 
+/// Parses `VICTORY_SHADER_GUARD_MERGE`: enabled by default unless `"0"`.
+/// Pure, for testing.
+fn parse_guard_merge(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0"))
+}
+
+/// Whether Wave 28 guard-run coalescing and full BDD `constrain` in
+/// [`Bools::given`] are enabled (`VICTORY_SHADER_GUARD_MERGE`, default ON
+/// unless `"0"`).
+pub(crate) fn guard_merge_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_guard_merge(std::env::var("VICTORY_SHADER_GUARD_MERGE").ok().as_deref())
+    })
+}
+
+/// A maximal contiguous run of instructions within one IR block sharing an
+/// identical non-`None` lane guard, safe to coalesce under a single guard
+/// branch (no pixel-shader derivatives, barriers, or atomics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardRun {
+    /// First instruction index in the block (inclusive).
+    pub start: usize,
+    /// End instruction index in the block (exclusive).
+    pub end: usize,
+    /// The shared lane guard for all instructions in `start..end`.
+    pub guard: Bool,
+    /// Number of guarded instructions coalesced in this run (`>= 2`).
+    pub guarded_insts: usize,
+}
+
+/// Whether `inst` relies on pixel-shader quad derivatives or helper lanes
+/// (`ddx`/`ddy` via DPP/swizzle, whole-quad mode, or implicit-LOD `image_sample*`).
+/// When any such instruction exists in a program, guard coalescing is disabled
+/// for the entire program so helper-lane derivatives remain bit-exact.
+fn inst_has_ps_derivative_hazard(inst: &Inst) -> bool {
+    let name = inst.name();
+    if matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some()) {
+        return true;
+    }
+    if name.starts_with("ds_swizzle")
+        || name.contains("permute")
+        || name.starts_with("s_wqm")
+        || name.starts_with("v_permlane")
+        || name == "image_get_lod"
+    {
+        return true;
+    }
+    if matches!(inst.fields, Fields::Image { sampler: Some(_), .. })
+        && name.starts_with("image_sample")
+    {
+        // Explicit LOD (`_l`, `_lz`) and explicit gradients (`_d`, `_cd`) do
+        // not use implicit helper-lane derivatives; `_cl` (clamp) still does.
+        let explicit_lod = name
+            .split('_')
+            .any(|part| matches!(part, "l" | "lz" | "d" | "cd"));
+        if !explicit_lod {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `inst` is control-flow-sensitive (barrier, atomic, wave/lane read,
+/// message, or pixel discard) and must disable guard coalescing in its block.
+fn inst_has_cf_barrier_or_atomic_hazard(inst: &Inst) -> bool {
+    let name = inst.name();
+    if name == "s_barrier"
+        || name.starts_with("s_sendmsg")
+        || name.contains("atomic")
+        || name.starts_with("v_readlane")
+        || name.starts_with("v_readfirstlane")
+        || name.starts_with("v_writelane")
+    {
+        return true;
+    }
+    if matches!(inst.fields, Fields::Ds { .. })
+        && !name.starts_with("ds_read")
+        && !name.starts_with("ds_write")
+    {
+        return true;
+    }
+    matches!(inst.fields, Fields::Exp { vm: true, .. })
+}
+
 impl Structured {
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
@@ -452,6 +630,76 @@ impl Structured {
             None => self.masks.get(&low),
         }
         .copied()
+    }
+
+    /// Coalesced same-guard instruction runs per IR block (controlled by
+    /// `VICTORY_SHADER_GUARD_MERGE`). Strictly returns empty runs whenever
+    /// pixel-shader derivatives are present in `program` or when a block
+    /// contains control-flow-sensitive barriers/atomics.
+    pub fn guard_runs(&self, program: &Program) -> Vec<Vec<GuardRun>> {
+        self.guard_runs_with(program, guard_merge_enabled())
+    }
+
+    /// Pure version of [`Self::guard_runs`] with an explicit enable flag for
+    /// testing rollback behavior.
+    pub fn guard_runs_with(&self, program: &Program, enabled: bool) -> Vec<Vec<GuardRun>> {
+        let mut out = vec![Vec::new(); program.blocks.len()];
+        if !enabled {
+            return out;
+        }
+        if program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(inst_has_ps_derivative_hazard)
+        {
+            return out;
+        }
+        for (b, block) in program.blocks.iter().enumerate() {
+            let Some(block_guards) = self.guards.get(b) else {
+                continue;
+            };
+            if block.insts.iter().any(inst_has_cf_barrier_or_atomic_hazard) {
+                continue;
+            }
+            let mut active: Option<GuardRun> = None;
+            for (i, &g) in block_guards.iter().enumerate() {
+                match (active, g) {
+                    (Some(mut run), Some(guard)) if run.guard == guard => {
+                        run.end = i + 1;
+                        run.guarded_insts += 1;
+                        active = Some(run);
+                    }
+                    (prev, Some(guard)) => {
+                        if let Some(run) = prev
+                            && run.guarded_insts >= 2
+                        {
+                            out[b].push(run);
+                        }
+                        active = Some(GuardRun {
+                            start: i,
+                            end: i + 1,
+                            guard,
+                            guarded_insts: 1,
+                        });
+                    }
+                    (prev, None) => {
+                        if let Some(run) = prev
+                            && run.guarded_insts >= 2
+                        {
+                            out[b].push(run);
+                        }
+                        active = None;
+                    }
+                }
+            }
+            if let Some(run) = active
+                && run.guarded_insts >= 2
+            {
+                out[b].push(run);
+            }
+        }
+        out
     }
 }
 
@@ -1937,5 +2185,164 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn given_full_constrain_simplifies_multi_var_guards_and_rollback_restores_one_var() {
+        assert!(parse_guard_merge(None));
+        assert!(parse_guard_merge(Some("1")));
+        assert!(!parse_guard_merge(Some("0")));
+        assert!(!parse_guard_merge(Some(" 0 ")));
+
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Constant(2), 0);
+        let y = b.atom(Atom::Constant(3), 0);
+        let z = b.atom(Atom::Constant(4), 0);
+        // `known = x | y`, `guard = (x | y) & z`: neither `x` nor `y` alone is
+        // implied by `known`, so 1-var `given` leaves all 3 variables, while
+        // full BDD `constrain` collapses `guard` directly to `z`.
+        let known = b.or(x, y);
+        let guard = b.and(known, z);
+        let one_var = b.given_with(guard, known, false);
+        assert_eq!(one_var, guard, "rollback=0 keeps exact prior 1-var given()");
+        let full = b.given_with(guard, known, true);
+        assert_eq!(full, z, "full constrain collapses (x|y)&z under (x|y) to z");
+        assert_eq!(b.and(full, known), b.and(guard, known));
+
+        // Under `x == y`, `x & y` simplifies to a single variable `x`.
+        let nx = b.not(x);
+        let ny = b.not(y);
+        let both = b.and(x, y);
+        let neither = b.and(nx, ny);
+        let eq = b.or(both, neither);
+        assert_eq!(b.given_with(both, eq, false), both);
+        let collapsed = b.given_with(both, eq, true);
+        assert_eq!(b.and(collapsed, eq), b.and(both, eq));
+        assert_eq!(b.support(collapsed).len(), 1);
+    }
+
+    #[test]
+    fn guard_runs_coalesce_identical_pure_guards_and_respect_rollback() {
+        let p = build(
+            &[
+                0x7DA4_0080, // 0: v_cmpx_eq_u32 exec, 0, v0
+                0x7E02_0280, // 1: v_mov_b32 v1, 0
+                0x7E04_0280, // 2: v_mov_b32 v2, 0
+                0x7E06_0280, // 3: v_mov_b32 v3, 0
+                0x7E08_0280, // 4: v_mov_b32 v4, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let g = s.guards[0][1].expect("shared guard");
+        let merged = s.guard_runs_with(&p, true);
+        assert_eq!(
+            merged[0],
+            vec![GuardRun {
+                start: 1,
+                end: 5,
+                guard: g,
+                guarded_insts: 4,
+            }]
+        );
+        // Rollback (`VICTORY_SHADER_GUARD_MERGE=0`) disables guard-run coalescing.
+        let rolled_back = s.guard_runs_with(&p, false);
+        assert!(rolled_back[0].is_empty());
+
+        // Explicit-LOD `image_sample_l` does NOT rely on helper-lane derivatives,
+        // so pure same-guard runs still coalesce alongside it.
+        let p_explicit = build(
+            &[
+                0xF090_0118,
+                0x00C4_0A00, // image_sample_l (explicit LOD)
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x7E04_0280, // v_mov_b32 v2, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s_explicit = structure(&p_explicit).unwrap();
+        assert_eq!(s_explicit.guard_runs_with(&p_explicit, true)[0].len(), 1);
+    }
+
+    #[test]
+    fn guard_runs_disabled_on_ps_derivatives_barriers_and_atomics() {
+        let cases: &[(&str, &[u32])] = &[
+            (
+                "s_barrier",
+                &[
+                    0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    0x7E04_0280, // v_mov_b32 v2, 0
+                    0xBF8A_0000, // s_barrier
+                    S_ENDPGM,
+                ],
+            ),
+            (
+                "s_wqm_b64 (PS whole-quad derivatives)",
+                &[
+                    0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                    0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    0x7E04_0280, // v_mov_b32 v2, 0
+                    S_ENDPGM,
+                ],
+            ),
+            (
+                "ds_swizzle_b32 (PS quad derivative)",
+                &[
+                    0xD8D4_0000,
+                    0x0100_0000, // ds_swizzle_b32 v1, v0
+                    0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    0x7E04_0280, // v_mov_b32 v2, 0
+                    S_ENDPGM,
+                ],
+            ),
+            (
+                "v_mov_b32_dpp (PS DPP quad_perm derivative)",
+                &[
+                    0x7E02_02FA,
+                    0xFF00_B100, // v_mov_b32_dpp v1, v0 quad_perm:[1,0,3,2]
+                    0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    0x7E04_0280, // v_mov_b32 v2, 0
+                    S_ENDPGM,
+                ],
+            ),
+            (
+                "image_sample (implicit-LOD PS derivative)",
+                &[
+                    0xF080_0118,
+                    0x00C4_0A00, // image_sample (implicit LOD)
+                    0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    0x7E04_0280, // v_mov_b32 v2, 0
+                    S_ENDPGM,
+                ],
+            ),
+            (
+                "buffer_atomic_add",
+                &[
+                    0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    0x7E04_0280, // v_mov_b32 v2, 0
+                    0xE0C8_1000,
+                    0x8003_0A0F, // buffer_atomic_add
+                    S_ENDPGM,
+                ],
+            ),
+        ];
+        for (label, words) in cases {
+            let p = build(words, true);
+            let s = structure(&p).unwrap();
+            let runs = s.guard_runs_with(&p, true);
+            assert!(
+                runs.iter().all(Vec::is_empty),
+                "{label}: guard coalescing must be disabled, got {runs:?}"
+            );
+        }
     }
 }

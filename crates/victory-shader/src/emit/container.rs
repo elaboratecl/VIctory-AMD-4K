@@ -162,14 +162,20 @@ pub(crate) fn mesh_output_bytes(
     4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
 }
 
+/// DXIL resource kind for `RaytracingAccelerationStructure` SRV handles (`annotateHandle` props0).
+pub(crate) const DXIL_KIND_RTAS: u32 = 16;
+
+/// `SFI0` feature bit `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` (`1 << 20`).
+pub(crate) const SFI0_RAYTRACING_TIER_1_1: u64 = 0x0010_0000;
+
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
-    /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV.
+    /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV / RTAS SRV, 7 raw UAV.
     pub kind: u32,
     pub space: u32,
     pub register: u32,
-    /// DXIL resource kind (13 cbuffer, 14 sampler).
+    /// DXIL resource kind (11 raw buffer, 13 cbuffer, 14 sampler, 16 RTAccelerationStructure).
     pub dxil_kind: u32,
 }
 

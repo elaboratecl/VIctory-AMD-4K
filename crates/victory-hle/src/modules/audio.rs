@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -38,10 +39,99 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+#[inline]
+fn lazy_apu_parse(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether `ApuAlloc` and `XApuConnect` back audio buffers with lazy demand-zero
+/// `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)` pages (`VICTORY_LAZY_APU=0` falls
+/// back to eager `std::alloc::alloc_zeroed`).
+pub(crate) fn lazy_apu_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| lazy_apu_parse(std::env::var_os("VICTORY_LAZY_APU").as_deref()))
+}
+
+/// Allocates `size` bytes of demand-zero memory via `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)`
+/// aligned to `align` (power of two). Windows `VirtualAlloc` returns 64 KiB-aligned bases,
+/// so `align <= 65_536` needs zero padding; larger alignments over-reserve by `align` bytes
+/// while untouched prefix/suffix pages never fault physical RAM.
+/// Returns `(aligned_ptr, raw_virtual_alloc_base)`.
+#[cfg(windows)]
+pub(crate) fn alloc_apu_virtual(size: usize, align: usize) -> Option<(*mut u8, usize)> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    let bytes = size.max(1);
+    let eff_align = align.max(16);
+    let alloc_bytes = if eff_align <= 65_536 {
+        bytes
+    } else {
+        bytes.checked_add(eff_align)?
+    };
+    // SAFETY: anonymous demand-zero virtual memory allocation.
+    let raw = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            alloc_bytes,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    let base = raw as usize;
+    let aligned = if eff_align <= 65_536 {
+        base
+    } else {
+        match base.checked_next_multiple_of(eff_align) {
+            Some(a) => a,
+            None => {
+                // SAFETY: `base` was just returned by `VirtualAlloc`.
+                let _ = unsafe { free_apu_virtual(base) };
+                return None;
+            }
+        }
+    };
+    debug_assert!(aligned >= base && aligned + bytes <= base + alloc_bytes);
+    Some((aligned as *mut u8, base))
+}
+
+/// Releases a `VirtualAlloc` region returned by [`alloc_apu_virtual`].
+#[cfg(windows)]
+pub(crate) unsafe fn free_apu_virtual(base: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: `base` was returned by `VirtualAlloc` and is freed once.
+    unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) != 0 }
+}
+
+enum BlockBacking {
+    Heap(Layout),
+    #[cfg(windows)]
+    Virtual {
+        /// Raw base returned by `VirtualAlloc` (passed to `VirtualFree`).
+        base: usize,
+        /// Span reserved in `Heap::free` (matching `layout.size()`).
+        apu_len: u32,
+    },
+}
+
 struct Block {
     size: usize,
     apu: u32,
-    layout: Layout,
+    backing: BlockBacking,
+}
+
+impl Block {
+    #[inline]
+    fn apu_len(&self) -> u32 {
+        match self.backing {
+            BlockBacking::Heap(layout) => layout.size() as u32,
+            #[cfg(windows)]
+            BlockBacking::Virtual { apu_len, .. } => apu_len,
+        }
+    }
 }
 
 struct Heap {
@@ -102,36 +192,81 @@ impl Heap {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
+    heap_alloc_mode(size, align, lazy_apu_on())
+}
+
+fn heap_alloc_mode(size: usize, align: usize, lazy_virtual: bool) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
+    let apu_len = u32::try_from(layout.size()).ok()?;
     let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-    // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
-        return None;
-    }
+    let apu = heap.take(apu_len, align as u32)?;
+    #[cfg(windows)]
+    let (ptr, backing, used_virtual) = if lazy_virtual {
+        let Some((ptr, base)) = alloc_apu_virtual(layout.size(), layout.align()) else {
+            heap.give_back(apu, apu + apu_len);
+            return None;
+        };
+        (ptr, BlockBacking::Virtual { base, apu_len }, true)
+    } else {
+        // SAFETY: non-zero size.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            heap.give_back(apu, apu + apu_len);
+            return None;
+        }
+        (ptr, BlockBacking::Heap(layout), false)
+    };
+    #[cfg(not(windows))]
+    let (ptr, backing, used_virtual) = {
+        let _ = lazy_virtual;
+        // SAFETY: non-zero size.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            heap.give_back(apu, apu + apu_len);
+            return None;
+        }
+        (ptr, BlockBacking::Heap(layout), false)
+    };
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, backing });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
-        tracing::info!(mb = size >> 20, at = ?ptr, "audio memory for the title from our allocator");
+        tracing::info!(
+            mb = size >> 20,
+            at = ?ptr,
+            lazy = used_virtual,
+            "audio memory for the title from our allocator"
+        );
     }
     Some((ptr, apu))
 }
 
-fn heap_free(ptr: *mut u8) {
+fn heap_free_checked(ptr: *mut u8) -> bool {
     let mut heap = lock(&HEAP);
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
-        return;
+        return false;
     };
     heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    heap.give_back(block.apu, block.apu + block.apu_len());
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    match block.backing {
+        BlockBacking::Heap(layout) => {
+            // SAFETY: allocated by `heap_alloc_mode` with this layout.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+            true
+        }
+        #[cfg(windows)]
+        BlockBacking::Virtual { base, .. } => {
+            // SAFETY: allocated by `alloc_apu_virtual` in `heap_alloc_mode`.
+            unsafe { free_apu_virtual(base) }
+        }
+    }
+}
+
+fn heap_free(ptr: *mut u8) {
+    let _ = heap_free_checked(ptr);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -271,9 +406,11 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
     }
     *allocated = Some(arrays.map(|p| p as usize));
+    let count = counts[4] as usize;
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
-    xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.voices = (0..count).map(|_| Mutex::new(None)).collect();
+    xma.active_voices = (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
     S_OK
 }
 
@@ -357,12 +494,16 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Atomic bitmask (64 voices per word) of enabled voices so `pump()`
+    /// skips disabled slots without locking their mutexes.
+    active_voices: Vec<AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        active_voices: Vec::new(),
     };
 }
 
@@ -404,6 +545,22 @@ impl Context {
 }
 
 impl Xma {
+    #[inline]
+    fn mark_active(&self, index: u32) {
+        let i = index as usize;
+        if let Some(word) = self.active_voices.get(i / 64) {
+            word.fetch_or(1u64 << (i % 64), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn mark_inactive(&self, index: u32) {
+        let i = index as usize;
+        if let Some(word) = self.active_voices.get(i / 64) {
+            word.fetch_and(!(1u64 << (i % 64)), Ordering::Release);
+        }
+    }
+
     fn context(&self, index: u32) -> Option<Context> {
         ((index as usize) < self.voices.len() && self.array != 0)
             .then(|| Context((self.array + index as usize * 64) as *mut u32))
@@ -439,6 +596,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        self.mark_active(index);
         drop(slot);
         wake_decoder();
     }
@@ -447,7 +605,13 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let voice = {
+            let mut slot = lock(&self.voices[index as usize]);
+            let voice = slot.take();
+            self.mark_inactive(index);
+            voice
+        };
+        let Some(voice) = voice else {
             return;
         };
         let t = &voice.trace;
@@ -487,6 +651,9 @@ impl Xma {
             t.taken += blocks as usize;
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
+            if !voice.ended || !voice.pcm.is_empty() || xma_refill() {
+                self.mark_active(index);
+            }
         }
         drop(slot);
         wake_decoder();
@@ -496,12 +663,29 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
-                pump(context, voice);
-                active += 1;
+        let limit = self.voices.len();
+        for (word_idx, word) in self.active_voices.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let index = word_idx * 64 + bit;
+                if index >= limit {
+                    break;
+                }
+                let Some(context) = self.context(index as u32) else {
+                    continue;
+                };
+                let mut slot = lock(&self.voices[index]);
+                if let Some(voice) = &mut *slot {
+                    pump(context, voice);
+                    active += 1;
+                    if voice.ended && voice.pcm.is_empty() && !xma_refill() {
+                        self.mark_inactive(index as u32);
+                    }
+                } else {
+                    self.mark_inactive(index as u32);
+                }
             }
         }
         let took = start.elapsed();
@@ -695,6 +879,77 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// Thread priority for the background XMA decoder thread (`wake_decoder`).
+/// Defaults to `Normal` so 2 ms wake ticks do not preempt `victory-submit` or
+/// `victory-list` workers; overridable via `VICTORY_AUDIO_WAKE_PRIORITY`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeDecoderPriority {
+    BelowNormal,
+    Normal,
+    AboveNormal,
+}
+
+#[cfg(any(windows, test))]
+impl WakeDecoderPriority {
+    fn parse(spec: &str) -> Option<Self> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "below_normal" | "below-normal" | "below" | "-1" => Some(Self::BelowNormal),
+            "normal" | "0" => Some(Self::Normal),
+            "above_normal" | "above-normal" | "above" | "1" => Some(Self::AboveNormal),
+            _ => None,
+        }
+    }
+
+    fn resolve(spec: Option<&str>) -> Self {
+        match spec {
+            Some(raw) => match Self::parse(raw) {
+                Some(prio) => prio,
+                None => {
+                    tracing::warn!(
+                        spec = raw,
+                        "VICTORY_AUDIO_WAKE_PRIORITY: expected below_normal, normal, or above_normal; using normal"
+                    );
+                    Self::Normal
+                }
+            },
+            None => Self::Normal,
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_env() -> Self {
+        let spec = std::env::var("VICTORY_AUDIO_WAKE_PRIORITY").ok();
+        Self::resolve(spec.as_deref())
+    }
+
+    #[cfg(windows)]
+    fn as_win32(self) -> i32 {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        match self {
+            Self::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
+            Self::Normal => THREAD_PRIORITY_NORMAL,
+            Self::AboveNormal => THREAD_PRIORITY_ABOVE_NORMAL,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_wake_decoder_priority(priority: WakeDecoderPriority) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: GetCurrentThread is a pseudo-handle to this thread.
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), priority.as_win32()) };
+    if ok == 0 {
+        tracing::debug!(
+            ?priority,
+            error = std::io::Error::last_os_error().raw_os_error(),
+            "audio: SetThreadPriority for wake_decoder failed"
+        );
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -706,14 +961,10 @@ fn wake_decoder() {
                 .spawn(|| {
                     #[cfg(windows)]
                     {
-                        use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-                        };
-                        // A 256-byte XMA block lasts 2.7 ms; keep decoding ahead of
-                        // thin-list and pipeline workers so high CPU load does not
-                        // starve the output ring into robotic/crackling audio.
-                        // SAFETY: GetCurrentThread is a pseudo-handle to this thread.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        // Run at NORMAL by default (overridable via
+                        // VICTORY_AUDIO_WAKE_PRIORITY) so periodic audio wake
+                        // ticks do not preempt victory-submit / victory-list.
+                        apply_wake_decoder_priority(WakeDecoderPriority::from_env());
                     }
                     loop {
                         xma().pump();
@@ -1450,5 +1701,149 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn wake_decoder_priority_defaults_to_normal_and_parses_overrides() {
+        assert_eq!(WakeDecoderPriority::resolve(None), WakeDecoderPriority::Normal);
+        assert_eq!(WakeDecoderPriority::resolve(Some("normal")), WakeDecoderPriority::Normal);
+        assert_eq!(WakeDecoderPriority::resolve(Some(" 0 ")), WakeDecoderPriority::Normal);
+        assert_eq!(
+            WakeDecoderPriority::resolve(Some("below_normal")),
+            WakeDecoderPriority::BelowNormal
+        );
+        assert_eq!(
+            WakeDecoderPriority::resolve(Some("BELOW-NORMAL")),
+            WakeDecoderPriority::BelowNormal
+        );
+        assert_eq!(
+            WakeDecoderPriority::resolve(Some("-1")),
+            WakeDecoderPriority::BelowNormal
+        );
+        assert_eq!(
+            WakeDecoderPriority::resolve(Some("above_normal")),
+            WakeDecoderPriority::AboveNormal
+        );
+        assert_eq!(
+            WakeDecoderPriority::resolve(Some("1")),
+            WakeDecoderPriority::AboveNormal
+        );
+        assert_eq!(
+            WakeDecoderPriority::resolve(Some("time_critical")),
+            WakeDecoderPriority::Normal
+        );
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            };
+            assert_eq!(WakeDecoderPriority::BelowNormal.as_win32(), THREAD_PRIORITY_BELOW_NORMAL);
+            assert_eq!(WakeDecoderPriority::Normal.as_win32(), THREAD_PRIORITY_NORMAL);
+            assert_eq!(WakeDecoderPriority::AboveNormal.as_win32(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+            std::thread::spawn(|| {
+                apply_wake_decoder_priority(WakeDecoderPriority::Normal);
+                // SAFETY: queries priority of this spawned thread.
+                let prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+                assert_eq!(prio, THREAD_PRIORITY_NORMAL);
+
+                apply_wake_decoder_priority(WakeDecoderPriority::BelowNormal);
+                // SAFETY: queries priority of this spawned thread.
+                let prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+                assert_eq!(prio, THREAD_PRIORITY_BELOW_NORMAL);
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn lazy_apu_virtual_alloc_read_zero_write_readback_and_free_no_leaks() {
+        use std::ffi::OsStr;
+
+        // Rollback switch parsing: default ON unless explicitly "0".
+        assert!(lazy_apu_parse(None));
+        assert!(lazy_apu_parse(Some(OsStr::new("1"))));
+        assert!(lazy_apu_parse(Some(OsStr::new("true"))));
+        assert!(!lazy_apu_parse(Some(OsStr::new("0"))));
+
+        // Verify both lazy VirtualAlloc (standard 4 KiB align + >64 KiB 128 KiB align)
+        // and the VICTORY_LAZY_APU=0 eager heap fallback lifecycle with 0 leaks.
+        for &(lazy_virtual, size, align) in &[
+            (true, 4 * 1024 * 1024usize, 4096usize),
+            (true, 256 * 1024usize, 128 * 1024usize),
+            (false, 64 * 1024usize, 256usize),
+        ] {
+            let (ptr, apu) = heap_alloc_mode(size, align, lazy_virtual)
+                .expect("heap_alloc_mode must succeed");
+            assert!(!ptr.is_null());
+            assert_eq!(ptr as usize % align, 0, "pointer must honor alignment {align}");
+            assert_eq!(apu % align as u32, 0, "apu address must honor alignment {align}");
+            assert_eq!(ApuMapVirtualAddress(ptr.cast()), apu);
+            assert_eq!(ApuMapApuAddress(apu), ptr.cast());
+            assert!(ApuIsVirtualAddressValid(ptr.cast(), align as u32));
+
+            #[cfg(windows)]
+            if lazy_virtual {
+                use windows_sys::Win32::System::Memory::{
+                    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+                };
+                let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+                // SAFETY: `ptr` is a live `VirtualAlloc` region of at least `size` bytes.
+                let queried = unsafe {
+                    VirtualQuery(
+                        ptr.cast(),
+                        mbi.as_mut_ptr(),
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                assert!(queried > 0);
+                // SAFETY: `VirtualQuery` initialized `mbi`.
+                let mbi = unsafe { mbi.assume_init() };
+                assert_eq!(mbi.State, MEM_COMMIT);
+                assert_eq!(mbi.Type, MEM_PRIVATE);
+                assert_eq!(mbi.Protect, PAGE_READWRITE);
+                assert!(mbi.RegionSize >= size);
+            }
+
+            // Demand-zero read at start, middle, and tail pages without touching every page.
+            let sample_offsets = [0usize, size / 2, size - 64];
+            for &off in &sample_offsets {
+                // SAFETY: `off..off+64` is inside the allocated `size` bytes.
+                let slice = unsafe { std::slice::from_raw_parts(ptr.add(off), 64) };
+                assert!(
+                    slice.iter().all(|&b| b == 0),
+                    "fresh APU allocation must read zero at offset {off}"
+                );
+            }
+
+            // Write distinct patterns across start, middle, and tail pages and read back.
+            for (i, &off) in sample_offsets.iter().enumerate() {
+                let pat = 0xA5u8.wrapping_add(i as u8 * 0x11);
+                // SAFETY: `off..off+64` is inside the live writable allocation.
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(off), 64) };
+                slice.fill(pat);
+            }
+            for (i, &off) in sample_offsets.iter().enumerate() {
+                let pat = 0xA5u8.wrapping_add(i as u8 * 0x11);
+                // SAFETY: `off..off+64` is inside the live allocation.
+                let slice = unsafe { std::slice::from_raw_parts(ptr.add(off), 64) };
+                assert!(
+                    slice.iter().all(|&b| b == pat),
+                    "written pattern must read back intact at offset {off}"
+                );
+            }
+
+            // Free via `VirtualFree(MEM_RELEASE)` / `dealloc` and confirm 0 leaks in `HEAP`.
+            assert!(
+                heap_free_checked(ptr),
+                "heap_free_checked must release allocation cleanly (lazy={lazy_virtual})"
+            );
+            assert_eq!(ApuMapVirtualAddress(ptr.cast()), 0);
+            assert!(ApuMapApuAddress(apu).is_null());
+            assert!(!heap_free_checked(ptr), "double free must be a safe no-op");
+        }
     }
 }

@@ -434,6 +434,80 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// Parses `VICTORY_TITLE_AFFINITY`: `"1"` passes the title's thread-affinity
+/// pins through to the host for A/B testing; `"0"`, empty, or unset leaves
+/// threads unpinned.
+fn parse_title_affinity(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+fn title_affinity_passthrough() -> bool {
+    static PASSTHROUGH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PASSTHROUGH.get_or_init(|| {
+        let raw = std::env::var("VICTORY_TITLE_AFFINITY").ok();
+        let passthrough = parse_title_affinity(raw.as_deref());
+        tracing::info!(
+            passthrough,
+            "kernel: title thread affinity (VICTORY_TITLE_AFFINITY)"
+        );
+        passthrough
+    })
+}
+
+/// Pure no-op core for [`SetThreadGroupAffinity`] when `VICTORY_TITLE_AFFINITY=0`:
+/// populates `previous` via `get_prev` when non-null and returns `TRUE` (`1`)
+/// without setting hard affinity (preserving `SetProcessDefaultCpuSets`).
+fn set_thread_group_affinity_noop(
+    thread: *mut c_void,
+    previous: *mut c_void,
+    get_prev: impl FnOnce(*mut c_void, *mut c_void) -> i32,
+) -> i32 {
+    if !previous.is_null() {
+        let _ = get_prev(thread, previous);
+    }
+    1
+}
+
+/// Pure no-op core for [`SetThreadAffinityMask`] when `VICTORY_TITLE_AFFINITY=0`:
+/// returns a valid non-zero previous affinity mask without pinning the thread.
+fn set_thread_affinity_mask_noop(
+    thread: *mut c_void,
+    query_mask: impl FnOnce(*mut c_void) -> usize,
+) -> usize {
+    let mask = query_mask(thread);
+    if mask != 0 { mask } else { 1 }
+}
+
+/// Console titles pin worker pools to the 8-core Xbox layout (`0x00FF`,
+/// `0x000F`, `0x1F00`, `0x3F00`), crowding logical processors `0..8` on PC
+/// hosts and failing silently when masks exceed the host LP count. By default
+/// (`VICTORY_TITLE_AFFINITY=0` or unset), this is a pure no-op that preserves
+/// soft CPU sets (`SetProcessDefaultCpuSets` / `VICTORY_LANE_CORE=1`): when
+/// `previous` is non-null, it fills `*previous` via `GetThreadGroupAffinity`
+/// and returns `TRUE` (`1`) without pinning the thread.
+/// `VICTORY_TITLE_AFFINITY=1`: pass through to the host API.
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    group: *const c_void,
+    previous: *mut c_void,
+) -> i32 {
+    if title_affinity_passthrough() {
+        return host::set_thread_group_affinity(thread, group, previous);
+    }
+    set_thread_group_affinity_noop(thread, previous, host::get_thread_group_affinity)
+}
+
+/// Consistent with [`SetThreadGroupAffinity`]: under default
+/// `VICTORY_TITLE_AFFINITY=0`, returns the thread's current affinity mask (or
+/// process affinity mask fallback, always non-zero) without setting a hard
+/// affinity pin; under `VICTORY_TITLE_AFFINITY=1`, passes through to the host.
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    if title_affinity_passthrough() {
+        return host::set_thread_affinity_mask(thread, mask);
+    }
+    set_thread_affinity_mask_noop(thread, host::current_thread_affinity_mask)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +516,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +544,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
         ],
     }
 }
@@ -489,7 +566,11 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, GetThreadGroupAffinity, SetThreadAffinityMask,
+        SetThreadGroupAffinity, TerminateProcess,
+    };
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -571,6 +652,48 @@ mod host {
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
+    }
+
+    pub(super) fn set_thread_group_affinity(
+        thread: *mut c_void,
+        group: *const c_void,
+        previous: *mut c_void,
+    ) -> i32 {
+        // SAFETY: see above.
+        unsafe {
+            SetThreadGroupAffinity(
+                thread,
+                group.cast::<GROUP_AFFINITY>(),
+                previous.cast::<GROUP_AFFINITY>(),
+            )
+        }
+    }
+
+    pub(super) fn get_thread_group_affinity(thread: *mut c_void, out: *mut c_void) -> i32 {
+        // SAFETY: `out` is the title's `PGROUP_AFFINITY` buffer.
+        unsafe { GetThreadGroupAffinity(thread, out.cast::<GROUP_AFFINITY>()) }
+    }
+
+    pub(super) fn set_thread_affinity_mask(thread: *mut c_void, mask: usize) -> usize {
+        // SAFETY: see above.
+        unsafe { SetThreadAffinityMask(thread, mask) }
+    }
+
+    pub(super) fn current_thread_affinity_mask(thread: *mut c_void) -> usize {
+        let mut group = GROUP_AFFINITY::default();
+        // SAFETY: `thread` is the title's thread handle; `group` is a valid out buffer.
+        if unsafe { GetThreadGroupAffinity(thread, &mut group) } != 0 && group.Mask != 0 {
+            return group.Mask;
+        }
+        let (mut process_mask, mut system_mask) = (0usize, 0usize);
+        // SAFETY: pseudo-handle to this process and valid out pointers.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) }
+            != 0
+            && process_mask != 0
+        {
+            return process_mask;
+        }
+        1
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
@@ -666,6 +789,26 @@ mod host {
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
         std::process::exit(code as i32)
+    }
+
+    pub(super) fn set_thread_group_affinity(
+        _: *mut c_void,
+        _: *const c_void,
+        _: *mut c_void,
+    ) -> i32 {
+        1
+    }
+
+    pub(super) fn get_thread_group_affinity(_: *mut c_void, _: *mut c_void) -> i32 {
+        1
+    }
+
+    pub(super) fn set_thread_affinity_mask(_: *mut c_void, _: usize) -> usize {
+        1
+    }
+
+    pub(super) fn current_thread_affinity_mask(_: *mut c_void) -> usize {
+        1
     }
 
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
@@ -829,6 +972,151 @@ mod tests {
             // SAFETY: reads this thread's last error.
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
+        }
+    }
+
+    #[test]
+    fn title_affinity_env_and_noop_preserve_host_affinity() {
+        // Default (unset or 0) is unpinned no-op; only "1" enables passthrough.
+        assert!(!parse_title_affinity(None));
+        assert!(!parse_title_affinity(Some("")));
+        assert!(!parse_title_affinity(Some("0")));
+        assert!(!parse_title_affinity(Some(" 0 ")));
+        assert!(!parse_title_affinity(Some("false")));
+        assert!(parse_title_affinity(Some("1")));
+        assert!(parse_title_affinity(Some(" 1 ")));
+
+        // Registry routes processtopology and kernel32/kernelbase affinity hooks to us,
+        // while leaving non-hooked topology APIs to pass through to the host.
+        let group_addr = SetThreadGroupAffinity as *const () as usize;
+        let mask_addr = SetThreadAffinityMask as *const () as usize;
+        assert_eq!(
+            crate::registry::lookup(
+                "api-ms-win-core-processtopology-l1-1-0.dll",
+                "SetThreadGroupAffinity"
+            ),
+            Some(group_addr)
+        );
+        assert_eq!(
+            crate::registry::lookup("kernel32.dll", "SetThreadGroupAffinity"),
+            Some(group_addr)
+        );
+        assert_eq!(
+            crate::registry::lookup("kernelbase.dll", "SetThreadGroupAffinity"),
+            Some(group_addr)
+        );
+        assert_eq!(
+            crate::registry::lookup(
+                "api-ms-win-core-processtopology-obsolete-l1-1-0.dll",
+                "SetThreadAffinityMask"
+            ),
+            Some(mask_addr)
+        );
+        assert_eq!(
+            crate::registry::lookup("kernel32.dll", "SetThreadAffinityMask"),
+            Some(mask_addr)
+        );
+        assert_eq!(
+            crate::registry::lookup(
+                "api-ms-win-core-processtopology-l1-1-0.dll",
+                "GetThreadGroupAffinity"
+            ),
+            None
+        );
+
+        // Pure no-op logic: null `previous` skips query; non-null queries previous; mask never returns 0.
+        let mut queried = false;
+        assert_eq!(
+            set_thread_group_affinity_noop(std::ptr::null_mut(), std::ptr::null_mut(), |_, _| {
+                queried = true;
+                1
+            }),
+            1
+        );
+        assert!(!queried);
+
+        let mut slot = 0usize;
+        assert_eq!(
+            set_thread_group_affinity_noop(
+                std::ptr::null_mut(),
+                (&mut slot as *mut usize).cast(),
+                |_, _| {
+                    queried = true;
+                    1
+                }
+            ),
+            1
+        );
+        assert!(queried);
+
+        assert_eq!(set_thread_affinity_mask_noop(std::ptr::null_mut(), |_| 0x0FFF), 0x0FFF);
+        assert_eq!(set_thread_affinity_mask_noop(std::ptr::null_mut(), |_| 0), 1);
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity};
+            std::thread::spawn(|| {
+                // SAFETY: plain query on this spawned thread.
+                let thread = unsafe { GetCurrentThread() };
+                let mut before = GROUP_AFFINITY::default();
+                // SAFETY: valid handle and out buffer.
+                assert_ne!(unsafe { GetThreadGroupAffinity(thread, &mut before) }, 0);
+                assert_ne!(before.Mask, 0);
+
+                // Direct no-op helper fills previous affinity without modifying thread state.
+                let mut prev = GROUP_AFFINITY::default();
+                assert_eq!(
+                    set_thread_group_affinity_noop(
+                        thread,
+                        (&mut prev as *mut GROUP_AFFINITY).cast(),
+                        host::get_thread_group_affinity,
+                    ),
+                    1
+                );
+                assert_eq!(prev.Mask, before.Mask);
+                assert_eq!(prev.Group, before.Group);
+                assert_eq!(
+                    set_thread_affinity_mask_noop(thread, host::current_thread_affinity_mask),
+                    before.Mask
+                );
+
+                if !title_affinity_passthrough() {
+                    let xbox_pin = GROUP_AFFINITY {
+                        Mask: 0x0001,
+                        Group: 0,
+                        Reserved: [0; 3],
+                    };
+                    let mut reported = GROUP_AFFINITY::default();
+                    assert_eq!(
+                        SetThreadGroupAffinity(
+                            thread,
+                            (&xbox_pin as *const GROUP_AFFINITY).cast(),
+                            (&mut reported as *mut GROUP_AFFINITY).cast(),
+                        ),
+                        1
+                    );
+                    assert_eq!(reported.Mask, before.Mask);
+                    assert_eq!(reported.Group, before.Group);
+                    assert_eq!(
+                        SetThreadGroupAffinity(
+                            thread,
+                            (&xbox_pin as *const GROUP_AFFINITY).cast(),
+                            std::ptr::null_mut(),
+                        ),
+                        1
+                    );
+                    assert_eq!(SetThreadAffinityMask(thread, 0x0001), before.Mask);
+
+                    let mut after = GROUP_AFFINITY::default();
+                    // SAFETY: valid handle and out buffer.
+                    assert_ne!(unsafe { GetThreadGroupAffinity(thread, &mut after) }, 0);
+                    assert_eq!(after.Mask, before.Mask);
+                    assert_eq!(after.Group, before.Group);
+                }
+            })
+            .join()
+            .unwrap();
         }
     }
 }

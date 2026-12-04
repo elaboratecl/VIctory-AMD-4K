@@ -187,6 +187,18 @@ fn marked(a: &Adopted, index: u32) -> bool {
     a.slots.get(index as usize).is_some_and(|s| s.load(Acquire) != 0)
 }
 
+/// Cheap non-consuming check whether any adopted heap chunk has pending marks,
+/// so timer-driven `sync_early` rounds do not spin empty `take()` scans on stalls.
+pub(crate) fn has_any_marks() -> bool {
+    let Ok(adopted) = ADOPTED.try_read() else {
+        return true;
+    };
+    let Some(a) = adopted.as_ref() else {
+        return false;
+    };
+    a.chunks_words.iter().any(|w| w.load(Relaxed) != 0)
+}
+
 /// The marked slots of the heap at `start`, each mark cleared, as runs of
 /// slots `(first, count)`; `None` if it is not the marked heap.
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
@@ -260,14 +272,14 @@ pub(crate) fn faulted(at: usize, rip: usize) {
 /// (`VICTORY_PORT_DESCRIPTORS_EVERY=<frames>`, 8 if not given).
 fn check_every() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8u64).max(1))
+    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16u64).max(1))
 }
 
 /// Pages the fallback looks at a frame (`VICTORY_PORT_DESCRIPTORS_CHECK=<pages>`,
-/// 16 if not given; 0: none).
+/// 4 if not given; 0: none).
 fn check_budget() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16usize))
+    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize))
 }
 
 /// The fallback's pages: those the watch said were written, not looked at yet;
@@ -373,6 +385,17 @@ pub(crate) fn plan_parts(
 
     let mut parts: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + check_parts.len());
     let mut taken_in_check: Vec<(u32, u32)> = Vec::new();
+    let push_run = |parts: &mut Vec<(usize, usize, bool)>, from: usize, to: usize| {
+        if let Some((_, prev_to, false)) = parts.last_mut()
+            && *prev_to == from
+            && *prev_to > 0
+            && (*prev_to - 1) / 4096 == from / 4096
+        {
+            *prev_to = to;
+        } else {
+            parts.push((from, to, false));
+        }
+    };
     let mut ci = 0usize;
     for &(first, n) in runs {
         if n == 0 {
@@ -388,7 +411,7 @@ pub(crate) fn plan_parts(
             if cur < c_first {
                 let len = c_first - cur;
                 let from = start_usize + cur as usize * step_usize;
-                parts.push((from, from + len as usize * step_usize, false));
+                push_run(&mut parts, from, from + len as usize * step_usize);
             }
             let ov_start = cur.max(c_first);
             let ov_end = r_end.min(c_end);
@@ -412,7 +435,7 @@ pub(crate) fn plan_parts(
         if cur < r_end {
             let len = r_end - cur;
             let from = start_usize + cur as usize * step_usize;
-            parts.push((from, from + len as usize * step_usize, false));
+            push_run(&mut parts, from, from + len as usize * step_usize);
         }
     }
     for (p_from, p_to) in check_parts {
@@ -517,6 +540,13 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
+    static SCAN_MEMCPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let scan = *SCAN_MEMCPY.get_or_init(|| {
+        std::env::var("VICTORY_PORT_DESCRIPTORS_MEMCPY").ok().is_some_and(|v| v.trim() == "1")
+    });
+    if !scan {
+        return out;
+    }
     let len = MARKS.len.load(Acquire);
     if len != 0 && n >= 4 {
         let start = MARKS.start.load(Relaxed);
@@ -783,5 +813,30 @@ mod tests {
 
         let_go(start);
         WRITERS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn plan_parts_coalesces_contiguous_same_page_runs_without_gap_or_crossing_4k() {
+        let start = 0x2000_0000u64;
+        let step = 32u64; // 128 slots per 4 KiB page
+        let page_size = 65536usize;
+        let count = 512u32;
+        let end = start + u64::from(count) * step;
+        let start_usize = start as usize;
+
+        // Strictly contiguous runs on page 0 (10..12 and 12..14) coalesce -> 10..14.
+        // A 1-slot gap (15..17 after 10..14) must NOT coalesce (would scan unmarked slots).
+        // Adjacent runs across a 4 KiB boundary (126..128 and 128..130) must NOT coalesce.
+        let runs = [(10, 2), (12, 2), (15, 2), (126, 2), (128, 2)];
+        let (parts, _) = plan_parts(start, end, step, count, &runs, &[], page_size);
+        assert_eq!(
+            parts,
+            vec![
+                (start_usize + 10 * 32, start_usize + 14 * 32, false),
+                (start_usize + 15 * 32, start_usize + 17 * 32, false),
+                (start_usize + 126 * 32, start_usize + 128 * 32, false),
+                (start_usize + 128 * 32, start_usize + 130 * 32, false),
+            ]
+        );
     }
 }

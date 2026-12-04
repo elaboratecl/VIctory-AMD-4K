@@ -121,13 +121,61 @@ pub struct ApuResult {
 // dereferenced after the result is made.
 unsafe impl Send for ApuResult {}
 
+enum ConnectionBacking {
+    Heap(Layout),
+    Virtual(usize),
+}
+
 pub struct Connection {
     memory: *mut u8,
-    layout: Layout,
+    backing: ConnectionBacking,
     event: HANDLE,
     options: u32,
     per_stream: u32,
     state: Mutex<State>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            // SAFETY: our event created in `XApuConnect`.
+            unsafe { CloseHandle(self.event) };
+            self.event = std::ptr::null_mut();
+        }
+        if !self.memory.is_null() {
+            let mem = self.memory;
+            self.memory = std::ptr::null_mut();
+            let _ = free_connection_memory(mem, &self.backing);
+        }
+    }
+}
+
+fn alloc_connection_memory(layout: Layout, lazy_virtual: bool) -> Option<(*mut u8, ConnectionBacking)> {
+    if lazy_virtual {
+        let (ptr, base) = super::audio::alloc_apu_virtual(layout.size(), layout.align())?;
+        Some((ptr, ConnectionBacking::Virtual(base)))
+    } else {
+        // SAFETY: non-zero size.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some((ptr, ConnectionBacking::Heap(layout)))
+    }
+}
+
+fn free_connection_memory(ptr: *mut u8, backing: &ConnectionBacking) -> bool {
+    match *backing {
+        ConnectionBacking::Heap(layout) => {
+            // SAFETY: allocated by `alloc_connection_memory` with `layout`.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+            true
+        }
+        ConnectionBacking::Virtual(base) => {
+            // SAFETY: allocated by `super::audio::alloc_apu_virtual`.
+            unsafe { super::audio::free_apu_virtual(base) }
+        }
+    }
 }
 
 struct State {
@@ -137,6 +185,9 @@ struct State {
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+    /// Scratch PCM buffer reused across `PROCESS` commands to avoid a ~23 KiB
+    /// heap allocation per Opus packet.
+    pcm: Vec<f32>,
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -174,17 +225,15 @@ pub extern "system" fn XApuConnect(
     let Ok(layout) = Layout::from_size_align(input.memory as usize, 16) else {
         return E_INVALIDARG;
     };
-    // SAFETY: non-zero size.
-    let memory = unsafe { std::alloc::alloc_zeroed(layout) };
-    if memory.is_null() {
+    let use_virtual = super::audio::lazy_apu_on();
+    let Some((memory, backing)) = alloc_connection_memory(layout, use_virtual) else {
         return E_OUTOFMEMORY;
-    }
+    };
     let event = if input.options & RESULT_EVENT != 0 {
         // SAFETY: plain auto-reset event, no name.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
-            // SAFETY: allocated above with `layout`.
-            unsafe { std::alloc::dealloc(memory, layout) };
+            let _ = free_connection_memory(memory, &backing);
             return E_OUTOFMEMORY;
         }
         event
@@ -196,11 +245,12 @@ pub extern "system" fn XApuConnect(
         streams,
         memory = input.memory,
         options = input.options,
+        lazy = use_virtual,
         "audio decoder connected"
     );
     let connection = Box::new(Connection {
         memory,
-        layout,
+        backing,
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
@@ -210,6 +260,7 @@ pub extern "system" fn XApuConnect(
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
+            pcm: Vec::new(),
         }),
     });
     // SAFETY: checked non-null.
@@ -227,14 +278,8 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     if handle.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XApuConnect`; disconnected once.
-    let connection = unsafe { Box::from_raw(handle) };
-    if !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { CloseHandle(connection.event) };
-    }
-    // SAFETY: allocated in `XApuConnect` with this layout.
-    unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
+    // SAFETY: made by `XApuConnect`; disconnected once. `Drop` closes `event` and frees `memory`.
+    drop(unsafe { Box::from_raw(handle) });
     S_OK
 }
 
@@ -269,7 +314,8 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State { streams, pcm, .. } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -300,7 +346,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, pcm, connection.options, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -322,7 +368,13 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    pcm: &mut Vec<f32>,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -335,8 +387,10 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let needed = MAX_FRAMES * channels;
+    pcm.clear();
+    pcm.resize(needed, 0.0);
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -674,5 +728,77 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    #[test]
+    fn xapu_connect_lazy_virtual_alloc_lifecycle_and_drop_frees() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+        };
+
+        // 1. Direct alloc/free check for both lazy VirtualAlloc and eager fallback.
+        for &lazy_virtual in &[true, false] {
+            let size = 1024 * 1024usize;
+            let layout = Layout::from_size_align(size, 16).unwrap();
+            let (ptr, backing) =
+                alloc_connection_memory(layout, lazy_virtual).expect("alloc_connection_memory");
+            assert!(!ptr.is_null());
+            if lazy_virtual {
+                let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+                // SAFETY: `ptr` is a live `VirtualAlloc` region.
+                let queried = unsafe {
+                    VirtualQuery(
+                        ptr.cast(),
+                        mbi.as_mut_ptr(),
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                assert!(queried > 0);
+                // SAFETY: `VirtualQuery` initialized `mbi`.
+                let mbi = unsafe { mbi.assume_init() };
+                assert_eq!(mbi.State, MEM_COMMIT);
+                assert_eq!(mbi.Type, MEM_PRIVATE);
+                assert_eq!(mbi.Protect, PAGE_READWRITE);
+                assert!(mbi.RegionSize >= size);
+            }
+            for &off in &[0usize, size / 2, size - 32] {
+                // SAFETY: `off..off+32` lies within `size`.
+                let s = unsafe { std::slice::from_raw_parts_mut(ptr.add(off), 32) };
+                assert!(s.iter().all(|&b| b == 0), "fresh memory must be demand-zero");
+                s.fill(0x5A);
+                assert!(s.iter().all(|&b| b == 0x5A), "written bytes must read back");
+            }
+            assert!(
+                free_connection_memory(ptr, &backing),
+                "free_connection_memory must release cleanly (lazy={lazy_virtual})"
+            );
+        }
+
+        // 2. Full `XApuConnect` -> zero check -> write/read -> `XApuDisconnect` (`Drop`) lifecycle.
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 16,
+            commands_per_stream: 2,
+            memory: 0x10_4000,
+            frames_per_output: 0,
+            options: RESULT_EVENT,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        assert!(!output.memory.is_null());
+        assert!(!output.result_event.is_null());
+        let base = output.memory.cast::<u8>();
+        for &off in &[0usize, 0x8_0000, 0x10_4000 - 16] {
+            // SAFETY: inside `input.memory` allocation.
+            let slice = unsafe { std::slice::from_raw_parts_mut(base.add(off), 16) };
+            assert!(slice.iter().all(|&b| b == 0));
+            slice.fill(0xC3);
+            assert!(slice.iter().all(|&b| b == 0xC3));
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }

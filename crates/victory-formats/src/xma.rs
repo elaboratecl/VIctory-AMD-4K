@@ -240,21 +240,45 @@ impl Bits<'_> {
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// 9-bit prefix LUT `(len, symbol)` (`len == 0` -> fall back to binary search).
+    fast: Box<[(u8, i16); Self::FAST_SIZE]>,
 }
 
 impl Vlc {
+    const FAST_BITS: u32 = 9;
+    const FAST_SIZE: usize = 1 << Self::FAST_BITS;
+
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
         let mut code = 0u64;
         let mut codes = Vec::new();
+        let mut fast: Box<[(u8, i16); Self::FAST_SIZE]> =
+            vec![(0u8, 0i16); Self::FAST_SIZE].into_boxed_slice().try_into().unwrap();
         for (symbol, len) in entries {
-            codes.push((code as u32, len, symbol));
+            let left = code as u32;
+            codes.push((left, len, symbol));
+            if len > 0
+                && u32::from(len) <= Self::FAST_BITS
+                && let Ok(sym) = i16::try_from(symbol)
+            {
+                let start = (left >> (32 - Self::FAST_BITS)) as usize;
+                let count = 1usize << (Self::FAST_BITS - u32::from(len));
+                for slot in &mut fast[start..(start + count).min(Self::FAST_SIZE)] {
+                    *slot = (len, sym);
+                }
+            }
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        Vlc { codes, fast }
     }
 
+    #[inline]
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
+        let (len, sym) = self.fast[(v >> (32 - Self::FAST_BITS)) as usize];
+        if len != 0 {
+            bits.pos += len as usize;
+            return i32::from(sym);
+        }
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
@@ -1822,6 +1846,42 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+
+    #[test]
+    fn vlc_fast_lut_matches_partition_point_across_all_tables() {
+        let tables = codes();
+        let all = [
+            &tables.scale,
+            &tables.scale_rl,
+            &tables.coef[0],
+            &tables.coef[1],
+            &tables.vec4,
+            &tables.vec2,
+            &tables.vec1,
+        ];
+        for (t_idx, vlc) in all.iter().enumerate() {
+            for (c_idx, &(code, len, sym)) in vlc.codes.iter().enumerate() {
+                assert!(len > 0 && len <= 32, "table {t_idx} entry {c_idx} len={len}");
+                let suffix = if len < 32 { ((c_idx as u32).wrapping_mul(0x9E37_79B9)) >> len } else { 0 };
+                let word = (code | suffix).to_be_bytes();
+                let mut data = [0u8; 8];
+                data[..4].copy_from_slice(&word);
+                let mut bits_fast = Bits { data: &data, pos: 0, end: 64 };
+                let mut bits_ref = Bits { data: &data, pos: 0, end: 64 };
+
+                let got = vlc.read(&mut bits_fast);
+                let v = bits_ref.peek32();
+                let i = vlc.codes.partition_point(|c| c.0 <= v) - 1;
+                let (_, rlen, rsym) = vlc.codes[i];
+                bits_ref.pos += rlen as usize;
+
+                assert_eq!(got, sym, "table {t_idx} sym mismatch");
+                assert_eq!(got, rsym, "table {t_idx} ref sym mismatch");
+                assert_eq!(bits_fast.pos, len as usize, "table {t_idx} len mismatch");
+                assert_eq!(bits_fast.pos, bits_ref.pos, "table {t_idx} pos mismatch");
+            }
         }
     }
 }

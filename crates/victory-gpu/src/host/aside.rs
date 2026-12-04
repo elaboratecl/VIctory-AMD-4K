@@ -15,15 +15,23 @@ use super::*;
 /// A host copy, and the title memory of it (from, to).
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
+/// Result of a heap buffer pass: non-in-place refreshes plus Port 1 in-place
+/// shadows that only need retention until GPU completion.
+#[derive(Default)]
+pub(crate) struct AsideResult {
+    pub(crate) refreshes: Vec<Refresh>,
+    pub(crate) in_place: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+}
+
 /// What is being found, until it is.
-pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
+pub(crate) struct Coming(Mutex<Option<AsideResult>>, std::sync::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close.
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Coming {
     /// What was found.
-    pub(crate) fn wait(&self) -> Vec<Refresh> {
+    pub(crate) fn wait(&self) -> AsideResult {
         let began = std::time::Instant::now();
         let _waiting = crate::timeline::span("a list's close waits for the heap's views");
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -36,7 +44,7 @@ impl Coming {
         }
     }
 
-    fn found(&self, what: Vec<Refresh>) {
+    fn found(&self, what: AsideResult) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
         self.1.notify_all();
     }
@@ -51,7 +59,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// `work` begins on the thread for it, one after another; here and now if
 /// there is no such thread.
-pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
+pub(crate) fn begin(work: impl FnOnce() -> AsideResult + Send + 'static) -> std::sync::Arc<Coming> {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
     let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
     let told = coming.clone();
@@ -97,12 +105,15 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let coming = begin(move || {
             let _ = wait.recv();
-            Vec::new()
+            AsideResult::default()
         });
         assert!(coming.0.lock().unwrap().is_none());
         go.send(()).unwrap();
-        assert!(coming.wait().is_empty());
-        assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
-        assert!(begin(Vec::new).wait().is_empty());
+        let r = coming.wait();
+        assert!(r.refreshes.is_empty() && r.in_place.is_empty());
+        let r = begin(|| panic!("a panic of the work")).wait();
+        assert!(r.refreshes.is_empty() && r.in_place.is_empty());
+        let r = begin(AsideResult::default).wait();
+        assert!(r.refreshes.is_empty() && r.in_place.is_empty());
     }
 }

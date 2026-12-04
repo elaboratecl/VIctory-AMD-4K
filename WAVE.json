@@ -1,9 +1,8 @@
 {
-  "wave": 13,
+  "wave": 30,
   "channel": "main",
-  "commit": "8c6ac07",
-  "date": "2026-11-28",
-  "runtime_exe": "RAZDA4A_XEN.exe",
-  "launcher_exe": "RAZDA4A XEN Launcher.exe",
-  "notes": "Wave 13 (Stage D+2): PR #1/#2/#3 + 6 upstream shader ports + BOM fix + .NET 8 WPF GUI Launcher v1 + opt-in VICTORY_SKIP_INTRO + live shader compile banner + dual native/FG HUD + canonical_placed + DirectSrvCache/write_epoch + AVX2 Shadow::take + watch.rs fast-path + THIN_THREADS=6 in wave13_fps"
+  "date": "2026-12-05",
+  "runtime_exe": "victory.exe",
+  "launcher_exe": "VIctory Launcher.cmd",
+  "notes": "Waves 14-30: RX 6800 Enhanced Barriers narrowing, Wave 24-27 CPU/submit/FrameTableCache/VSH3+sharded .plib, Wave 28 DXIL codegen (TRANSLATOR_VERSION=5: t255 elision, VIEW_LIMIT elision, 0-ULP FMad(46) norm, VGPR REUSE cap, guard coalescing), Wave 29 2 MiB Tier-2 Tiled Texture Pool + cs_5_1 GPU Compute Detiler + lazy ApuAlloc + RT-off 20 MiB NullMemory fix, Wave 30 State::tables O(1) bypass + Op-2 Port-1 exclusion + experimental DXR 1.1 RayQuery HWRT (VICTORY_RT_MODE=hw)"
 }

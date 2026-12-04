@@ -341,10 +341,12 @@ impl Files {
 
     /// Reads at `offset`; as [`FileExt::seek_read`].
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS,
+        };
         let flags = match self.io {
-            Io::One | Io::Handles => 0,
-            Io::Overlapped => FILE_FLAG_OVERLAPPED,
+            Io::One | Io::Handles => FILE_FLAG_RANDOM_ACCESS,
+            Io::Overlapped => FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
             Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
         };
         let other = match self.others.len() {
@@ -602,6 +604,48 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Default DirectStorage worker count: capped at 4 on `<= 12`-LP CPUs (such as
+/// 6c/12t) so RPF streaming bursts do not starve `victory-list` and
+/// `victory-submit`, and up to 6 on larger CPUs.
+fn default_worker_count(logical_cpus: usize) -> usize {
+    let cap = if logical_cpus <= 12 { 4 } else { 6 };
+    logical_cpus.clamp(2, cap)
+}
+
+/// Resolves the DirectStorage worker count from `VICTORY_DSTORAGE_WORKERS` or
+/// `VICTORY_DSTORAGE_THREADS` (clamped `1..=16`), falling back to
+/// [`default_worker_count`].
+fn resolve_worker_count(
+    logical_cpus: usize,
+    workers_env: Option<&str>,
+    threads_env: Option<&str>,
+) -> usize {
+    let parse = |raw: Option<&str>| {
+        raw.and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+    };
+    parse(workers_env)
+        .or_else(|| parse(threads_env))
+        .unwrap_or_else(|| default_worker_count(logical_cpus))
+}
+
+/// Lowers a DirectStorage decompression/IO worker thread to
+/// `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) so RPF streaming bursts yield to
+/// `victory-list` and `victory-submit`.
+fn lower_worker_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: `GetCurrentThread` is a pseudo-handle to this worker thread.
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    if ok == 0 {
+        tracing::debug!(
+            error = std::io::Error::last_os_error().raw_os_error(),
+            "dstorage: SetThreadPriority(BELOW_NORMAL) failed"
+        );
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -631,7 +675,14 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical_cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers_env = std::env::var("VICTORY_DSTORAGE_WORKERS").ok();
+        let threads_env = std::env::var("VICTORY_DSTORAGE_THREADS").ok();
+        let workers = resolve_worker_count(
+            logical_cpus,
+            workers_env.as_deref(),
+            threads_env.as_deref(),
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -640,7 +691,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            priority = "below_normal",
+            "dstorage: workers"
+        );
     });
     Some(scheduler)
 }
@@ -777,6 +832,7 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    lower_worker_priority();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -1426,7 +1482,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate_via_tls(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1481,6 +1537,33 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
                 Err(INVALID_DATA)
             }
         }
+    })
+}
+
+/// Inflates into a private thread-local scratch buffer before copying into live
+/// title memory `out`, avoiding LZ77 lookback/Adler32 reads from concurrently
+/// watched or remapped title pages (`hr=0x8007000d` mitigation) with 1 retry.
+fn inflate_via_tls(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    const KEEP_CAP: usize = 4 << 20;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|buf| {
+        if buf.len() < out.len() {
+            buf.resize(out.len(), 0);
+        }
+        let mut res = inflate(source, &mut buf[..out.len()]);
+        if res.is_err() {
+            tracing::warn!(src_len = source.len(), dst_len = out.len(), "dstorage: retrying zlib inflate into private scratch");
+            res = inflate(source, &mut buf[..out.len()]);
+        }
+        if let Ok(n) = res {
+            out[..n].copy_from_slice(&buf[..n]);
+        }
+        if buf.capacity() > KEEP_CAP {
+            *buf = Vec::new();
+        }
+        res
     })
 }
 
@@ -2556,5 +2639,39 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn worker_count_and_below_normal_priority() {
+        assert_eq!(default_worker_count(1), 2);
+        assert_eq!(default_worker_count(2), 2);
+        assert_eq!(default_worker_count(4), 4);
+        assert_eq!(default_worker_count(6), 4);
+        assert_eq!(default_worker_count(8), 4);
+        assert_eq!(default_worker_count(12), 4);
+        assert_eq!(default_worker_count(13), 6);
+        assert_eq!(default_worker_count(16), 6);
+        assert_eq!(default_worker_count(32), 6);
+
+        assert_eq!(resolve_worker_count(12, None, None), 4);
+        assert_eq!(resolve_worker_count(16, None, None), 6);
+        assert_eq!(resolve_worker_count(12, Some("6"), None), 6);
+        assert_eq!(resolve_worker_count(12, None, Some(" 5 ")), 5);
+        assert_eq!(resolve_worker_count(12, Some("3"), Some("5")), 3);
+        assert_eq!(resolve_worker_count(12, Some("0"), None), 1);
+        assert_eq!(resolve_worker_count(12, None, Some("99")), 16);
+        assert_eq!(resolve_worker_count(12, Some("bad"), Some("nope")), 4);
+
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        std::thread::spawn(|| {
+            lower_worker_priority();
+            // SAFETY: queries priority of this spawned thread.
+            let prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert_eq!(prio, THREAD_PRIORITY_BELOW_NORMAL);
+        })
+        .join()
+        .unwrap();
     }
 }

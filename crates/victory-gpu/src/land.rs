@@ -37,7 +37,7 @@ pub(crate) const BLOCK: usize = 64 << 10;
 /// The unit title memory is there or not in.
 const PAGE: usize = 4096;
 /// About this many bytes to a job.
-const JOB: usize = 256 << 10;
+const JOB: usize = 128 << 10;
 
 /// See the file.
 pub(crate) fn on() -> bool {

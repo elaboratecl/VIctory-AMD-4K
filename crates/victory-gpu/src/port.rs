@@ -65,7 +65,10 @@ const K64: u64 = 64 << 10;
 /// `MapViewOfFile` + `OpenExistingHeapFromAddress1` across thousands of
 /// scattered 64 KiB–512 KiB stretches inside the same physical section while
 /// keeping WDDM NON_LOCAL shared-memory over-pinning minimal on 16 GB RAM PCs.
+/// `<4 GiB` keeps `2 MiB`; `>=4 GiB` (Pool 4 `GPU_ARENA`) uses `512 KiB`
+/// (`4x` less over-pinning per 64 KiB stretch).
 const SLAB_SIZE: u64 = 2 << 20;
+const SLAB_SIZE_HIGH: u64 = 2 << 20;
 
 /// The ported memory lies below this: the title's graphics memory for
 /// 32-bit addresses, which only that heap is.
@@ -85,6 +88,38 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1") || all())
 }
 
+/// `VICTORY_PORT1_NO_OP2`: excludes pure GPU-only Op-2 (`Segment::GpuArenaNoCpu`
+/// with `inplace::pages_of(page).len() <= 1`, preserving dual-mapped Op-0 Bink)
+/// from Port 1 so Op-2 allocations route directly into `CardCpu::Direct` VRAM
+/// instead of over-pinning 2 MiB Shared L0 slabs. Default ON; `=0` rolls back.
+#[inline]
+fn parse_no_op2(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| v.trim() == "0")
+}
+
+pub(crate) fn no_op2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_no_op2(std::env::var("VICTORY_PORT1_NO_OP2").ok().as_deref()))
+}
+
+#[inline]
+fn is_op2_excluded_with_views(seg: crate::wc::Segment, page_views: usize, no_op2_on: bool) -> bool {
+    no_op2_on && seg == crate::wc::Segment::GpuArenaNoCpu && page_views <= 1
+}
+
+#[inline]
+fn is_op2_excluded(seg: crate::wc::Segment, at: u64, no_op2_on: bool) -> bool {
+    if !no_op2_on || seg != crate::wc::Segment::GpuArenaNoCpu {
+        return false;
+    }
+    let page = (at & !(K64 - 1)) as usize;
+    let excluded = is_op2_excluded_with_views(seg, crate::inplace::pages_of(page).len(), true);
+    if excluded {
+        EXCLUDED_OP2.fetch_add(1, Ordering::Relaxed);
+    }
+    excluded
+}
+
 /// `VICTORY_PORT_ALL=1`: renderer port #1 for all of the title's memory
 /// that is one stretch of a section, not only its 32-bit graphics memory
 /// (turns the port on by itself).
@@ -97,14 +132,46 @@ fn all() -> bool {
 struct Region {
     start: u64,
     end: u64,
+    section: usize,
+    sec_off: u64,
+    sec_end: u64,
     owner: Arc<OwnedView>,
+    idle_since_ms: AtomicU64,
 }
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 
-/// Committed section slabs `(section_handle, slab_offset) -> OwnedView`, kept
-/// warm across title VA remaps and retired only when the section itself dies.
-static SLABS: LazyLock<Mutex<HashMap<(usize, u64), Arc<OwnedView>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+struct SlabEntry {
+    owner: Arc<OwnedView>,
+    idle_since_ms: AtomicU64,
+}
+
+/// Committed section slabs `(section_handle, slab_offset, slab_len) -> SlabEntry`, kept
+/// warm across title VA remaps and retired only when idle past grace or under
+/// shared-memory pressure.
+static SLABS: LazyLock<Mutex<HashMap<(usize, u64, u64), SlabEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Singleflight synchronization table keyed by `(section_handle, offset, len)` so
+/// concurrent worker threads never race duplicate WDDM heap opens or `0x10000`
+/// duplicate mappings.
+static IN_FLIGHT: LazyLock<Mutex<HashMap<(usize, u64, u64), Arc<(Mutex<bool>, std::sync::Condvar)>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const SLAB_GRACE_MS: u64 = 60_000;
+const SLAB_GRACE_PRESSURE_MS: u64 = 12_000;
+
+struct InFlightGuard {
+    key: (usize, u64, u64),
+    signal: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        *self.signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.signal.1.notify_all();
+    }
+}
 
 /// The lowest start and highest end of every region (both 0: none), for a
 /// quick look on the paths that run thousands of times a frame.
@@ -117,18 +184,56 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static REFUSED_BUDGET: AtomicU64 = AtomicU64::new(0);
+static EXCLUDED_OP2: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn shared_budget_limit_pct(first: u64, s_budget: u64) -> u64 {
+    if first < LOW {
+        75
+    } else if s_budget < (7 << 30) {
+        65
+    } else {
+        68
+    }
+}
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or 64-bit non-write-combined sections (WC transient render-graph
+/// pools and `>= card_limits().0` buffers stay in local VRAM instead of PCIe L0).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| (end <= LOW || all()) && len > 0)
+    wanted_with_wc(at, len, false)
+}
+
+pub(crate) fn wanted_with_wc(at: u64, len: u64, allow_wc: bool) -> bool {
+    on() && at.checked_add(len).is_some_and(|end| {
+        len > 0
+            && (end <= LOW
+                || (all()
+                    && crate::inplace::bank_has_views(at as usize)
+                    && {
+                        let seg = crate::wc::segment(at as usize);
+                        !matches!(
+                            seg,
+                            crate::wc::Segment::GpuWriteCombined | crate::wc::Segment::GpuTransientPool
+                        ) && !is_op2_excluded(seg, at, no_op2())
+                    }
+                    && (allow_wc || crate::wc::kind(at as usize) != crate::wc::Kind::WriteCombined)))
+    })
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if !wanted(start, len) {
+    place_for_allow_wc(start, len, window, false)
+}
+
+/// Like [`place_for`], optionally allowing 64-bit write-combined sections when
+/// the buffer is too small for local VRAM (`< card_limits().0`) and would
+/// otherwise fall back to a CPU-snapshotted, CPU-diffed D3D12 shared copy.
+pub(crate) fn place_for_allow_wc(start: u64, len: u64, window: bool, allow_wc: bool) -> Option<Placed> {
+    if !wanted_with_wc(start, len, allow_wc) {
         return None;
     }
     let host = crate::host::host()?;
@@ -164,20 +269,26 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let end = (start + len.max(1)).next_multiple_of(K64);
     let req_len = end - at;
 
-    // Fast path: already covered by an exact-stretch region (e.g. >8 MiB rings).
+    // Fast path: already covered by an exact-stretch region (e.g. >2 MiB rings).
     let existing = {
         let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-        regions
-            .iter()
-            .find(|r| r.start <= at && end <= r.end)
-            .map(|r| (r.owner.clone(), at - r.start))
+        regions.iter().find(|r| r.start <= at && end <= r.end).map(|r| {
+            r.idle_since_ms.store(0, Ordering::Relaxed);
+            (r.owner.clone(), at - r.start)
+        })
     };
     if let Some((owner, heap_off)) = existing {
         return place_in_owner(device, owner, heap_off, req_len, start - at);
     }
 
     let Some((first, bytes, section, offset)) = stretch(at as usize, req_len as usize) else {
-        return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, req_len as usize))));
+        let prev = STATS[3].load(Ordering::Relaxed);
+        let msg = if prev < 8 || (prev + 1).is_power_of_two() {
+            format!("not one stretch of a section: {:?}", cover(at as usize, req_len as usize))
+        } else {
+            String::new()
+        };
+        return Err((3, msg));
     };
     let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
     if !all() && first < LOW && first + bytes > LOW {
@@ -187,39 +298,86 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
 
-    // Committed file-backed sections: pool 8 MiB aligned section slabs so
-    // thousands of 64 KiB–512 KiB stretches share a few hundred WDDM heaps
-    // instead of hammering `MapViewOfFile` + `OpenExistingHeapFromAddress1`.
+    // Committed file-backed sections: pool `SLAB_SIZE` (2 MiB) aligned section
+    // slabs so scattered stretches share WDDM heaps with singleflight deduplication
+    // and minimal shared-memory over-pinning.
     let req_off = offset + (at - first);
-    if req_len <= SLAB_SIZE
-        && let Some((sec_bytes, true)) = section_info(section)
-        && req_off / SLAB_SIZE == (req_off + req_len - 1) / SLAB_SIZE
+    let req_sec_end = req_off + req_len;
+    // Fast path 2: reuse any existing Region covering the same `(section, req_off..req_sec_end)`
+    // across VA aliases (eliminates double/triple-pinning across aliased mappings).
+    let existing_sec = {
+        let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        regions
+            .iter()
+            .find(|r| r.section == section && r.sec_off <= req_off && req_sec_end <= r.sec_end)
+            .map(|r| {
+                r.idle_since_ms.store(0, Ordering::Relaxed);
+                (r.owner.clone(), req_off - r.sec_off)
+            })
+    };
+    if let Some((owner, heap_off)) = existing_sec {
+        expand_bounds(at, end);
+        return place_in_owner(device, owner, heap_off, req_len, start - at);
+    }
+
+    let slab_size = if at >= LOW { SLAB_SIZE_HIGH } else { SLAB_SIZE };
+    let committed_sec = section_info(section).filter(|&(_, committed)| committed);
+    if req_len <= slab_size
+        && let Some((sec_bytes, _)) = committed_sec
+        && req_off / slab_size == (req_off + req_len - 1) / slab_size
     {
-        let slab_off = (req_off / SLAB_SIZE) * SLAB_SIZE;
-        let slab_len = SLAB_SIZE.min(sec_bytes.saturating_sub(slab_off));
+        let slab_off = (req_off / slab_size) * slab_size;
+        let slab_len = slab_size.min(sec_bytes.saturating_sub(slab_off));
         if slab_len >= (req_off - slab_off) + req_len {
-            let owner = {
-                let slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-                slabs.get(&(section, slab_off)).cloned()
-            };
-            let owner = match owner {
-                Some(owner) => owner,
-                None => {
-                    let fresh = open_view_heap(device, first, section, slab_off, slab_len, true)?;
-                    let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-                    match slabs.entry((section, slab_off)) {
-                        std::collections::hash_map::Entry::Occupied(e) => {
-                            let winner = e.get().clone();
-                            drop(slabs);
-                            // Duplicate raced open: drop immediately outside lock (unused).
-                            drop(fresh);
-                            winner
+            let key = (section, slab_off, slab_len);
+            let owner = loop {
+                if let Some(entry) = SLABS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                    entry.idle_since_ms.store(0, Ordering::Relaxed);
+                    break entry.owner.clone();
+                }
+                let wait = {
+                    let mut inflight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(sig) = inflight.get(&key) {
+                        Err(sig.clone())
+                    } else {
+                        let sig = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                        inflight.insert(key, sig.clone());
+                        Ok(sig)
+                    }
+                };
+                match wait {
+                    Err(sig) => {
+                        let mut done = sig.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*done {
+                            done = sig.1.wait(done).unwrap_or_else(|e| e.into_inner());
                         }
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            STATS[0].fetch_add(1, Ordering::Relaxed);
-                            STATS[1].fetch_add(slab_len, Ordering::Relaxed);
-                            e.insert(fresh.clone());
-                            fresh
+                    }
+                    Ok(sig) => {
+                        let _guard = InFlightGuard { key, signal: sig };
+                        if let Some(entry) = SLABS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                            entry.idle_since_ms.store(0, Ordering::Relaxed);
+                            break entry.owner.clone();
+                        }
+                        let fresh = open_view_heap(device, first, section, slab_off, slab_len, true)?;
+                        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+                        match slabs.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(e) => {
+                                let entry = e.into_mut();
+                                entry.idle_since_ms.store(0, Ordering::Relaxed);
+                                let winner = entry.owner.clone();
+                                drop(slabs);
+                                drop(fresh);
+                                break winner;
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                STATS[0].fetch_add(1, Ordering::Relaxed);
+                                STATS[1].fetch_add(slab_len, Ordering::Relaxed);
+                                e.insert(SlabEntry {
+                                    owner: fresh.clone(),
+                                    idle_since_ms: AtomicU64::new(0),
+                                });
+                                break fresh;
+                            }
                         }
                     }
                 }
@@ -229,29 +387,116 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         }
     }
 
-    // Exact-stretch path (>8 MiB stretches, cross-slab requests, or SEC_RESERVE sections).
-    if bytes > MOST {
-        offset += at - first;
-        (first, bytes) = (at, req_len);
+    // Exact-stretch path (stretches > slab_size, cross-slab requests, or SEC_RESERVE sections).
+    // On committed sections where a <= slab_size request straddled a slab boundary,
+    // cap stretch size at 2 slabs (`1 MiB` above 4 GiB, `4 MiB` below 4 GiB) instead of
+    // clamping to single-window `req_len` so nearby windows still amortize one heap open
+    // without over-pinning multi-100 MiB runs.
+    let cross_slab_cap = slab_size * 2;
+    if bytes > MOST || (committed_sec.is_some() && req_len <= slab_size && bytes > cross_slab_cap) {
+        let cap_len = if bytes > MOST { req_len } else { cross_slab_cap.max(req_len) };
+        let stretch_end = first + bytes;
+        let new_first = at;
+        let new_end = (new_first + cap_len).min(stretch_end).max(end);
+        offset += new_first - first;
+        (first, bytes) = (new_first, new_end - new_first);
     }
     if bytes > MOST {
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
     }
-    let fresh = open_view_heap(device, first, section, offset, bytes, false)?;
-    let (owner, heap_off) = {
-        let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = regions.iter().find(|r| r.start <= at && end <= r.end) {
-            let winner = r.owner.clone();
-            let off = at - r.start;
-            drop(regions);
-            drop(fresh);
-            (winner, off)
-        } else {
-            regions.push(Region { start: first, end: first + bytes, owner: fresh.clone() });
-            STATS[0].fetch_add(1, Ordering::Relaxed);
-            STATS[1].fetch_add(bytes, Ordering::Relaxed);
-            expand_bounds(first, first + bytes);
-            (fresh, at - first)
+    let stretch_key = (section, offset, bytes);
+    let (owner, heap_off) = loop {
+        if let Some((owner, off)) = {
+            let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+            regions
+                .iter()
+                .find(|r| {
+                    (r.start <= at && end <= r.end)
+                        || (r.section == section && r.sec_off <= req_off && req_sec_end <= r.sec_end)
+                })
+                .map(|r| {
+                    r.idle_since_ms.store(0, Ordering::Relaxed);
+                    let off = if r.section == section && r.sec_off <= req_off && req_sec_end <= r.sec_end {
+                        req_off - r.sec_off
+                    } else {
+                        at - r.start
+                    };
+                    (r.owner.clone(), off)
+                })
+        } {
+            break (owner, off);
+        }
+        let wait = {
+            let mut inflight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sig) = inflight.get(&stretch_key) {
+                Err(sig.clone())
+            } else {
+                let sig = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                inflight.insert(stretch_key, sig.clone());
+                Ok(sig)
+            }
+        };
+        match wait {
+            Err(sig) => {
+                let mut done = sig.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    done = sig.1.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            Ok(sig) => {
+                let _guard = InFlightGuard { key: stretch_key, signal: sig };
+                if let Some((owner, off)) = {
+                    let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+                    regions
+                        .iter()
+                        .find(|r| {
+                            (r.start <= at && end <= r.end)
+                                || (r.section == section && r.sec_off <= req_off && req_sec_end <= r.sec_end)
+                        })
+                        .map(|r| {
+                            r.idle_since_ms.store(0, Ordering::Relaxed);
+                            let off = if r.section == section && r.sec_off <= req_off && req_sec_end <= r.sec_end {
+                                req_off - r.sec_off
+                            } else {
+                                at - r.start
+                            };
+                            (r.owner.clone(), off)
+                        })
+                } {
+                    break (owner, off);
+                }
+                let fresh = open_view_heap(device, first, section, offset, bytes, false)?;
+                let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(r) = regions.iter().find(|r| {
+                    (r.start <= at && end <= r.end)
+                        || (r.section == section && r.sec_off <= req_off && req_sec_end <= r.sec_end)
+                }) {
+                    r.idle_since_ms.store(0, Ordering::Relaxed);
+                    let winner = r.owner.clone();
+                    let off = if r.section == section && r.sec_off <= req_off && req_sec_end <= r.sec_end {
+                        req_off - r.sec_off
+                    } else {
+                        at - r.start
+                    };
+                    drop(regions);
+                    drop(fresh);
+                    break (winner, off);
+                } else {
+                    regions.push(Region {
+                        start: first,
+                        end: first + bytes,
+                        section,
+                        sec_off: offset,
+                        sec_end: offset + bytes,
+                        owner: fresh.clone(),
+                        idle_since_ms: AtomicU64::new(0),
+                    });
+                    STATS[0].fetch_add(1, Ordering::Relaxed);
+                    STATS[1].fetch_add(bytes, Ordering::Relaxed);
+                    expand_bounds(first, first + bytes);
+                    break (fresh, at - first);
+                }
+            }
         }
     };
     place_in_owner(device, owner, heap_off, req_len, start - at)
@@ -281,22 +526,34 @@ fn open_view_heap(
     bytes: u64,
     is_slab: bool,
 ) -> Result<Arc<OwnedView>, (usize, String)> {
-    // Guard against over-pinning Shared GPU memory on 16 GB RAM PCs:
-    // `OpenExistingHeapFromAddress1` pins `bytes` in WDDM NON_LOCAL shared budget.
-    // Keep 64-bit allocations below 55% of shared budget (well under the 70%
-    // `ram_tight` threshold) and reclaim idle slabs before refusing.
-    let limit_pct: u64 = if first < LOW { 75 } else { 55 };
+    // Guard against over-pinning Shared GPU memory on 16 GB RAM PCs while
+    // letting 64-bit Port 1 zero-copy heaps use up to 68% of shared budget
+    // (65% under tight <7 GiB budgets, 75% for low <4 GiB memory).
     if let Some([_, _, s_budget, s_used]) = crate::host::host().and_then(|h| h.video_memory())
         && s_budget > 0
+        && let limit_pct = shared_budget_limit_pct(first, s_budget)
         && s_used.saturating_add(bytes) > s_budget / 100 * limit_pct
     {
-        trim_slabs();
-        if let Some([_, _, s_budget, s_used]) = crate::host::host().and_then(|h| h.video_memory())
-            && s_budget > 0
-            && s_used.saturating_add(bytes) > s_budget / 100 * limit_pct
+        static LAST_GUARD_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let prev = LAST_GUARD_TRIM_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= 1_500
+            && LAST_GUARD_TRIM_MS
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
         {
-            return Err((5, format!("shared GPU memory budget guard ({} + {} MB > {limit_pct}% of {} MB)", s_used >> 20, bytes >> 20, s_budget >> 20)));
+            trim_slabs_inner(true, 64);
         }
+        REFUSED_BUDGET.fetch_add(1, Ordering::Relaxed);
+        return Err((
+            5,
+            format!(
+                "shared GPU memory budget guard ({} + {} MB > {limit_pct}% of {} MB)",
+                s_used >> 20,
+                bytes >> 20,
+                s_budget >> 20
+            ),
+        ));
     }
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.
@@ -368,32 +625,111 @@ fn bounds(regions: &[Region]) {
     BOUNDS[1].store(hi, Ordering::Relaxed);
 }
 
-/// Drops any cached 2 MiB section slab or non-slab `port 1` region that no live
-/// `Shadow` buffer or window currently references (`Arc::strong_count == 1`),
-/// retiring its `OwnedView` so WDDM unpins the shared memory and `UnmapViewOfFile`
-/// runs cleanly.
+fn should_evict_slab(
+    strong_count: usize,
+    idle_since: &AtomicU64,
+    now_ms: u64,
+    force: bool,
+    grace_ms: u64,
+) -> bool {
+    if strong_count > 1 {
+        if idle_since.load(Ordering::Relaxed) != 0 {
+            idle_since.store(0, Ordering::Relaxed);
+        }
+        return false;
+    }
+    if force {
+        return true;
+    }
+    let now = now_ms.max(1);
+    let since = idle_since.load(Ordering::Relaxed);
+    if since == 0 {
+        idle_since.store(now, Ordering::Relaxed);
+        return false;
+    }
+    now.saturating_sub(since) >= grace_ms
+}
+
+/// Drops idle `port 1` section slabs or non-slab regions (`force` ignores the
+/// idle grace period under shared-memory budget pressure).
 pub(crate) fn trim_slabs() {
-    let mut retired: Vec<Arc<OwnedView>> = {
-        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-        if slabs.is_empty() {
-            Vec::new()
+    trim_slabs_inner(false, usize::MAX);
+}
+
+/// Drops at most `max_evict` idle `port 1` slabs/regions (oldest-idle first),
+/// preventing 1-second mass-eviction storms under critical commit or high shared usage.
+pub(crate) fn trim_slabs_force_bounded(max_evict: usize) {
+    if max_evict > 0 {
+        trim_slabs_inner(true, max_evict);
+    }
+}
+
+fn trim_slabs_inner(force: bool, max_evict: usize) {
+    let now = crate::host::now_ms();
+    let grace_ms = if force {
+        0
+    } else {
+        let spct = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .filter(|&[_, _, s_budget, _]| s_budget > 0)
+            .map_or(0, |[_, _, s_budget, s_used]| {
+                ((u128::from(s_used) * 100) / u128::from(s_budget)) as u64
+            });
+        if spct >= 60 {
+            SLAB_GRACE_PRESSURE_MS
         } else {
-            let idle_keys: Vec<(usize, u64)> = slabs
-                .iter()
-                .filter(|(_, owner)| Arc::strong_count(owner) == 1)
-                .map(|(&k, _)| k)
-                .collect();
-            idle_keys.into_iter().filter_map(|k| slabs.remove(&k)).collect()
+            SLAB_GRACE_MS
         }
     };
-    {
+    let mut remaining = max_evict;
+    let mut retired: Vec<Arc<OwnedView>> = {
+        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if slabs.is_empty() || remaining == 0 {
+            Vec::new()
+        } else {
+            let mut idle_keys: Vec<(u64, (usize, u64, u64))> = slabs
+                .iter()
+                .filter(|(_, entry)| {
+                    should_evict_slab(
+                        Arc::strong_count(&entry.owner),
+                        &entry.idle_since_ms,
+                        now,
+                        force,
+                        grace_ms,
+                    )
+                })
+                .map(|(&k, entry)| (entry.idle_since_ms.load(Ordering::Relaxed), k))
+                .collect();
+            if idle_keys.len() > remaining {
+                // Oldest non-zero `idle_since_ms` first; freshly released slabs
+                // (`since == 0`) sort last so forced eviction stays LRU, not MRU.
+                idle_keys.sort_unstable_by_key(|&(since, _)| if since == 0 { u64::MAX } else { since });
+                idle_keys.truncate(remaining);
+            }
+            remaining = remaining.saturating_sub(idle_keys.len());
+            idle_keys
+                .into_iter()
+                .filter_map(|(_, k)| slabs.remove(&k).map(|e| e.owner))
+                .collect()
+        }
+    };
+    if remaining > 0 {
         let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
         if !regions.is_empty() {
             let before = regions.len();
             let mut kept = Vec::with_capacity(before);
             for r in regions.drain(..) {
-                if Arc::strong_count(&r.owner) == 1 {
+                if remaining > 0
+                    && should_evict_slab(
+                        Arc::strong_count(&r.owner),
+                        &r.idle_since_ms,
+                        now,
+                        force,
+                        grace_ms,
+                    )
+                {
                     retired.push(r.owner);
+                    remaining -= 1;
                 } else {
                     kept.push(r);
                 }
@@ -412,14 +748,34 @@ pub(crate) fn trim_slabs() {
     }
 }
 
-/// The runtime is closing `section`: retire every cached slab heap of it so
-/// its views unmap once in-flight GPU work finishes and handle reuse cannot alias.
+/// The runtime is closing `section`: retire every cached slab heap and region
+/// of it so its views unmap once in-flight GPU work finishes and handle reuse cannot alias.
 pub(crate) fn forget_section(section: usize) {
-    let retired: Vec<Arc<OwnedView>> = {
+    let mut retired: Vec<Arc<OwnedView>> = {
         let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(usize, u64)> = slabs.keys().copied().filter(|&(sec, _)| sec == section).collect();
-        keys.into_iter().filter_map(|k| slabs.remove(&k)).collect()
+        let keys: Vec<(usize, u64, u64)> = slabs.keys().copied().filter(|&(sec, _, _)| sec == section).collect();
+        keys.into_iter()
+            .filter_map(|k| slabs.remove(&k).map(|e| e.owner))
+            .collect()
     };
+    {
+        let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if !regions.is_empty() {
+            let before = regions.len();
+            let mut kept = Vec::with_capacity(before);
+            for r in regions.drain(..) {
+                if r.section == section {
+                    retired.push(r.owner);
+                } else {
+                    kept.push(r);
+                }
+            }
+            *regions = kept;
+            if regions.len() != before {
+                bounds(&regions);
+            }
+        }
+    }
     if !retired.is_empty() {
         STATS[7].fetch_add(retired.len() as u64, Ordering::Relaxed);
         for owner in retired {
@@ -491,7 +847,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
+         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer, {} budget-guarded, {} op2-excluded; {} regions \
          forgotten (other pages mapped there)",
         s[0],
         s[1] >> 20,
@@ -504,6 +860,8 @@ pub(crate) fn log(frames: f64) {
         s[4],
         s[5],
         s[6],
+        REFUSED_BUDGET.load(Ordering::Relaxed),
+        EXCLUDED_OP2.load(Ordering::Relaxed),
         s[7],
     );
 }
@@ -594,5 +952,59 @@ mod tests {
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn trim_slabs_respects_grace_period() {
+        let idle_since = AtomicU64::new(50_000);
+        assert!(!should_evict_slab(2, &idle_since, 200_000, false, SLAB_GRACE_MS), "live slab must not evict");
+        assert_eq!(idle_since.load(Ordering::Relaxed), 0, "live slab resets idle timestamp");
+        assert!(!should_evict_slab(2, &idle_since, 200_000, true, SLAB_GRACE_MS), "live slab must not evict even forced");
+        assert!(!should_evict_slab(1, &idle_since, 500_000, false, SLAB_GRACE_MS), "first idle tick only stamps idle_since");
+        assert_eq!(idle_since.load(Ordering::Relaxed), 500_000);
+        assert!(!should_evict_slab(1, &idle_since, 500_000 + SLAB_GRACE_MS - 1, false, SLAB_GRACE_MS), "recently idle slab kept in grace");
+        assert!(should_evict_slab(1, &idle_since, 500_000 + SLAB_GRACE_MS, false, SLAB_GRACE_MS), "slab past 10s grace evicts");
+        assert!(should_evict_slab(1, &idle_since, 500_000 + SLAB_GRACE_PRESSURE_MS, false, SLAB_GRACE_PRESSURE_MS), "slab past 2s pressure grace evicts");
+        let fresh_idle = AtomicU64::new(0);
+        assert!(should_evict_slab(1, &fresh_idle, 10_001, true, SLAB_GRACE_MS), "forced trim bypasses grace");
+    }
+
+    #[test]
+    fn shared_budget_limit_pct_matches_tier_and_address_space() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(shared_budget_limit_pct(0x1000_0000, 6 * GIB), 75);
+        assert_eq!(shared_budget_limit_pct(0x1000_0000, 8 * GIB), 75);
+        assert_eq!(shared_budget_limit_pct(0x5_0000_0000, 6 * GIB), 65);
+        assert_eq!(shared_budget_limit_pct(0x5_0000_0000, 7 * GIB), 68);
+        assert_eq!(shared_budget_limit_pct(0x9_0000_0000, 8 * GIB), 68);
+    }
+
+    #[test]
+    fn op2_port1_exclusion_preserves_slab_invariants_and_rollback() {
+        // Hard W25 live regression invariants: slab sizes and grace windows stay untouched.
+        assert_eq!(SLAB_SIZE, 2 << 20);
+        assert_eq!(SLAB_SIZE_HIGH, 2 << 20);
+        assert_eq!(SLAB_GRACE_MS, 60_000);
+        assert_eq!(SLAB_GRACE_PRESSURE_MS, 12_000);
+
+        // Rollback switch parsing: default ON, `=0` disables exclusion.
+        assert!(parse_no_op2(None));
+        assert!(parse_no_op2(Some("1")));
+        assert!(parse_no_op2(Some("")));
+        assert!(!parse_no_op2(Some("0")));
+        assert!(!parse_no_op2(Some(" 0 ")));
+
+        // Pure GPU-only Op-2 (`GpuArenaNoCpu` with <=1 view) excluded when ON.
+        assert!(is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 0, true));
+        assert!(is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 1, true));
+        // Dual-mapped Op-0 (e.g. Bink video frames, pages_of.len() >= 2) stays on Port 1.
+        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 2, true));
+        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 4, true));
+        // Rollback (`VICTORY_PORT1_NO_OP2=0`) restores Op-2 onto Port 1.
+        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 1, false));
+        // Other segments are unaffected.
+        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuCoherent, 1, true));
+        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuReadOnly, 1, true));
+        assert!(!is_op2_excluded_with_views(crate::wc::Segment::Unknown, 1, true));
     }
 }

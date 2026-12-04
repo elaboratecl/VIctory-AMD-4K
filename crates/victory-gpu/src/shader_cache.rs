@@ -23,7 +23,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The encoding of entries ([`encode`]), part of the key.
+/// The encoding key version part of the cache key. Kept at `2` when
+/// `VICTORY_RT_MODE=off` (default) so existing on-disk `VSH2` cache entries
+/// resolve under their exact key with zero first-launch recompile stall;
+/// newly written entries use `VSH3` (`MAGIC_V3`) with embedded container
+/// metadata while [`decode_entry`] accepts both `VSH2` and `VSH3`.
 const FORMAT: u32 = 2;
 
 /// The build fingerprint ([`build`]) that opens every cache key, in bytes.
@@ -32,7 +36,9 @@ const BUILD_LEN: usize = 32;
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
-use victory_shader::{HwStage, RootType};
+use victory_shader::{
+    Container, FourCC, HwStage, NativeProgram, ResourceType, RootType, UsedResource,
+};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -81,11 +87,108 @@ pub fn stale_counts() -> (u64, u64, u64) {
     (STALE.load(Ordering::Relaxed), REFRESHED.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
 }
 
+/// Normalized `VICTORY_RT_MODE` value (`"off"` when unset, empty, `"0"`, or
+/// `"off"` case-insensitively; otherwise trimmed lowercase such as `"hw"`,
+/// `"sw"`, or `"shadow"`).
+pub fn rt_mode() -> &'static str {
+    static MODE: OnceLock<String> = OnceLock::new();
+    MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_RT_MODE").ok();
+        normalize_rt_mode(raw.as_deref()).unwrap_or_else(|| "off".to_owned())
+    })
+    .as_str()
+}
+
+/// Returns `None` for default `off` mode (preserving byte-exact legacy `VSH2`
+/// cache keys) and `Some(normalized)` for any non-default RT mode (`hw`, `sw`,
+/// `shadow`, etc.) so non-default modes never collide with `off` cache entries.
+fn normalize_rt_mode(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Computes the 32-byte translation fingerprint from the fixed settings prefix,
+/// optional `VICTORY_RT_MODE`, future translator/opt feature tags, and host
+/// GPU settings. When `rt_mode` is default (`off`/unset) and `extra_tags` is
+/// empty, this hashes the exact legacy `VSH2` byte sequence so every existing
+/// on-disk `VSH2` shader cache entry hits with zero recompile stall.
+fn fingerprint_bytes(
+    fixed_base: &[u8],
+    rt_mode: Option<&str>,
+    extra_tags: &[(&str, &str)],
+    host_settings: &[u32],
+) -> [u8; BUILD_LEN] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(fixed_base);
+    if let Some(mode) = normalize_rt_mode(rt_mode) {
+        hash.update(b"VICTORY_RT_MODE=");
+        hash.update(mode.as_bytes());
+        hash.update(&[0]);
+    }
+    for &(key, value) in extra_tags {
+        if !value.is_empty() {
+            hash.update(key.as_bytes());
+            hash.update(b"=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+    }
+    for &value in host_settings {
+        hash.update(&value.to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// Wave-28 DXIL codegen & optimizer switches (all default ON unless `"0"`).
+/// Any non-default override joins [`extra_fingerprint_tags`] so toggling any
+/// Wave-28 switch isolates disk-cached DXIL cleanly with zero stale collisions.
+const W28_SHADER_SWITCHES: &[&str] = &[
+    "VICTORY_SHADER_ELIDE_T255",
+    "VICTORY_ELIDE_TABLE_CLAMP",
+    "VICTORY_SHADER_FMAD_NORM",
+    "VICTORY_SHADER_UNIFORM_MEM",
+    "VICTORY_SHADER_NATIVE_F16",
+    "VICTORY_SHADER_REUSE_CAP",
+    "VICTORY_SHADER_GUARD_MERGE",
+];
+
+/// Collects non-default Wave-28 switch overrides from `get_var`. Unset, empty,
+/// or explicit `"1"` (default ON) are omitted so unset and `=1` share one cache
+/// key and legacy `VSH2` keys stay byte-exact when all switches are default.
+fn w28_switch_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let mut tags = Vec::new();
+    for &name in W28_SHADER_SWITCHES {
+        if let Some(raw) = get_var(name) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed != "1" {
+                tags.push((name, trimmed.to_owned()));
+            }
+        }
+    }
+    tags
+}
+
+/// Extension point for opt-in / Wave-28 DXIL translation tags (empty when all
+/// Wave-28 switches are at their default ON state).
+fn extra_fingerprint_tags() -> &'static [(&'static str, &'static str)] {
+    static TAGS: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+    TAGS.get_or_init(|| {
+        w28_switch_tags(|name| std::env::var(name).ok())
+            .into_iter()
+            .map(|(k, v)| (k, &*Box::leak(v.into_boxed_str())))
+            .collect()
+    })
+    .as_slice()
+}
+
 /// What identifies a translation beside its container: the translator's
 /// version (or with `VICTORY_SHADER_KEY=source` its sources), the form of
-/// entries, the settings it runs with, and what it was told of the host.
-/// Not our executable: a rebuild of anything else used to translate every
-/// shader again.
+/// entries, the settings it runs with, `VICTORY_RT_MODE` (when non-default),
+/// and what it was told of the host. Not our executable: a rebuild of anything
+/// else used to translate every shader again.
 fn build() -> [u8; BUILD_LEN] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
@@ -145,17 +248,116 @@ fn build() -> [u8; BUILD_LEN] {
         }
         bytes
     });
-    let mut hash = blake3::Hasher::new();
-    hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
-        hash.update(&value.to_le_bytes());
-    }
-    *hash.finalize().as_bytes()
+    let host_settings = victory_shader::emit::host_settings();
+    fingerprint_bytes(fixed, Some(rt_mode()), extra_fingerprint_tags(), &host_settings)
 }
 
-/// What tells one set of translations from another ([`build`]).
-pub(crate) fn translation() -> [u8; BUILD_LEN] {
+/// Public fingerprint identifying a shader translation configuration (translator
+/// version/source, switches, `VICTORY_RT_MODE`, and host settings).
+pub fn translation_fingerprint() -> [u8; BUILD_LEN] {
     build()
+}
+
+/// What tells one set of translations from another ([`translation_fingerprint`]).
+pub(crate) fn translation() -> [u8; BUILD_LEN] {
+    translation_fingerprint()
+}
+
+/// Console container metadata persisted inside `VSH3` cache entries so cache
+/// hits skip `Container::parse`, `native_programs`, and `gfx10::decode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShaderMeta {
+    pub(crate) threads: Option<[u32; 3]>,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) used: Vec<UsedResource>,
+}
+
+/// Inspects a single console program's GFX10 ISA in one `gfx10::decode` pass
+/// to determine `(stores_buffer_memory, stores_by_address)`.
+fn analyze_program_stores(program: &NativeProgram) -> (bool, bool) {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return (true, true);
+    };
+    let mut any_store = false;
+    let mut by_addr = false;
+    for i in &code {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    any_store = true;
+                    by_addr = true;
+                    break;
+                }
+            }
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem => {
+                if !any_store
+                    && name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    })
+                {
+                    any_store = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if !any_store && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    any_store = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (any_store, by_addr)
+}
+
+fn analyze_programs(programs: Vec<NativeProgram>) -> ShaderMeta {
+    let (stores, stores_by_address) = if programs.is_empty() {
+        (true, true)
+    } else {
+        let (mut any_store, mut by_addr) = (false, false);
+        for p in &programs {
+            let (ps, psa) = analyze_program_stores(p);
+            any_store |= ps;
+            by_addr |= psa;
+            if any_store && by_addr {
+                break;
+            }
+        }
+        (any_store, by_addr)
+    };
+    let threads = programs.iter().find_map(|p| match &p.io {
+        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
+            Some(cs.threads)
+        }
+        _ => None,
+    });
+    let used = programs
+        .into_iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+        .map(|p| p.used)
+        .unwrap_or_default();
+    ShaderMeta {
+        threads,
+        stores,
+        stores_by_address,
+        used,
+    }
+}
+
+/// Parses a console container and extracts [`ShaderMeta`] in a single
+/// `gfx10::decode` pass per program (used when populating `VSH3` entries and
+/// as the fallback path for legacy `VSH2` cache hits).
+pub(crate) fn analyze_container(container: &[u8]) -> Result<ShaderMeta, String> {
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    Ok(analyze_programs(programs))
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -167,8 +369,12 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
-        None => translate(container)?,
+        Some(cache) => {
+            let _ = cached_with_meta(cache, &build(), container, translate, true)?;
+        }
+        None => {
+            let _ = translate(container)?;
+        }
     };
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
@@ -177,10 +383,34 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_with_meta(container).map(|(shader, _)| shader)
+}
+
+/// The translation of a console shader container together with cached
+/// [`ShaderMeta`] when served from a `VSH3` entry (`None` for legacy `VSH2`
+/// entries or when no disk cache is active).
+pub(crate) fn host_shader_with_meta(
+    container: &[u8],
+) -> Result<(HostShader, Option<ShaderMeta>), String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
-        None => translate(container),
+        Some(cache) => cached_with_meta(cache, &build(), container, translate, refresh_in_runs()),
+        None => translate(container).map(|shader| (shader, None)),
+    }
+}
+
+/// Disk-cached linked mesh + pixel translation for mesh shaders exceeding
+/// D3D12's 32 KiB output budget (`pipeline::translate_linked`).
+pub(crate) fn linked_shaders(
+    ms: &[u8],
+    ps: Option<&[u8]>,
+) -> Result<(HostShader, Option<HostShader>), String> {
+    let translate = |m: &[u8], p: Option<&[u8]>| {
+        victory_shader::emit::translate_linked(m, p).map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => cached_linked(cache, &build(), SOURCE, ms, ps, translate, refresh_in_runs()),
+        None => translate(ms, ps),
     }
 }
 
@@ -212,12 +442,24 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
             )
         })?;
         let shader = (self.translate)(container).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, self.source))
+        let meta = analyze_container(container).ok();
+        Ok(encode_v3(&shader, self.source, meta.as_ref()))
     }
 }
 
 /// `refresh`: an entry an earlier build of the translator made is
 /// translated again (and replaced) rather than served.
+fn cached_with_meta(
+    cache: &Cache,
+    build: &[u8; BUILD_LEN],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    refresh: bool,
+) -> Result<(HostShader, Option<ShaderMeta>), String> {
+    cached_by_with_meta(cache, build, SOURCE, container, translate, refresh)
+}
+
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; BUILD_LEN],
@@ -225,10 +467,10 @@ fn cached(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
-    cached_by(cache, build, SOURCE, container, translate, refresh)
+    cached_with_meta(cache, build, container, translate, refresh).map(|(shader, _)| shader)
 }
 
-/// [`cached`] with the build of the translator given (`source`).
+#[cfg(test)]
 fn cached_by(
     cache: &Cache,
     build: &[u8; BUILD_LEN],
@@ -237,6 +479,18 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
+    cached_by_with_meta(cache, build, source, container, translate, refresh).map(|(shader, _)| shader)
+}
+
+/// [`cached_with_meta`] with the build of the translator given (`source`).
+fn cached_by_with_meta(
+    cache: &Cache,
+    build: &[u8; BUILD_LEN],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    refresh: bool,
+) -> Result<(HostShader, Option<ShaderMeta>), String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -248,7 +502,9 @@ fn cached_by(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some((shader, made_by, meta)) =
+            std::fs::read(&path).ok().and_then(|b| decode_entry(&b))
+        {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
@@ -277,17 +533,113 @@ fn cached_by(
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+            tracing::debug!(path = %path.display(), vsh3 = meta.is_some(), "shader {what}");
+            return Ok((shader, meta));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, None))
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+struct TranslateLinked<'a, F> {
+    translate: F,
+    source: &'a str,
+    ran: AtomicBool,
+}
+
+impl<F: Fn(&[u8], Option<&[u8]>) -> Result<(HostShader, Option<HostShader>), String> + Send + Sync>
+    Converter for TranslateLinked<'_, F>
+{
+    fn id(&self) -> &'static str {
+        "shader.dxil.linked"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        let rest = input.get(BUILD_LEN..).ok_or_else(|| {
+            anyhow::anyhow!(
+                "linked cache key of {} bytes is shorter than its {BUILD_LEN}-byte build prefix",
+                input.len()
+            )
+        })?;
+        let (ms_len_bytes, rest) = rest
+            .split_at_checked(4)
+            .ok_or_else(|| anyhow::anyhow!("linked cache key missing mesh length"))?;
+        let ms_len = u32::from_le_bytes(ms_len_bytes.try_into().unwrap()) as usize;
+        let (ms, rest) = rest
+            .split_at_checked(ms_len)
+            .ok_or_else(|| anyhow::anyhow!("linked cache key truncated mesh container"))?;
+        let (&has_ps, ps_bytes) = rest
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("linked cache key missing pixel flag"))?;
+        let ps = (has_ps != 0).then_some(ps_bytes);
+        let (ms_host, ps_host) = (self.translate)(ms, ps).map_err(anyhow::Error::msg)?;
+        Ok(encode_linked(&ms_host, ps_host.as_ref(), self.source))
+    }
+}
+
+fn cached_linked(
+    cache: &Cache,
+    build: &[u8; BUILD_LEN],
+    source: &str,
+    ms: &[u8],
+    ps: Option<&[u8]>,
+    translate: impl Fn(&[u8], Option<&[u8]>) -> Result<(HostShader, Option<HostShader>), String>
+        + Send
+        + Sync,
+    refresh: bool,
+) -> Result<(HostShader, Option<HostShader>), String> {
+    let mut input = Vec::with_capacity(BUILD_LEN + 4 + ms.len() + 1 + ps.map_or(0, <[u8]>::len));
+    input.extend_from_slice(build);
+    input.extend_from_slice(&(ms.len() as u32).to_le_bytes());
+    input.extend_from_slice(ms);
+    input.push(u8::from(ps.is_some()));
+    if let Some(ps) = ps {
+        input.extend_from_slice(ps);
+    }
+    let converter = TranslateLinked {
+        translate,
+        source,
+        ran: AtomicBool::new(false),
+    };
+    let mut old: Option<(HostShader, Option<HostShader>)> = None;
+    for _ in 0..3 {
+        let path = cache
+            .get_or_convert(&converter, &input)
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some((pair, made_by)) = std::fs::read(&path).ok().and_then(|b| decode_linked(&b)) {
+            let ran = converter.ran.load(Ordering::Relaxed);
+            if !ran && made_by != source.as_bytes() {
+                STALE.fetch_add(1, Ordering::Relaxed);
+                if refresh && old.is_none() {
+                    old = Some(pair);
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+            }
+            if let Some(old_pair) = old.take() {
+                REFRESHED.fetch_add(1, Ordering::Relaxed);
+                if old_pair != pair {
+                    CHANGED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let counter = if ran { &MISSES } else { &HITS };
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(pair);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    (converter.translate)(ms, ps)
+}
+
+const MAGIC_V2: &[u8; 4] = b"VSH2";
+const MAGIC_V3: &[u8; 4] = b"VSH3";
+const MAGIC_LINKED: &[u8; 4] = b"VSL1";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -323,30 +675,48 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Little-endian words and length-prefixed lists, after the build of the
-/// translator that made the entry (`source`, length-prefixed).
-fn encode(s: &HostShader, source: &str) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    word(&mut out, source.len() as u32);
-    out.extend(source.as_bytes());
+fn resource_code(r: ResourceType) -> u32 {
+    match r {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(x) => 4 + u32::from(x),
+    }
+}
+
+fn resource_type(code: u32) -> Option<ResourceType> {
+    match code {
+        0 => Some(ResourceType::Srv),
+        1 => Some(ResourceType::Sampler),
+        2 => Some(ResourceType::Cbv),
+        3 => Some(ResourceType::Uav),
+        x => u8::try_from(x - 4).ok().map(ResourceType::Other),
+    }
+}
+
+fn push_word(out: &mut Vec<u8>, v: u32) {
+    out.extend(v.to_le_bytes());
+}
+
+fn encode_shader_fields(out: &mut Vec<u8>, s: &HostShader) {
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
+    push_word(out, stage);
+    push_word(out, s.dxil.len() as u32);
     out.extend(&s.dxil);
-    word(&mut out, s.user_data.len() as u32);
+    push_word(out, s.user_data.len() as u32);
     for u in &s.user_data {
         for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
+            push_word(out, v);
         }
     }
-    word(&mut out, s.samplers.len() as u32);
+    push_word(out, s.samplers.len() as u32);
     for sampler in &s.samplers {
         for &v in sampler {
-            word(&mut out, v);
+            push_word(out, v);
         }
     }
-    word(&mut out, s.static_samplers.len() as u32);
+    push_word(out, s.static_samplers.len() as u32);
     for t in &s.static_samplers {
         let [u, v, w] = t.address;
         let words = [
@@ -362,14 +732,14 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             t.max_lod.to_bits(),
         ];
         for v in words {
-            word(&mut out, v);
+            push_word(out, v);
         }
     }
     for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
-        word(&mut out, slots.len() as u32);
+        push_word(out, slots.len() as u32);
         out.extend(slots);
     }
-    word(&mut out, s.root_indexed_views.len() as u32);
+    push_word(out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
         for value in [
             u32::from(view.table_slot),
@@ -378,34 +748,102 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             view.byte_offset,
             u32::from(view.shift),
         ] {
-            word(&mut out, value);
+            push_word(out, value);
+        }
+    }
+}
+
+/// Legacy `VSH2` entry encoding (kept for backwards-compatibility tests).
+#[cfg(test)]
+fn encode_v2(s: &HostShader, source: &str) -> Vec<u8> {
+    let mut out = MAGIC_V2.to_vec();
+    push_word(&mut out, source.len() as u32);
+    out.extend(source.as_bytes());
+    encode_shader_fields(&mut out, s);
+    out
+}
+
+/// `VSH3` entry encoding: `VSH2` payload plus optional [`ShaderMeta`] trailer
+/// (and `uses_heap_buffers` bit 4 in the `flags` word) so cache hits avoid
+/// re-parsing the console container and re-decoding GFX10.
+fn encode_v3(s: &HostShader, source: &str, meta: Option<&ShaderMeta>) -> Vec<u8> {
+    let mut out = MAGIC_V3.to_vec();
+    push_word(&mut out, source.len() as u32);
+    out.extend(source.as_bytes());
+    encode_shader_fields(&mut out, s);
+    let heap_buf_bit = u32::from(s.uses_heap_buffers) << 4;
+    match meta {
+        None => push_word(&mut out, heap_buf_bit),
+        Some(m) => {
+            let flags = 1u32
+                | (u32::from(m.stores) << 1)
+                | (u32::from(m.stores_by_address) << 2)
+                | (u32::from(m.threads.is_some()) << 3)
+                | heap_buf_bit;
+            push_word(&mut out, flags);
+            if let Some([x, y, z]) = m.threads {
+                push_word(&mut out, x);
+                push_word(&mut out, y);
+                push_word(&mut out, z);
+            }
+            push_word(&mut out, m.used.len() as u32);
+            for u in &m.used {
+                for v in [
+                    resource_code(u.kind),
+                    root_code(u.root),
+                    u.table_offset_dwords,
+                    u.lower_bound,
+                    u.stride,
+                    u32::from(u.dwords),
+                    u32::from(u.user_data),
+                    u32::from(u.slot),
+                ] {
+                    push_word(&mut out, v);
+                }
+            }
         }
     }
     out
 }
 
-/// The shader and the build of the translator that made it.
-fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
+#[cfg(test)]
+fn encode(s: &HostShader, source: &str) -> Vec<u8> {
+    encode_v3(s, source, None)
+}
+
+fn encode_linked(ms: &HostShader, ps: Option<&HostShader>, source: &str) -> Vec<u8> {
+    let mut out = MAGIC_LINKED.to_vec();
+    push_word(&mut out, source.len() as u32);
+    out.extend(source.as_bytes());
+    encode_shader_fields(&mut out, ms);
+    let link_flags = u32::from(ps.is_some())
+        | (u32::from(ms.uses_heap_buffers) << 1)
+        | (u32::from(ps.is_some_and(|p| p.uses_heap_buffers)) << 2);
+    push_word(&mut out, link_flags);
+    if let Some(ps) = ps {
+        encode_shader_fields(&mut out, ps);
     }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
+    out
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
     }
-    let made_by = r.list()?;
+    fn word(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn list(&mut self) -> Option<Vec<u8>> {
+        let n = self.word()? as usize;
+        Some(self.take(n)?.to_vec())
+    }
+}
+
+fn decode_shader_fields(r: &mut Reader<'_>) -> Option<HostShader> {
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -451,8 +889,8 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
-    r.0.is_empty().then_some((
-        HostShader {
+    let uses_heap_buffers = root_srvs.contains(&victory_shader::emit::SLOT_STRIDES);
+    Some(HostShader {
         stage,
         dxil,
         user_data,
@@ -462,9 +900,103 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
-        },
-        made_by,
-    ))
+        uses_heap_buffers,
+    })
+}
+
+/// Decodes either a legacy `VSH2` entry (returning `None` metadata) or a
+/// `VSH3` entry (returning `Option<ShaderMeta>`).
+fn decode_entry(bytes: &[u8]) -> Option<(HostShader, Vec<u8>, Option<ShaderMeta>)> {
+    let mut r = Reader(bytes);
+    let magic = r.take(4)?;
+    let is_v3 = if magic == MAGIC_V2 {
+        false
+    } else if magic == MAGIC_V3 {
+        true
+    } else {
+        return None;
+    };
+    let made_by = r.list()?;
+    let mut shader = decode_shader_fields(&mut r)?;
+    if !is_v3 {
+        return r.0.is_empty().then_some((shader, made_by, None));
+    }
+    let flags = r.word()?;
+    if flags & !0x1F != 0 {
+        return None;
+    }
+    if (flags & (1 << 4)) != 0 {
+        shader.uses_heap_buffers = true;
+    }
+    let meta_flags = flags & 0xF;
+    let meta = if (meta_flags & 1) == 0 {
+        if meta_flags != 0 {
+            return None;
+        }
+        None
+    } else {
+        let stores = (meta_flags & (1 << 1)) != 0;
+        let stores_by_address = (meta_flags & (1 << 2)) != 0;
+        let threads = if (meta_flags & (1 << 3)) != 0 {
+            Some([r.word()?, r.word()?, r.word()?])
+        } else {
+            None
+        };
+        let n = r.word()? as usize;
+        let mut used = Vec::with_capacity(n.min(256));
+        for _ in 0..n {
+            used.push(UsedResource {
+                kind: resource_type(r.word()?)?,
+                root: root_type(r.word()?),
+                table_offset_dwords: r.word()?,
+                lower_bound: r.word()?,
+                stride: r.word()?,
+                dwords: u8::try_from(r.word()?).ok()?,
+                user_data: u8::try_from(r.word()?).ok()?,
+                slot: u8::try_from(r.word()?).ok()?,
+            });
+        }
+        Some(ShaderMeta {
+            threads,
+            stores,
+            stores_by_address,
+            used,
+        })
+    };
+    r.0.is_empty().then_some((shader, made_by, meta))
+}
+
+#[cfg(test)]
+fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
+    decode_entry(bytes).map(|(shader, made_by, _)| (shader, made_by))
+}
+
+fn decode_linked(bytes: &[u8]) -> Option<((HostShader, Option<HostShader>), Vec<u8>)> {
+    let mut r = Reader(bytes);
+    if r.take(4)? != MAGIC_LINKED {
+        return None;
+    }
+    let made_by = r.list()?;
+    let mut ms = decode_shader_fields(&mut r)?;
+    let link_flags = r.word()?;
+    if link_flags & !0x7 != 0 {
+        return None;
+    }
+    if (link_flags & (1 << 1)) != 0 {
+        ms.uses_heap_buffers = true;
+    }
+    let ps = if (link_flags & 1) != 0 {
+        let mut ps = decode_shader_fields(&mut r)?;
+        if (link_flags & (1 << 2)) != 0 {
+            ps.uses_heap_buffers = true;
+        }
+        Some(ps)
+    } else if (link_flags & (1 << 2)) != 0 {
+        return None;
+    } else {
+        None
+    };
+    r.0.is_empty().then_some(((ms, ps), made_by))
 }
 
 #[cfg(test)]
@@ -498,6 +1030,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            uses_heap_buffers: false,
         }
     }
 
@@ -610,5 +1143,317 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    #[test]
+    fn vsh2_backwards_compatible_load_on_default_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let fixed_base = b"version 4\x02\x00\x00\x00legacy-settings";
+        let host_settings = [1u32, 2, 3, 4];
+        // Legacy W26 fingerprint: plain blake3(fixed_base || host_settings).
+        let mut legacy_hash = blake3::Hasher::new();
+        legacy_hash.update(fixed_base);
+        for v in host_settings {
+            legacy_hash.update(&v.to_le_bytes());
+        }
+        let legacy_fp = *legacy_hash.finalize().as_bytes();
+        // Default RT modes (unset, empty, "off", "0") must match legacy_fp byte-for-byte.
+        for default_mode in [None, Some(""), Some("off"), Some("OFF"), Some(" 0 ")] {
+            assert_eq!(
+                fingerprint_bytes(fixed_base, default_mode, &[], &host_settings),
+                legacy_fp,
+                "default mode {default_mode:?} must preserve legacy VSH2 key"
+            );
+        }
+
+        // Plant an existing VSH2 file on disk under the legacy CacheKey.
+        let container = b"existing-console-shader-container".as_slice();
+        let input = [&legacy_fp[..], container].concat();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        let probe = Translate {
+            translate,
+            source: "old-w26-build",
+            ran: AtomicBool::new(false),
+        };
+        let key = victory_pipeline::CacheKey::new(&probe, &input);
+        let path = cache.path_for(&key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let v2_bytes = encode_v2(&shader(), "old-w26-build");
+        assert_eq!(&v2_bytes[..4], b"VSH2");
+        std::fs::write(&path, &v2_bytes).unwrap();
+
+        // Reading on Wave 27 with default RT mode=off hits the VSH2 entry with 0 retranslations.
+        let fp_default = fingerprint_bytes(fixed_base, Some("off"), &[], &host_settings);
+        let (loaded, meta) =
+            cached_by_with_meta(&cache, &fp_default, "new-w27-build", container, translate, false)
+                .unwrap();
+        assert_eq!(loaded, shader());
+        assert_eq!(meta, None, "legacy VSH2 entry decodes with None metadata");
+        assert_eq!(runs.load(Ordering::Relaxed), 0, "zero recompile stall on VSH2 hit");
+    }
+
+    #[test]
+    fn vsh3_metadata_round_trip_and_damage_rejection() {
+        let meta = ShaderMeta {
+            threads: Some([8, 8, 1]),
+            stores: true,
+            stores_by_address: false,
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 16,
+                    lower_bound: 2,
+                    stride: 8,
+                    dwords: 8,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 6,
+                    slot: 2,
+                },
+                UsedResource {
+                    kind: ResourceType::Other(9),
+                    root: RootType::Other(3),
+                    table_offset_dwords: 4,
+                    lower_bound: 1,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 8,
+                    slot: 3,
+                },
+            ],
+        };
+        let bytes = encode_v3(&shader(), "w27", Some(&meta));
+        assert_eq!(&bytes[..4], b"VSH3");
+        assert_eq!(
+            decode_entry(&bytes),
+            Some((shader(), b"w27".to_vec(), Some(meta)))
+        );
+        assert_eq!(decode_entry(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(decode_entry(&[bytes.as_slice(), &[0]].concat()), None);
+
+        // VSH3 without metadata also round-trips cleanly.
+        let no_meta = encode_v3(&shader(), "w27", None);
+        assert_eq!(
+            decode_entry(&no_meta),
+            Some((shader(), b"w27".to_vec(), None))
+        );
+    }
+
+    #[test]
+    fn rt_mode_and_fingerprint_cache_isolation() {
+        assert_eq!(normalize_rt_mode(None), None);
+        assert_eq!(normalize_rt_mode(Some("")), None);
+        assert_eq!(normalize_rt_mode(Some("off")), None);
+        assert_eq!(normalize_rt_mode(Some("OFF")), None);
+        assert_eq!(normalize_rt_mode(Some(" 0 ")), None);
+        assert_eq!(normalize_rt_mode(Some("hw")).as_deref(), Some("hw"));
+        assert_eq!(normalize_rt_mode(Some(" HW ")).as_deref(), Some("hw"));
+        assert_eq!(normalize_rt_mode(Some("sw")).as_deref(), Some("sw"));
+        assert_eq!(normalize_rt_mode(Some("shadow")).as_deref(), Some("shadow"));
+
+        let base = b"version 4\x02\x00\x00\x00";
+        let host = [42u32, 99];
+        let fp_off = fingerprint_bytes(base, Some("off"), &[], &host);
+        let fp_unset = fingerprint_bytes(base, None, &[], &host);
+        let fp_hw = fingerprint_bytes(base, Some("hw"), &[], &host);
+        let fp_sw = fingerprint_bytes(base, Some("sw"), &[], &host);
+        let fp_shadow = fingerprint_bytes(base, Some("shadow"), &[], &host);
+        let fp_opt = fingerprint_bytes(base, Some("off"), &[("DXIL_OPT", "v1")], &host);
+
+        assert_eq!(fp_off, fp_unset);
+        assert_ne!(fp_off, fp_hw);
+        assert_ne!(fp_off, fp_sw);
+        assert_ne!(fp_off, fp_shadow);
+        assert_ne!(fp_hw, fp_sw);
+        assert_ne!(fp_hw, fp_shadow);
+        assert_ne!(fp_off, fp_opt);
+
+        // Zero collision in the actual disk cache between RT mode off and hw.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"shared-rt-shader-container".as_slice();
+        let mut s_off = shader();
+        s_off.dxil = b"DXBC-OFF".to_vec();
+        let mut s_hw = shader();
+        s_hw.dxil = b"DXBC-HWRT".to_vec();
+        let off_runs = AtomicU64::new(0);
+        let hw_runs = AtomicU64::new(0);
+
+        let got_off = cached(
+            &cache,
+            &fp_off,
+            container,
+            |_| {
+                off_runs.fetch_add(1, Ordering::Relaxed);
+                Ok(s_off.clone())
+            },
+            false,
+        )
+        .unwrap();
+        let got_hw = cached(
+            &cache,
+            &fp_hw,
+            container,
+            |_| {
+                hw_runs.fetch_add(1, Ordering::Relaxed);
+                Ok(s_hw.clone())
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(got_off.dxil, b"DXBC-OFF");
+        assert_eq!(got_hw.dxil, b"DXBC-HWRT");
+        assert_eq!(off_runs.load(Ordering::Relaxed), 1);
+        assert_eq!(hw_runs.load(Ordering::Relaxed), 1);
+
+        // Re-fetching each mode returns its own isolated cached entry with 0 extra translates.
+        assert_eq!(
+            cached(&cache, &fp_off, container, |_| unreachable!("off must hit"), false)
+                .unwrap()
+                .dxil,
+            b"DXBC-OFF"
+        );
+        assert_eq!(
+            cached(&cache, &fp_hw, container, |_| unreachable!("hw must hit"), false)
+                .unwrap()
+                .dxil,
+            b"DXBC-HWRT"
+        );
+    }
+
+    #[test]
+    fn linked_shaders_round_trip_in_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [5u8; 32];
+        let mut ms = shader();
+        ms.stage = HwStage::Ms;
+        ms.dxil = b"DXBC-LINKED-MS".to_vec();
+        let mut ps = shader();
+        ps.stage = HwStage::Ps;
+        ps.dxil = b"DXBC-LINKED-PS".to_vec();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8], has_ps: Option<&[u8]>| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok((ms.clone(), has_ps.map(|_| ps.clone())))
+        };
+
+        let first = cached_linked(&cache, &build, "w27", b"ms-bytes", Some(b"ps-bytes"), translate, false)
+            .unwrap();
+        let second = cached_linked(&cache, &build, "w27", b"ms-bytes", Some(b"ps-bytes"), translate, false)
+            .unwrap();
+        assert_eq!(first, (ms.clone(), Some(ps.clone())));
+        assert_eq!(second, first);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        // Same mesh shader without pixel shader has a distinct key.
+        let no_ps = cached_linked(&cache, &build, "w27", b"ms-bytes", None, translate, false).unwrap();
+        assert_eq!(no_ps, (ms, None));
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn w28_shader_switches_isolate_fingerprint_and_cache() {
+        let base = b"version 5\x02\x00\x00\x00";
+        let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
+
+        // Default (unset) and explicit "1" produce identical empty tag sets & fingerprints.
+        let tags_unset = w28_switch_tags(|_| None);
+        let tags_all_one = w28_switch_tags(|_| Some("1".to_owned()));
+        assert!(tags_unset.is_empty());
+        assert!(tags_all_one.is_empty());
+        let fp_default = fingerprint_bytes(base, Some("off"), &[], &host);
+
+        // Toggling each Wave-28 switch independently to "0" yields a unique fingerprint
+        // distinct from default and from every other switch.
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(fp_default);
+        let mut per_switch_fps = Vec::new();
+        for &sw in W28_SHADER_SWITCHES {
+            let owned = w28_switch_tags(|name| (name == sw).then(|| "0".to_owned()));
+            assert_eq!(owned.len(), 1);
+            assert_eq!(owned[0].0, sw);
+            assert_eq!(owned[0].1, "0");
+            let refs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let fp = fingerprint_bytes(base, Some("off"), &refs, &host);
+            assert!(
+                seen.insert(fp),
+                "switch {sw}=0 collided with default or another Wave-28 switch"
+            );
+            per_switch_fps.push((sw, fp));
+        }
+        assert_eq!(per_switch_fps.len(), W28_SHADER_SWITCHES.len());
+
+        // Verify disk cache isolation between default ON and `VICTORY_ELIDE_TABLE_CLAMP=0`.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"w28-table-clamp-container".as_slice();
+        let mut s_on = shader();
+        s_on.dxil = b"DXBC-W28-CLAMP-ELIDED".to_vec();
+        let mut s_off = shader();
+        s_off.dxil = b"DXBC-W28-CLAMP-KEPT".to_vec();
+        let fp_clamp_off = per_switch_fps
+            .iter()
+            .find(|(k, _)| *k == "VICTORY_ELIDE_TABLE_CLAMP")
+            .unwrap()
+            .1;
+        let got_on = cached(&cache, &fp_default, container, |_| Ok(s_on.clone()), false).unwrap();
+        let got_off = cached(&cache, &fp_clamp_off, container, |_| Ok(s_off.clone()), false).unwrap();
+        assert_eq!(got_on.dxil, b"DXBC-W28-CLAMP-ELIDED");
+        assert_eq!(got_off.dxil, b"DXBC-W28-CLAMP-KEPT");
+    }
+
+    #[test]
+    fn vsh3_and_linked_round_trip_uses_heap_buffers_without_t255() {
+        // Elided t255 shader: `root_srvs` does NOT contain SLOT_STRIDES, yet
+        // `uses_heap_buffers` must survive VSH3 (with and without meta) and linked cache.
+        let mut elided = shader();
+        elided.root_srvs = vec![0];
+        elided.uses_heap_buffers = true;
+        assert!(!elided.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES));
+
+        let v3_no_meta = encode_v3(&elided, "w28", None);
+        assert_eq!(decode_entry(&v3_no_meta), Some((elided.clone(), b"w28".to_vec(), None)));
+
+        let meta = ShaderMeta {
+            threads: None,
+            stores: false,
+            stores_by_address: false,
+            used: Vec::new(),
+        };
+        let v3_with_meta = encode_v3(&elided, "w28", Some(&meta));
+        assert_eq!(
+            decode_entry(&v3_with_meta),
+            Some((elided.clone(), b"w28".to_vec(), Some(meta)))
+        );
+
+        let mut ms = elided.clone();
+        ms.stage = HwStage::Ms;
+        let linked_bytes = encode_linked(&ms, Some(&elided), "w28");
+        assert_eq!(
+            decode_linked(&linked_bytes),
+            Some(((ms.clone(), Some(elided.clone())), b"w28".to_vec()))
+        );
+
+        // Legacy VSH2 entry with SLOT_STRIDES in `root_srvs` infers `uses_heap_buffers = true`.
+        let mut legacy = shader();
+        legacy.root_srvs = vec![victory_shader::emit::SLOT_STRIDES];
+        legacy.uses_heap_buffers = true;
+        let v2_bytes = encode_v2(&legacy, "w26");
+        assert_eq!(decode_entry(&v2_bytes), Some((legacy, b"w26".to_vec(), None)));
     }
 }

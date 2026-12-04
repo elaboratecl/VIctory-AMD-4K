@@ -48,6 +48,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+mod drivercache;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
@@ -58,6 +60,8 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod framegen;
+#[cfg(windows)]
+pub(crate) mod gpudetile;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -95,6 +99,7 @@ pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
+pub mod rtas;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
@@ -148,8 +153,10 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
-pub use wc::title_memory_protection;
+pub use inplace::{
+    title_memory_freeing, title_memory_placeholder, title_memory_section, title_memory_section_gone, title_memory_view,
+};
+pub use wc::{title_memory_protection, title_memory_protection_tagged};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

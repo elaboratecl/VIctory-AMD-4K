@@ -56,6 +56,10 @@ use super::This;
 pub(super) trait Work: Send {
     /// What has to be met before it goes.
     type Ask;
+    /// Target handle collected from incomplete queue heads for work-stealing.
+    type StealTarget;
+    /// Reusable per-lane scratch for [`Work::take_along`].
+    type JoinScratch: Default;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
     /// Lock-free readiness check safe to run under `Lane`'s mutex.
@@ -63,6 +67,16 @@ pub(super) trait Work: Send {
     fn met_fast(&self) -> Option<bool> {
         None
     }
+    /// Collects incomplete translation targets from a blocking queue-head item
+    /// while `Lane`'s mutex is held.
+    fn collect_steal_targets(&self, _out: &mut Vec<Self::StealTarget>) {}
+    /// Steals one unit of background work while `Lane::serve` is waiting on
+    /// incomplete items, prioritizing `targets`.
+    fn steal_work(_targets: &[Self::StealTarget]) -> bool {
+        false
+    }
+    /// Resets per-batch join scratch before attempting to join behind a new head.
+    fn reset_join_scratch(_scratch: &mut Self::JoinScratch) {}
     /// Whether `take_along` can currently accept another item.
     fn can_take_along(&self) -> bool {
         true
@@ -86,7 +100,7 @@ pub(super) trait Work: Send {
     fn settle(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
-    fn take_along(&mut self, next: Self) -> Result<bool, Self>
+    fn take_along(&mut self, next: Self, _scratch: &mut Self::JoinScratch) -> Result<bool, Self>
     where
         Self: Sized,
     {
@@ -131,9 +145,9 @@ struct State<W> {
     items: VecDeque<Entry<W>>,
     /// The number the next entry gets.
     next: u64,
-    /// The queue whose entry is being done now (it is no longer in `items`;
-    /// what that queue is given stays behind it all the same).
-    running: Option<usize>,
+    /// The queues whose entries are being done now (they are no longer in `items`;
+    /// what any of those queues is given stays behind it all the same).
+    running: Vec<usize>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -150,6 +164,30 @@ struct State<W> {
 }
 
 impl<W> State<W> {
+    fn is_running(&self, queue: usize) -> bool {
+        self.running.contains(&queue)
+    }
+
+    fn has_running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    fn add_running(&mut self, queue: usize) {
+        if !self.running.contains(&queue) {
+            self.running.push(queue);
+        }
+    }
+
+    fn remove_running(&mut self, queue: usize) {
+        if let Some(pos) = self.running.iter().position(|&q| q == queue) {
+            self.running.swap_remove(pos);
+        }
+    }
+
+    fn clear_running(&mut self) {
+        self.running.clear();
+    }
+
     fn floor(&self, queue: usize) -> u64 {
         self.floors.iter().find(|f| f.0 == queue).map_or(0, |f| f.1)
     }
@@ -179,7 +217,7 @@ impl<W: Work> Lane<W> {
             state: Mutex::new(State {
                 items: VecDeque::new(),
                 next: 0,
-                running: None,
+                running: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -234,7 +272,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.is_running(queue) || state.items.iter().any(|e| e.queue == queue) {
             Self::put(&mut state, queue, what, 0);
         } else {
             now();
@@ -265,7 +303,7 @@ impl<W: Work> Lane<W> {
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
-        if state.items.is_empty() && state.running.is_none() {
+        if state.items.is_empty() && !state.has_running() {
             return;
         }
         state.asked += 1;
@@ -308,6 +346,25 @@ impl<W: Work> Lane<W> {
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
         let mut heads = Vec::new();
+        let mut steal_targets = Vec::new();
+        let mut steal_queues = Vec::new();
+        let mut join_scratch = W::JoinScratch::default();
+        let mut stole_tls_warm = false;
+        let mut seen_tls_epoch = crate::list::thin::tls_flush_epoch();
+        let maybe_flush_steal_tls = |warm: &mut bool, seen_epoch: &mut u64| {
+            if !*warm {
+                return;
+            }
+            let cur = crate::list::thin::tls_flush_epoch();
+            if cur != *seen_epoch
+                || crate::host::emergency_pressure()
+                || crate::host::recording_concurrency_cap() != usize::MAX
+            {
+                *seen_epoch = cur;
+                crate::list::thin::flush_steal_tls();
+                *warm = false;
+            }
+        };
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
@@ -321,11 +378,61 @@ impl<W: Work> Lane<W> {
                         break;
                     }
                     if state.items.is_empty() {
+                        if stole_tls_warm {
+                            self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+                            drop(state);
+                            seen_tls_epoch = crate::list::thin::tls_flush_epoch();
+                            crate::list::thin::flush_steal_tls();
+                            stole_tls_warm = false;
+                            state = self.lock();
+                            continue;
+                        }
+                        let waited = Instant::now();
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        STATS[WAIT_EMPTY].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
                         self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
                     } else {
+                        // Collect incomplete recordings ONLY from blocking queue-head
+                        // `Job::Lists` entries before dropping `state` so stealing
+                        // directly unblocks the head's final chunk and never stalls
+                        // `victory-submit` on unrelated `ready.submitted` work.
+                        Self::collect_head_steal_targets(
+                            &state.items,
+                            &mut steal_queues,
+                            &mut steal_targets,
+                        );
+                        let has_targets = !steal_targets.is_empty();
+                        drop(state);
+                        self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let waited = Instant::now();
+                        let stole = if has_targets {
+                            W::steal_work(&steal_targets)
+                        } else {
+                            false
+                        };
+                        steal_targets.clear();
+                        if stole {
+                            stole_tls_warm = true;
+                            STATS[WAIT_LISTS].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+                            maybe_flush_steal_tls(&mut stole_tls_warm, &mut seen_tls_epoch);
+                            state = self.lock();
+                            break;
+                        }
+                        maybe_flush_steal_tls(&mut stole_tls_warm, &mut seen_tls_epoch);
+                        state = self.lock();
+                        if state.asked != state.served
+                            || self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        self.sleeping.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        STATS[WAIT_LISTS].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
                         state = back;
                         self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
                         if out.timed_out() {
@@ -335,7 +442,8 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            while self.step(limit, &mut heads) {}
+            while self.step(limit, &mut heads, &mut join_scratch) {}
+            maybe_flush_steal_tls(&mut stole_tls_warm, &mut seen_tls_epoch);
             let notify = {
                 let mut state = self.lock();
                 state.served = state.served.max(asked);
@@ -347,11 +455,34 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Collects steal targets ONLY from the first (head) queued entry of each
+    /// queue in FIFO order, never from non-head items behind them.
+    fn collect_head_steal_targets(
+        items: &VecDeque<Entry<W>>,
+        steal_queues: &mut Vec<usize>,
+        steal_targets: &mut Vec<W::StealTarget>,
+    ) {
+        steal_targets.clear();
+        steal_queues.clear();
+        for e in items.iter() {
+            if !steal_queues.contains(&e.queue) {
+                steal_queues.push(e.queue);
+                e.what.collect_steal_targets(steal_targets);
+            }
+        }
+    }
+
     /// Does what is free to run of the entries before number `limit`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn look(&self, limit: u64) {
+        self.look_with(limit, false);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn look_with(&self, limit: u64, allow_cross_queue: bool) {
         let mut heads = Vec::new();
-        while self.step(limit, &mut heads) {}
+        let mut join_scratch = W::JoinScratch::default();
+        while self.step_inner(limit, &mut heads, &mut join_scratch, allow_cross_queue) {}
     }
 
     fn insert_parts(
@@ -377,7 +508,22 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64, heads: &mut Vec<(u64, usize, Option<W::Ask>, bool, Option<bool>)>) -> bool {
+    fn step(
+        &self,
+        limit: u64,
+        heads: &mut Vec<(u64, usize, Option<W::Ask>, bool, Option<bool>)>,
+        join_scratch: &mut W::JoinScratch,
+    ) -> bool {
+        self.step_inner(limit, heads, join_scratch, cross_queue_join())
+    }
+
+    fn step_inner(
+        &self,
+        limit: u64,
+        heads: &mut Vec<(u64, usize, Option<W::Ask>, bool, Option<bool>)>,
+        join_scratch: &mut W::JoinScratch,
+        allow_cross_queue: bool,
+    ) -> bool {
         heads.clear();
         let mut folded = false;
         let mut has_present = false;
@@ -413,7 +559,7 @@ impl<W: Work> Lane<W> {
             if let Some(idx) = fast_idx
                 && let Some(entry) = state.items.remove(idx)
             {
-                state.running = Some(entry.queue);
+                state.add_running(entry.queue);
                 let floor = state.floor(entry.queue);
                 fast_pick = Some((entry, floor));
             }
@@ -448,7 +594,7 @@ impl<W: Work> Lane<W> {
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
-            state.running = Some(entry.queue);
+            state.add_running(entry.queue);
             let floor = state.floor(entry.queue);
             (entry, forced, floor)
         };
@@ -467,7 +613,7 @@ impl<W: Work> Lane<W> {
             } else {
                 let notify = {
                     let mut state = self.lock();
-                    state.running = None;
+                    state.clear_running();
                     state.runs = state.runs - old_runs + new_runs;
                     let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
                     Self::insert_parts(&mut state.items, at, number, queue, mark, parts);
@@ -488,19 +634,64 @@ impl<W: Work> Lane<W> {
                 floor = floor.max(later);
             }
         }
+        if runs > 0 && !forced && entry.what.can_take_along() {
+            W::reset_join_scratch(join_scratch);
+        }
+        let mut rejected_queues: Vec<usize> = Vec::new();
         while runs > 0 && !forced && entry.what.can_take_along() {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                match at {
+                let same_at = if !rejected_queues.contains(&entry.queue) {
+                    state.items.iter().position(|e| e.queue == entry.queue && e.number < limit)
+                } else {
+                    None
+                };
+                let picked_idx = match same_at {
                     // Presents can never be taken along with a submission: avoid
                     // removing and re-inserting them in the deque.
-                    Some(at) if state.items[at].what.shows() => None,
-                    Some(at) => state.items.remove(at).map(|e| (at, e)),
+                    Some(at) if state.items[at].what.shows() => {
+                        if allow_cross_queue {
+                            rejected_queues.push(entry.queue);
+                        }
+                        None
+                    }
+                    Some(at) => Some(at),
                     None => None,
-                }
+                };
+                let picked_idx = picked_idx.or_else(|| {
+                    if !allow_cross_queue {
+                        return None;
+                    }
+                    // Cross-queue join (`VICTORY_CROSS_QUEUE_JOIN=1`, default OFF):
+                    // strictly head-only for every other queue (invariant b).
+                    let mut seen_other: Vec<usize> = Vec::new();
+                    for (idx, e) in state.items.iter().enumerate() {
+                        if e.number >= limit || e.what.shows() {
+                            break;
+                        }
+                        if e.queue == entry.queue || seen_other.contains(&e.queue) {
+                            continue;
+                        }
+                        seen_other.push(e.queue);
+                        if rejected_queues.contains(&e.queue) {
+                            continue;
+                        }
+                        return Some(idx);
+                    }
+                    None
+                });
+                picked_idx.and_then(|at| {
+                    let other_q = state.items[at].queue;
+                    let was_running = state.is_running(other_q);
+                    // Mark `other_q` running BEFORE dropping the lock so concurrent
+                    // `push_behind(other_q, false, ...)` never bypasses this batch
+                    // (invariant a).
+                    state.add_running(other_q);
+                    let q_floor = state.floor(other_q);
+                    state.items.remove(at).map(|e| (at, e, q_floor, !was_running))
+                })
             };
-            let Some((at, next)) = next else {
+            let Some((at, next, q_floor, added_running)) = next else {
                 break;
             };
             if next.what.folded() {
@@ -513,20 +704,88 @@ impl<W: Work> Lane<W> {
                         (next.number, next.queue, usize::from(next.what.runs()), next.mark);
                     let parts = next.what.unfold();
                     let new_runs = parts.iter().filter(|p| p.runs()).count();
-                    let mut state = self.lock();
-                    state.runs = state.runs - old_runs + new_runs;
-                    Self::insert_parts(&mut state.items, at, number, queue, nmark, parts);
+                    let mut parts_iter = parts.into_iter();
+                    let mut raised_later = 0u64;
+                    let mut accepted_any = false;
+                    let mut rejected = None;
+                    while let Some(part) = parts_iter.next() {
+                        if !entry.what.can_take_along() || part.shows() || part.folded() {
+                            rejected = Some(part);
+                            break;
+                        }
+                        let waits = part.ask().is_some() && part.raises();
+                        match entry.what.take_along(part, join_scratch) {
+                            Ok(run) => {
+                                accepted_any = true;
+                                runs += usize::from(run);
+                                mark = mark.max(nmark);
+                                floor = floor.max(q_floor);
+                                if waits {
+                                    let later = W::mark_later();
+                                    if later != 0 {
+                                        raised_later = raised_later.max(later);
+                                        floor = floor.max(later);
+                                    }
+                                }
+                            }
+                            Err(part) => {
+                                rejected = Some(part);
+                                break;
+                            }
+                        }
+                    }
+                    if new_runs != old_runs
+                        || raised_later != 0
+                        || rejected.is_some()
+                        || (added_running && !accepted_any)
+                    {
+                        let mut state = self.lock();
+                        state.runs = state.runs - old_runs + new_runs;
+                        if raised_later != 0 {
+                            state.raise(queue, raised_later);
+                        }
+                        if added_running && !accepted_any {
+                            state.remove_running(queue);
+                        }
+                        if let Some(first) = rejected {
+                            if parts_iter.len() == 0 {
+                                state.items.insert(at, Entry { number, queue, what: first, mark: nmark });
+                            } else {
+                                let mut rest = Vec::with_capacity(1 + parts_iter.len());
+                                rest.push(first);
+                                rest.extend(parts_iter);
+                                Self::insert_parts(&mut state.items, at, number, queue, nmark, rest);
+                            }
+                            if allow_cross_queue {
+                                rejected_queues.push(queue);
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                     continue;
                 }
-                self.lock().items.insert(at, next);
+                let rejected_q = next.queue;
+                {
+                    let mut state = self.lock();
+                    state.items.insert(at, next);
+                    if added_running {
+                        state.remove_running(rejected_q);
+                    }
+                }
+                if allow_cross_queue {
+                    rejected_queues.push(rejected_q);
+                    continue;
+                }
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
             let waits = what.ask().is_some() && what.raises();
-            match entry.what.take_along(what) {
+            match entry.what.take_along(what, join_scratch) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    floor = floor.max(q_floor);
                     if waits {
                         let later = W::mark_later();
                         if later != 0 {
@@ -536,7 +795,17 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    {
+                        let mut state = self.lock();
+                        state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                        if added_running {
+                            state.remove_running(queue);
+                        }
+                    }
+                    if allow_cross_queue {
+                        rejected_queues.push(queue);
+                        continue;
+                    }
                     break;
                 }
             }
@@ -547,7 +816,7 @@ impl<W: Work> Lane<W> {
         entry.what.go(forced);
         let notify = {
             let mut state = self.lock();
-            state.running = None;
+            state.clear_running();
             state.presents -= usize::from(shows);
             state.runs -= runs;
             state.waiters > 0
@@ -557,6 +826,14 @@ impl<W: Work> Lane<W> {
         }
         true
     }
+}
+
+/// Whether cross-queue `take_along` joining is enabled (`VICTORY_CROSS_QUEUE_JOIN=1`,
+/// default OFF; also disabled when `VICTORY_MEGA_FLIGHT=0`).
+fn cross_queue_join() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::host::mega_flight()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_CROSS_QUEUE_JOIN").is_some_and(|v| v == "1"))
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
@@ -599,6 +876,8 @@ enum Ask {
 
 impl Work for Job {
     type Ask = Ask;
+    type StealTarget = std::sync::Arc<crate::list::thin::Recording>;
+    type JoinScratch = crate::host::JoinScratch;
 
     fn ask(&self) -> Option<Ask> {
         match self {
@@ -607,6 +886,24 @@ impl Work for Job {
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
+    }
+
+    fn collect_steal_targets(&self, out: &mut Vec<std::sync::Arc<crate::list::thin::Recording>>) {
+        if let Job::Lists(_, recordings) = self {
+            for r in recordings.iter() {
+                if !r.done() {
+                    out.push(r.clone());
+                }
+            }
+        }
+    }
+
+    fn steal_work(targets: &[std::sync::Arc<crate::list::thin::Recording>]) -> bool {
+        crate::list::thin::steal_blocking(targets)
+    }
+
+    fn reset_join_scratch(scratch: &mut crate::host::JoinScratch) {
+        scratch.reset();
     }
 
     fn folded(&self) -> bool {
@@ -693,7 +990,7 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
-    fn take_along(&mut self, next: Job) -> Result<bool, Job> {
+    fn take_along(&mut self, next: Job, scratch: &mut crate::host::JoinScratch) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
             return Err(next);
@@ -724,8 +1021,19 @@ impl Work for Job {
                 if count >= most || lists.1.len() + order.len() > most_lists {
                     return Err(next);
                 }
-                let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if !crate::host::joinable(hosts(), &runs) {
+                let ok = if order.is_empty() {
+                    true
+                } else if order.len() <= 32 {
+                    let mut stack = [more[order[0]].host(); 32];
+                    for (dst, &i) in stack.iter_mut().zip(order.iter()) {
+                        *dst = more[i].host();
+                    }
+                    scratch.try_join(hosts(), &stack[..order.len()])
+                } else {
+                    let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
+                    scratch.try_join(hosts(), &runs)
+                };
+                if !ok {
                     return Err(next);
                 }
             }
@@ -829,8 +1137,10 @@ impl Work for Job {
         let us = began.elapsed().as_micros() as u64;
         STATS[BUSY].fetch_add(us, Relaxed);
         if is_run {
+            STATS[BUSY_RUN].fetch_add(us, Relaxed);
             crate::port_cbv::TRACE_US[2].fetch_add(us, Relaxed);
         } else if is_present {
+            STATS[BUSY_PRESENT].fetch_add(us, Relaxed);
             crate::port_cbv::TRACE_US[3].fetch_add(us, Relaxed);
             trace_present();
         }
@@ -848,7 +1158,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -861,6 +1171,10 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+const BUSY_RUN: usize = 11;
+const BUSY_PRESENT: usize = 12;
+const WAIT_LISTS: usize = 13;
+const WAIT_EMPTY: usize = 14;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1187,7 +1501,7 @@ pub(super) fn line(frames: f64) {
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
+         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS); work split: run {:.1} ms, present {:.1} ms; lane waited: lists {:.1} ms, title_empty {:.1} ms",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),
@@ -1198,7 +1512,11 @@ pub(super) fn line(frames: f64) {
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
-        s[JOINED] / frames
+        s[JOINED] / frames,
+        ms(BUSY_RUN),
+        ms(BUSY_PRESENT),
+        ms(WAIT_LISTS),
+        ms(WAIT_EMPTY)
     );
 }
 
@@ -1224,6 +1542,8 @@ mod tests {
 
     impl Work for T {
         type Ask = (usize, u64);
+        type StealTarget = ();
+        type JoinScratch = ();
         fn ask(&self) -> Option<(usize, u64)> {
             match self {
                 &T::Wait(fence, value) => Some((fence, value)),
@@ -1239,7 +1559,7 @@ mod tests {
         fn runs(&self) -> bool {
             matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
         }
-        fn take_along(&mut self, next: T) -> Result<bool, T> {
+        fn take_along(&mut self, next: T, _: &mut ()) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
                 return Err(next);
             };
@@ -1461,7 +1781,7 @@ mod tests {
         assert_eq!(value(f), 0);
         assert!(log.lock().unwrap().is_empty());
         // A fence behind a submission being done (no longer in the line).
-        while lane.lock().running.is_none() {
+        while !lane.lock().has_running() {
             std::thread::yield_now();
         }
         lane.push(1, [T::Run("second", log.clone())]);
@@ -1489,5 +1809,90 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn head_only_steal_collects_only_blocking_queue_heads() {
+        enum StealJob {
+            Head(&'static str),
+            Wait,
+        }
+        impl Work for StealJob {
+            type Ask = ();
+            type StealTarget = &'static str;
+            type JoinScratch = ();
+            fn ask(&self) -> Option<()> { Some(()) }
+            fn met(_: &()) -> bool { false }
+            fn collect_steal_targets(&self, out: &mut Vec<&'static str>) {
+                if let StealJob::Head(name) = self {
+                    out.push(name);
+                }
+            }
+            fn shows(&self) -> bool { false }
+            fn runs(&self) -> bool { matches!(self, StealJob::Head(..)) }
+            fn go(self, _: bool) {}
+        }
+
+        let lane: Lane<StealJob> = Lane::new();
+        lane.push(1, [StealJob::Head("q1-head"), StealJob::Head("q1-second")]);
+        lane.push(2, [StealJob::Wait, StealJob::Head("q2-behind-wait")]);
+        lane.push(3, [StealJob::Head("q3-head")]);
+
+        let state = lane.lock();
+        let mut queues = Vec::new();
+        let mut targets = Vec::new();
+        Lane::collect_head_steal_targets(&state.items, &mut queues, &mut targets);
+        assert_eq!(
+            targets,
+            ["q1-head", "q3-head"],
+            "must only collect blocking queue heads, never non-head queued entries"
+        );
+    }
+
+    #[test]
+    fn cross_queue_join_keeps_joined_queues_running_and_propagates_floor() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+
+        // Raise queue 2's floor to 42 via a met wait on queue 2.
+        NOW.set(10);
+        LATER.set(42);
+        crate::fence::set(f as This, 1);
+        lane.push(2, [T::Wait(f, 1)]);
+        look(&lane);
+        MARKS.take();
+
+        // Queue 1 has "a" (mark 11), Queue 2 has "b" (mark 12) + blocked wait + "behind",
+        // Queue 3 has "c" (mark 13). With cross-queue join enabled, "a" joins "b" and "c"
+        // (head-only: "behind" stays behind queue 2's unmet wait), and the joined mark
+        // must be raised by queue 2's floor (42).
+        NOW.set(11);
+        lane.push(1, [part("a")]);
+        NOW.set(12);
+        lane.push(2, [part("b"), T::Wait(f, 99), part("behind")]);
+        NOW.set(13);
+        lane.push(3, [part("c")]);
+        let limit = lane.lock().next;
+        lane.look_with(limit, true);
+        assert_eq!(*log.lock().unwrap(), ["a+b+c"]);
+        assert_eq!(MARKS.take(), [("a+b+c".to_string(), 42)]);
+
+        // Multi-queue `state.running` protects `push_behind(other_q, false, ...)`:
+        // while queue 2 is marked running (joined into an in-flight batch), a signal
+        // on queue 2 must be enqueued rather than executing `now()` out of order.
+        {
+            let mut state = lane.lock();
+            state.items.clear();
+            state.runs = 0;
+            state.add_running(1);
+            state.add_running(2);
+        }
+        let mut ran_now = false;
+        lane.push_behind(2, false, T::Signal(f, 5, log.clone()), || ran_now = true);
+        assert!(!ran_now, "push_behind must queue behind an in-flight cross-queue joined queue");
+        assert_eq!(lane.lock().items.len(), 1);
+        lane.lock().clear_running();
     }
 }

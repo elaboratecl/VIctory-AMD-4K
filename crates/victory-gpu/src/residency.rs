@@ -163,9 +163,13 @@ fn next_pressure_for_host(was: bool, physical: u64, commit: u64, total_phys: u64
     // `emergency_pressure`) remain intact.
     if total_phys > 0 && total_phys <= 20 * GIB {
         if was {
-            physical < 256 * MIB || commit < 2560 * MIB || (physical < 384 * MIB && commit < 3584 * MIB)
+            (physical < 256 * MIB && commit < 8 * GIB)
+                || commit < 2560 * MIB
+                || (physical < 384 * MIB && commit < 3584 * MIB)
         } else {
-            physical <= 128 * MIB || commit <= 1792 * MIB || (physical <= 256 * MIB && commit < 3072 * MIB)
+            (physical <= 128 * MIB && commit < 8 * GIB)
+                || commit <= 1792 * MIB
+                || (physical <= 256 * MIB && commit < 3072 * MIB)
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB

@@ -1180,6 +1180,19 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         t,
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
+    set!(
+        t,
+        ID3D12GraphicsCommandList4_Vtbl.BuildRaytracingAccelerationStructure = build_rtas
+    );
+    set!(
+        t,
+        ID3D12GraphicsCommandList4_Vtbl.EmitRaytracingAccelerationStructurePostbuildInfo =
+            emit_rtas_postbuild
+    );
+    set!(
+        t,
+        ID3D12GraphicsCommandList4_Vtbl.CopyRaytracingAccelerationStructure = copy_rtas
+    );
     let _ = list_rest(t);
 }
 
@@ -1201,9 +1214,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList4_Vtbl.EndRenderPass,
         ID3D12GraphicsCommandList4_Vtbl.InitializeMetaCommand,
         ID3D12GraphicsCommandList4_Vtbl.ExecuteMetaCommand,
-        ID3D12GraphicsCommandList4_Vtbl.BuildRaytracingAccelerationStructure,
-        ID3D12GraphicsCommandList4_Vtbl.EmitRaytracingAccelerationStructurePostbuildInfo,
-        ID3D12GraphicsCommandList4_Vtbl.CopyRaytracingAccelerationStructure,
         ID3D12GraphicsCommandList4_Vtbl.SetPipelineState1,
         ID3D12GraphicsCommandList4_Vtbl.DispatchRays,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRate,
@@ -2732,6 +2742,184 @@ unsafe extern "system" fn write_immediate(
     }
 }
 
+/// Recorded DXR 1.1 acceleration-structure event (`VICTORY_RT_MODE != off`).
+#[derive(Clone, Debug, PartialEq)]
+enum DxrEvent {
+    Build {
+        dest: Va,
+        src: Va,
+        scratch: Va,
+        kind: i32,
+        flags: i32,
+        num_descs: u32,
+        postbuild_count: u32,
+    },
+    EmitPostbuild {
+        dest: Va,
+        info_type: i32,
+        num_src: u32,
+    },
+    Copy {
+        dest: Va,
+        src: Va,
+        mode: i32,
+    },
+}
+
+impl DxrEvent {
+    fn format_line(&self) -> String {
+        match self {
+            Self::Build {
+                dest,
+                src,
+                scratch,
+                kind,
+                flags,
+                num_descs,
+                postbuild_count,
+            } => format!(
+                "BUILD kind={kind} flags={flags:#x} num_descs={num_descs} postbuild={postbuild_count} dest={dest:?} src={src:?} scratch={scratch:?}"
+            ),
+            Self::EmitPostbuild {
+                dest,
+                info_type,
+                num_src,
+            } => format!("EMIT_POSTBUILD info={info_type} num_src={num_src} dest={dest:?}"),
+            Self::Copy { dest, src, mode } => {
+                format!("COPY mode={mode} dest={dest:?} src={src:?}")
+            }
+        }
+    }
+}
+
+const MAX_DXR_EVENTS: usize = 4096;
+
+#[derive(Default)]
+struct DxrLog {
+    events: std::collections::VecDeque<DxrEvent>,
+    file: Option<std::fs::File>,
+}
+
+impl DxrLog {
+    fn push(&mut self, ev: DxrEvent, folder: Option<&std::path::Path>) {
+        if self.events.len() >= MAX_DXR_EVENTS {
+            self.events.pop_front();
+        }
+        if let Some(dir) = folder {
+            use std::io::Write;
+            if self.file.is_none() {
+                self.file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("dxr.log"))
+                    .ok();
+            }
+            if let Some(f) = self.file.as_mut() {
+                let _ = writeln!(f, "{}", ev.format_line());
+            }
+        }
+        self.events.push_back(ev);
+    }
+}
+
+static DXR_LOG: Mutex<Option<DxrLog>> = Mutex::new(None);
+static DXR_EVENT_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn record_dxr_event(r: &Recorder, idx: usize, ev: DxrEvent) {
+    let n = DXR_EVENT_COUNTS[idx].fetch_add(1, Ordering::Relaxed) + 1;
+    let folder = r.armed.load(Ordering::Relaxed).then_some(r.folder.as_path());
+    let mut guard = lock(&DXR_LOG);
+    let log = guard.get_or_insert_with(DxrLog::default);
+    log.push(ev, folder);
+    if n == 1 || n.is_multiple_of(500) {
+        tracing::debug!(kind = idx, count = n, "replay recorder: captured DXR RTAS event");
+    }
+}
+
+unsafe extern "system" fn build_rtas(
+    this: Ptr,
+    desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    num_postbuild: u32,
+    postbuild: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+) {
+    // SAFETY: forwarding original D3D12GraphicsCommandList4 method with caller arguments.
+    unsafe {
+        own!(
+            this,
+            ID3D12GraphicsCommandList4_Vtbl.BuildRaytracingAccelerationStructure
+        )(this, desc, num_postbuild, postbuild);
+        if crate::rtas::rt_mode().is_active()
+            && !desc.is_null()
+            && let Some(r) = recorder().filter(|_| !ours())
+        {
+            let d = &*desc;
+            let ev = DxrEvent::Build {
+                dest: address(r, d.DestAccelerationStructureData),
+                src: address(r, d.SourceAccelerationStructureData),
+                scratch: address(r, d.ScratchAccelerationStructureData),
+                kind: d.Inputs.Type.0,
+                flags: d.Inputs.Flags.0,
+                num_descs: d.Inputs.NumDescs,
+                postbuild_count: num_postbuild,
+            };
+            record_dxr_event(r, 0, ev);
+        }
+    }
+}
+
+unsafe extern "system" fn emit_rtas_postbuild(
+    this: Ptr,
+    desc: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    num_src: u32,
+    src_vas: *const u64,
+) {
+    // SAFETY: forwarding original D3D12GraphicsCommandList4 method with caller arguments.
+    unsafe {
+        own!(
+            this,
+            ID3D12GraphicsCommandList4_Vtbl.EmitRaytracingAccelerationStructurePostbuildInfo
+        )(this, desc, num_src, src_vas);
+        if crate::rtas::rt_mode().is_active()
+            && !desc.is_null()
+            && let Some(r) = recorder().filter(|_| !ours())
+        {
+            let d = &*desc;
+            let ev = DxrEvent::EmitPostbuild {
+                dest: address(r, d.DestBuffer),
+                info_type: d.InfoType.0,
+                num_src,
+            };
+            record_dxr_event(r, 1, ev);
+        }
+    }
+}
+
+unsafe extern "system" fn copy_rtas(
+    this: Ptr,
+    dest: u64,
+    src: u64,
+    mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
+) {
+    // SAFETY: forwarding original D3D12GraphicsCommandList4 method with caller arguments.
+    unsafe {
+        own!(
+            this,
+            ID3D12GraphicsCommandList4_Vtbl.CopyRaytracingAccelerationStructure
+        )(this, dest, src, mode);
+        if crate::rtas::rt_mode().is_active()
+            && let Some(r) = recorder().filter(|_| !ours())
+        {
+            let ev = DxrEvent::Copy {
+                dest: address(r, dest),
+                src: address(r, src),
+                mode: mode.0,
+            };
+            record_dxr_event(r, 2, ev);
+        }
+    }
+}
+
 /// The first subresources of all: what [`ALL`] means in a barrier.
 const _: () = assert!(ALL == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 
@@ -2783,5 +2971,53 @@ mod tests {
         h.set(2, &s);
         assert_eq!(h.all(), [Slot::EMPTY, s]);
         assert_eq!(h.get(9), Slot::EMPTY);
+    }
+
+    #[test]
+    fn dxr_log_records_build_postbuild_and_copy_bounded() {
+        let mut log = DxrLog::default();
+        log.push(
+            DxrEvent::Build {
+                dest: Va::At { res: 1, offset: 0 },
+                src: Va::Null {},
+                scratch: Va::At { res: 2, offset: 256 },
+                kind: 1,
+                flags: 5,
+                num_descs: 2,
+                postbuild_count: 0,
+            },
+            None,
+        );
+        log.push(
+            DxrEvent::EmitPostbuild {
+                dest: Va::At { res: 3, offset: 0 },
+                info_type: 0,
+                num_src: 1,
+            },
+            None,
+        );
+        log.push(
+            DxrEvent::Copy {
+                dest: Va::At { res: 1, offset: 4096 },
+                src: Va::At { res: 1, offset: 0 },
+                mode: 1,
+            },
+            None,
+        );
+        assert_eq!(log.events.len(), 3);
+        assert!(log.events[0].format_line().starts_with("BUILD kind=1"));
+        assert!(log.events[1].format_line().starts_with("EMIT_POSTBUILD info=0"));
+        assert!(log.events[2].format_line().starts_with("COPY mode=1"));
+        for i in 0..(MAX_DXR_EVENTS + 10) {
+            log.push(
+                DxrEvent::Copy {
+                    dest: Va::Unknown { address: i as u64 },
+                    src: Va::Null {},
+                    mode: 1,
+                },
+                None,
+            );
+        }
+        assert_eq!(log.events.len(), MAX_DXR_EVENTS);
     }
 }

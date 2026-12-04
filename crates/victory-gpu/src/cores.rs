@@ -160,17 +160,21 @@ fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
     Some((of(true), of(false)))
 }
 
+fn lane_core_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
 /// Whether the submitting thread has a fast core to itself, as far as this
-/// process goes (`VICTORY_LANE_CORE=1`): nothing else of it runs on the
-/// core's two threads. It was the one a frame waited for (94 % of it in a
-/// street), and shared its core's units with whatever ran beside it.
+/// process goes (`VICTORY_LANE_CORE=1`; off by default so 6C/12T CPUs are not
+/// stripped of 1/6 physical cores): nothing else of it runs on the core's two
+/// threads.
 fn lane_core() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| lane_core_from(std::env::var_os("VICTORY_LANE_CORE").as_deref()))
 }
 
 /// Threads that asked: a handle of each, and whether it is the submitting one.
@@ -210,8 +214,9 @@ pub(crate) fn settle() {
             Some((own, _)) if lane => own,
             _ => &helpers,
         };
-        // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        let at = if sets.is_empty() { null } else { sets.as_ptr() };
+        // SAFETY: a handle kept open, and the system's own set ids (none: all).
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
     tracing::info!(
@@ -290,25 +295,41 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, lane_own, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
-/// Whether the threads the submitting thread waits for run at its priority
-/// (`VICTORY_HELPER_PRIORITY`, on unless `0`): above normal, ahead of the
-/// title's threads and list translators. On 6-core CPUs (like Ryzen 5 5600),
-/// prevents helpers (`shadow::wide`, `land`, `victory-heap-sync`,
-/// `victory-aside`) from being preempted while `victory-submit` waits for them.
-fn helpers_raised() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_PRIORITY").is_none_or(|v| v != "0"))
+fn helpers_raised_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
 }
 
-/// A helper thread's priority ([`helpers_raised`]). [`Self::keep`] is called
-/// before work and only calls into Windows when the switch changes.
+/// Whether the threads the submitting thread directly stalls on in
+/// `host::preparing` (`victory-wide-*`, capped at 3t on `<=12`-LP CPUs, and
+/// `victory-heap-sync`) run at `ABOVE_NORMAL` priority
+/// (`VICTORY_HELPER_PRIORITY`, on unless `0`). Unrelated background pools
+/// (`victory-land-*`, `victory-under-*`, `victory-records-*`,
+/// `victory-aside`) stay at `NORMAL` so they cannot preempt `victory-submit`
+/// or `victory-list`.
+fn helpers_raised() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| helpers_raised_from(std::env::var_os("VICTORY_HELPER_PRIORITY").as_deref()))
+}
+
+/// Only `victory-wide-*` and `victory-heap-sync` are eligible for
+/// `ABOVE_NORMAL` helper priority.
+fn is_priority_helper(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n == "victory-heap-sync" || n == "victory-wide" || n.starts_with("victory-wide-"))
+}
+
+/// A helper thread's priority ([`helpers_raised`], scoped to
+/// [`is_priority_helper`]). [`Self::keep`] is called before work and only
+/// calls into Windows when the switch changes.
 pub(crate) struct Priority {
+    eligible: bool,
     applied: Option<bool>,
 }
 
 impl Priority {
     pub(crate) fn new() -> Self {
-        let mut priority = Self { applied: None };
+        let current = std::thread::current();
+        let eligible = is_priority_helper(current.name());
+        let mut priority = Self { eligible, applied: None };
         priority.keep();
         priority
     }
@@ -317,13 +338,15 @@ impl Priority {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        let on = helpers_raised();
+        let on = self.eligible && helpers_raised();
         if self.applied == Some(on) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
-        // SAFETY: our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        if on || self.applied == Some(true) {
+            let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+            // SAFETY: our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        }
         self.applied = Some(on);
     }
 }
@@ -383,5 +406,62 @@ mod tests {
             (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn lane_core_defaults_off_and_respects_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!lane_core_from(None));
+        assert!(!lane_core_from(Some(OsStr::new("0"))));
+        assert!(lane_core_from(Some(OsStr::new("1"))));
+        // Single-CCD 6c/12t CPU (Ryzen 5 5600): when opted in, isolates core 5 (2 SMT sets), leaves 10 sets for others.
+        let (own, others) = one_core(&alike(12)).expect("6 physical cores should yield one_core");
+        assert_eq!(own, vec![266, 267]);
+        assert_eq!(others.len(), 10);
+    }
+
+    #[test]
+    fn priority_helper_scope_limits_above_normal_to_wide_and_heap_sync() {
+        use std::ffi::OsStr;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        assert!(helpers_raised_from(None));
+        assert!(helpers_raised_from(Some(OsStr::new("1"))));
+        assert!(!helpers_raised_from(Some(OsStr::new("0"))));
+
+        assert!(is_priority_helper(Some("victory-wide")));
+        assert!(is_priority_helper(Some("victory-wide-0")));
+        assert!(is_priority_helper(Some("victory-wide-2")));
+        assert!(is_priority_helper(Some("victory-heap-sync")));
+        assert!(!is_priority_helper(None));
+        assert!(!is_priority_helper(Some("victory-land-1")));
+        assert!(!is_priority_helper(Some("victory-under-1")));
+        assert!(!is_priority_helper(Some("victory-records-1")));
+        assert!(!is_priority_helper(Some("victory-views-1")));
+        assert!(!is_priority_helper(Some("victory-aside")));
+        assert!(!is_priority_helper(Some("victory-ask")));
+        assert!(!is_priority_helper(Some("victory-list-0")));
+
+        let expected_boosted = if helpers_raised() { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        for (name, expected) in [
+            ("victory-wide-0", expected_boosted),
+            ("victory-heap-sync", expected_boosted),
+            ("victory-land-1", THREAD_PRIORITY_NORMAL),
+            ("victory-aside", THREAD_PRIORITY_NORMAL),
+        ] {
+            let got = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(|| {
+                    let mut p = Priority::new();
+                    p.keep();
+                    // SAFETY: our own thread.
+                    unsafe { GetThreadPriority(GetCurrentThread()) }
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(got, expected, "unexpected thread priority for {name}");
+        }
     }
 }

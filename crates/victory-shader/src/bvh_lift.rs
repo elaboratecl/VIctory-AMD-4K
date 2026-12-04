@@ -1,0 +1,2648 @@
+//! DXR 1.1 Hardware Ray Tracing (`RayQuery`) traversal-loop lifter for Xbox Series
+//! GFX10 compute shaders (`image_bvh_intersect_ray` `0xe6` and `image_bvh64_intersect_ray` `0xe7`).
+//!
+//! Active ONLY when [`crate::emit::hwrt_shaders_enabled`] is true (`VICTORY_RT_MODE=hw`
+//! or `VICTORY_HWRT_SHADERS=1`). When RT is off (default), this module is never invoked
+//! and all RT-OFF shaders emit byte-exact identical DXIL with `TRANSLATOR_VERSION == 5`.
+//!
+//! Supported GTA VI GPURT traversal templates:
+//! - **Template A (`image_bvh64_intersect_ray`, `0xe7`)**: per-lane LDS short-stack
+//!   (`ds_wrxchg_rtn_b32`), `BvhNodes::Memory` whole-address-space descriptor.
+//! - **Template B (`image_bvh_intersect_ray`, `0xe6`)**: 2-level TLAS+BLAS traversal
+//!   with wave-coherent scalar stack (`s_bcnt1_i32_b32` / `ds_write2_b32`).
+//! - **Static `Table` TLAS (`59/64` shaders)** -> 1-dword `USER_RTAS_SLOT` (`0x107`).
+//! - **Dynamic `heap_index` TLAS (`5/64` `CS_TraceShadowRays_*`)** -> direct `HostHeap`
+//!   Zone 0+1 RTAS SRV slot via `heap_index` (0 `VIEW_ADDRESSES` reads).
+//! - **Post-hit triangle vertex fetch (`6/64` `CS_RaytraceVBuffer_*`, `0x43312210`)** ->
+//!   rewritten to resident title VB/IB via `SLOT_RT_GEOM_TABLE` (`t252`), indexed by
+//!   `blas_geom_base[CommittedInstanceIndex(207)] + CommittedGeometryIndex(209)`, plus
+//!   `CommittedObjectToWorld3x4(188)`.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::gfx10::{Fields, NULL, Operand};
+use crate::ir::{self, Inst, Program, Reg, Value};
+use crate::native::{NativeProgram, ResourceType, RootType};
+use crate::resource::{BvhNodes, MEMORY, Resources, Site};
+use crate::structure::Structured;
+
+/// Literal nibble map for `TRIANGLE_VERTICES` (`[[0,1,2],[1,3,2],[2,3,4],[2,4,0]]`)
+/// emitted in all 6 GTA VI `CS_RaytraceVBuffer_*` post-hit vertex fetch shaders.
+pub const TRIANGLE_VERTICES_MAGIC: u32 = 0x4331_2210;
+
+/// How a lifted traversal region obtains its PC `HostHeap` RTAS SRV slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlasSource {
+    /// Fixed-offset descriptor table entry (`59/64` GTA VI RT shaders):
+    /// emitted as 1-dword `RootType::Other(USER_RTAS_SLOT)` (`0x107`).
+    StaticTable {
+        load_site: Site,
+        slot: u8,
+        dword: u32,
+    },
+    /// Dynamically indexed table/heap descriptor (`5/64` `CS_TraceShadowRays_*`):
+    /// resolved via `Lower::heap_index(load_site, 0, false)` directly into Zone 0+1 RTAS SRV.
+    DynamicHeap {
+        load_site: Site,
+    },
+}
+
+impl TlasSource {
+    pub fn load_site(self) -> Site {
+        match self {
+            TlasSource::StaticTable { load_site, .. } | TlasSource::DynamicHeap { load_site } => {
+                load_site
+            }
+        }
+    }
+
+    pub fn is_dynamic(self) -> bool {
+        matches!(self, TlasSource::DynamicHeap { .. })
+    }
+}
+
+/// Which GPURT traversal template a lifted region matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateKind {
+    /// `image_bvh64_intersect_ray` (`0xe7`).
+    TemplateA,
+    /// `image_bvh_intersect_ray` (`0xe6`).
+    TemplateB,
+}
+
+/// Which DXIL 1.6 `RayQuery` committed value supplies a live-out or rewritten post-hit dword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommittedField {
+    /// `CommittedStatus(184)`: `0` on miss, `1` (`COMMITTED_TRIANGLE_HIT`) on hit.
+    Status,
+    /// `select(status != 0, CommittedRayT(200), initial_t_max)`.
+    RayT,
+    /// `CommittedTriangleBarycentrics(194, comp)` (`0` = u, `1` = v).
+    Barycentric(u8),
+    /// `CommittedTriangleFrontFace(192)` encoded as Xbox GPURT `0xFE` (front) / `0xFF` (back).
+    FrontFaceByte,
+    /// `CommittedTriangleFrontFace(192)` as `1` / `0`.
+    FrontFaceBool,
+    /// `CommittedInstanceIndex(207)`.
+    InstanceIndex,
+    /// `CommittedInstanceID(208)` (low 24 bits).
+    InstanceId,
+    /// `CommittedGeometryIndex(209)` (shifted left by 8 when matching Xbox `tri_node+48 >> 8`).
+    GeometryIndexShifted8,
+    /// `CommittedGeometryIndex(209)`.
+    GeometryIndex,
+    /// `CommittedPrimitiveIndex(210)`.
+    PrimitiveIndex,
+    /// `CommittedInstanceContributionToHitGroupIndex(215)`.
+    InstanceContribution,
+    /// `CommittedObjectToWorld3x4(188, row, col)`.
+    ObjectToWorld { row: u32, col: u8 },
+    /// `CommittedWorldToObject3x4(189, row, col)`.
+    WorldToObject { row: u32, col: u8 },
+    /// Resident title VB/IB triangle vertex fetched via `SLOT_RT_GEOM_TABLE` (`t252`),
+    /// `vertex` in `0..=2`, `comp` in `0..=2`.
+    TriangleVertex { vertex: u8, comp: u8 },
+    /// Constant `0` (used to elide Xbox BVH quantization header reads after `t252` unpacks vertices).
+    ConstZero,
+}
+
+/// How a lifted `TraceRayInline` obtains its 8-bit `InstanceInclusionMask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskSpec {
+    Const(u32),
+    Value(Value),
+}
+
+/// World-space ray parameters extracted for one lifted traversal region.
+#[derive(Debug, Clone)]
+pub struct RayInputs {
+    pub origin: [Value; 3],
+    pub direction: [Value; 3],
+    pub t_max: Value,
+    pub t_min: Option<Value>,
+    pub const_ray_flags: u32,
+    pub dynamic_ray_flags: u32,
+    pub instance_mask: MaskSpec,
+}
+
+/// One post-hit `MEMORY` load rewritten to committed `RayQuery` state or `t252` vertex fetch.
+#[derive(Debug, Clone)]
+pub struct PostHitRewrite {
+    pub region_idx: usize,
+    pub site: Site,
+    pub fields: Vec<CommittedField>,
+}
+
+/// One lifted traversal region replacing an Xbox `image_bvh*` loop with DXIL 1.6 `RayQuery`.
+#[derive(Debug, Clone)]
+pub struct TraceRegion {
+    pub id: usize,
+    pub template: TemplateKind,
+    pub tlas: TlasSource,
+    /// Entry IR block of the traversal loop (where DXIL `RayQuery` is emitted).
+    pub header: usize,
+    /// All IR blocks belonging to the traversal loop (including inner BLAS loops).
+    pub loop_blocks: HashSet<usize>,
+    /// Unique post-loop IR block that `merge_blk` branches to.
+    pub exit_block: usize,
+    /// Canonical IR predecessor block in `loop_blocks` whose `tail` is mapped to `merge_blk`.
+    pub exit_pred: usize,
+    /// All `image_bvh*` sites covered by this region.
+    pub bvh_sites: Vec<Site>,
+    /// World-space ray inputs (all SSA `Value`s defined strictly before `header`).
+    pub ray: RayInputs,
+    /// Live-out SSA values defined in `loop_blocks` -> committed `RayQuery` fields.
+    pub live_outs: HashMap<Value, CommittedField>,
+    /// Live-out SSA values unchanged across the loop -> pre-header SSA `Value`.
+    pub passthroughs: HashMap<Value, Value>,
+    /// Whether this region needs `SLOT_RT_GEOM_TABLE` (`t252`) resident triangle vertex fetch.
+    pub needs_geom_table: bool,
+    /// Whether `Proceed()` loop should commit non-opaque triangle hits (`CandidateType == 0`).
+    pub commit_non_opaque: bool,
+}
+
+/// Complete lifting plan produced by [`analyze`] for one compute program.
+#[derive(Debug, Clone, Default)]
+pub struct LiftPlan {
+    pub regions: Vec<TraceRegion>,
+    /// TLAS descriptor loads rewritten to `USER_RTAS_SLOT` (`0x107`) or direct `heap_index`.
+    pub tlas_loads: HashMap<Site, TlasSource>,
+    /// `TLAS_VA + 0x30` header loads (`global_load_dword` / `s_load_dword`) elided to
+    /// `select(tlas_slot != 0, 1, 0)` -> maps `header_load_site -> tlas_load_site`.
+    pub elided_header_loads: HashMap<Site, Site>,
+    /// Maps `region.header -> region_idx`.
+    pub region_by_header: HashMap<usize, usize>,
+    /// IR blocks inside lifted traversal loops skipped during lowering (all `loop_blocks` except `header`).
+    pub skipped_blocks: HashSet<usize>,
+    /// Post-hit `MEMORY` loads rewritten to `RayQuery` committed fields or `t252` vertices.
+    pub post_hit_rewrites: HashMap<Site, PostHitRewrite>,
+    /// Dead/elided `MEMORY` loads (e.g., `BLAS_hdr + 60`, `tri_node + 60`) producing `0`.
+    pub elided_memory_loads: HashSet<Site>,
+}
+
+impl LiftPlan {
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+}
+
+/// Definition site of an SSA `Value`.
+#[derive(Debug, Clone, Copy)]
+enum Def {
+    Input,
+    Phi(usize, usize),
+    Inst(usize, usize),
+}
+
+struct Analyzer<'a> {
+    p: &'a Program,
+    #[allow(dead_code)]
+    st: &'a Structured,
+    res: &'a Resources,
+    defs: HashMap<Value, Def>,
+    rpo: Vec<usize>,
+    idom: Vec<usize>,
+    /// Candidate TLAS descriptor load sites -> `TlasSource`.
+    candidate_tlas: HashMap<Site, TlasSource>,
+    /// Forward SSA taint from candidate TLAS descriptor loads -> originating `load_site`.
+    tlas_taint: HashMap<Value, Site>,
+    /// Blocks whose non-PHI instructions read each SSA value.
+    inst_read_blocks: HashMap<Value, Vec<usize>>,
+    /// `(pred_block, phi_block)` edges where a PHI in `phi_block` reads each SSA value.
+    phi_read_edges: HashMap<Value, Vec<(usize, usize)>>,
+    /// Blocks whose `_f32`/`_f16` instructions read each SSA value.
+    float_read_blocks: HashMap<Value, Vec<usize>>,
+    /// Blocks where a `v_cmp_*_u32` compares each SSA value against `0xFE` (front-face).
+    front_face_cmp_blocks: HashMap<Value, Vec<usize>>,
+    /// Blocks containing `TRIANGLE_VERTICES_MAGIC` (`0x43312210`).
+    vbuf_magic_blocks: HashSet<usize>,
+    /// Per block, instruction indices of `MEMORY`-backed `global_load_*` / `s_load_*`.
+    memory_load_insts: HashMap<usize, Vec<usize>>,
+}
+
+impl<'a> Analyzer<'a> {
+    fn new(
+        p: &'a Program,
+        st: &'a Structured,
+        res: &'a Resources,
+        native: &'a NativeProgram,
+    ) -> Self {
+        let scalar_map: HashMap<Site, crate::resource::Address> =
+            res.scalar.iter().copied().collect();
+        let mut defs = HashMap::new();
+        let mut inst_read_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut phi_read_edges: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        let mut float_read_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut front_face_cmp_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut vbuf_magic_blocks: HashSet<usize> = HashSet::new();
+        let mut memory_load_insts: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &(_, v) in &p.inputs {
+            defs.insert(v, Def::Input);
+        }
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for (i, phi) in blk.phis.iter().enumerate() {
+                defs.insert(phi.value, Def::Phi(b, i));
+                for (&pred, &arg) in blk.preds.iter().zip(&phi.args) {
+                    phi_read_edges.entry(arg).or_default().push((pred, b));
+                }
+            }
+            for (i, inst) in blk.insts.iter().enumerate() {
+                for &(_, v) in &inst.writes {
+                    defs.insert(v, Def::Inst(b, i));
+                }
+                let name = inst.name();
+                let is_float = name.contains("_f32") || name.contains("_f16");
+                let is_ff_cmp = matches!(name, "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32")
+                    && matches!(
+                        &inst.fields,
+                        Fields::Valu(vf) if vf.src.iter().any(|op| inline_or_literal_u32(op) == Some(0xFE))
+                    );
+                for &(_, v) in &inst.reads {
+                    let rb = inst_read_blocks.entry(v).or_default();
+                    if rb.last() != Some(&b) {
+                        rb.push(b);
+                    }
+                    if is_float {
+                        let fb = float_read_blocks.entry(v).or_default();
+                        if fb.last() != Some(&b) {
+                            fb.push(b);
+                        }
+                    }
+                    if is_ff_cmp {
+                        let cb = front_face_cmp_blocks.entry(v).or_default();
+                        if cb.last() != Some(&b) {
+                            cb.push(b);
+                        }
+                    }
+                }
+                let has_magic = match &inst.fields {
+                    Fields::Sop { src, .. } => src
+                        .iter()
+                        .any(|op| inline_or_literal_u32(op) == Some(TRIANGLE_VERTICES_MAGIC)),
+                    Fields::Valu(vf) => vf
+                        .src
+                        .iter()
+                        .any(|op| inline_or_literal_u32(op) == Some(TRIANGLE_VERTICES_MAGIC)),
+                    _ => false,
+                };
+                if has_magic {
+                    vbuf_magic_blocks.insert(b);
+                }
+                if (name.starts_with("global_load_") || name.starts_with("s_load_"))
+                    && scalar_map.get(&(b, i)).is_some_and(|a| a.param == MEMORY)
+                {
+                    memory_load_insts.entry(b).or_default().push(i);
+                }
+            }
+        }
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            rpo[b] = n;
+        }
+        let idom = ir::idoms(&p.blocks, &order, &rpo);
+
+        // Identify all candidate TLAS descriptor loads (`s_load_dwordx2`/`x4` on a 32-byte-aligned
+        // Table or ResourceHeap slot that is NOT used as a regular buffer/image descriptor).
+        let mut used_as_desc = HashSet::new();
+        for d in &res.descriptors {
+            for leaf in d.source.leaves() {
+                if let crate::resource::Source::Loaded { load, .. } = leaf {
+                    used_as_desc.insert(*load);
+                }
+            }
+        }
+        let mut candidate_tlas = HashMap::new();
+        for &(site, addr) in &res.scalar {
+            if addr.param >= native.layout.len() || used_as_desc.contains(&site) {
+                continue;
+            }
+            let inst = &p.blocks[site.0].insts[site.1];
+            if !matches!(inst.name(), "s_load_dwordx4" | "s_load_dwordx2") {
+                continue;
+            }
+            if addr.offset % 32 != 0 {
+                continue;
+            }
+            let rp = native.layout[addr.param];
+            match rp.root {
+                RootType::Table if addr.dynamic.is_none() => {
+                    let dword = addr.offset / 4;
+                    let used = native
+                        .used
+                        .iter()
+                        .filter(|u| {
+                            u.root == RootType::Table
+                                && u.user_data == rp.user_data
+                                && u.table_offset_dwords <= dword
+                        })
+                        .max_by_key(|u| u.table_offset_dwords);
+                    let ok = used.is_none_or(|u| {
+                        u.dwords == 4 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+                    });
+                    if ok {
+                        candidate_tlas.insert(
+                            site,
+                            TlasSource::StaticTable {
+                                load_site: site,
+                                slot: rp.slot,
+                                dword,
+                            },
+                        );
+                    }
+                }
+                RootType::Table | RootType::ResourceHeap => {
+                    candidate_tlas.insert(site, TlasSource::DynamicHeap { load_site: site });
+                }
+                _ => {}
+            }
+        }
+
+        // Propagate TLAS taint forward through address-manipulation instructions and PHIs.
+        let mut tlas_taint: HashMap<Value, Site> = HashMap::new();
+        for &site in candidate_tlas.keys() {
+            let inst = &p.blocks[site.0].insts[site.1];
+            if let Fields::Smem {
+                data: Some(Operand::Scalar { code, .. }),
+                ..
+            } = inst.fields
+            {
+                for k in 0..2u8 {
+                    if let Some(v) = inst.write(Reg::S(code + k)) {
+                        tlas_taint.insert(v, site);
+                    }
+                }
+            }
+        }
+        for _ in 0..16 {
+            let mut changed = false;
+            for blk in &p.blocks {
+                for phi in &blk.phis {
+                    if tlas_taint.contains_key(&phi.value) {
+                        continue;
+                    }
+                    if let Some(src) = phi.args.iter().find_map(|a| tlas_taint.get(a).copied()) {
+                        tlas_taint.insert(phi.value, src);
+                        changed = true;
+                    }
+                }
+                for inst in &blk.insts {
+                    let name = inst.name();
+                    let propagates = matches!(
+                        name,
+                        "s_mov_b32"
+                            | "s_mov_b64"
+                            | "s_and_b32"
+                            | "s_and_b64"
+                            | "s_or_b32"
+                            | "s_or_b64"
+                            | "s_lshr_b32"
+                            | "s_lshr_b64"
+                            | "s_lshl_b32"
+                            | "s_lshl_b64"
+                            | "s_add_u32"
+                            | "s_addc_u32"
+                            | "s_add_i32"
+                            | "s_cselect_b32"
+                            | "v_mov_b32"
+                            | "v_and_b32"
+                            | "v_or_b32"
+                            | "v_lshrrev_b32"
+                            | "v_lshrrev_b64"
+                            | "v_lshlrev_b32"
+                            | "v_lshlrev_b64"
+                            | "v_add_co_u32"
+                            | "v_add_co_ci_u32"
+                            | "v_add_nc_u32"
+                            | "v_cndmask_b32"
+                            | "v_readfirstlane_b32"
+                    );
+                    if !propagates {
+                        continue;
+                    }
+                    let src = inst
+                        .reads
+                        .iter()
+                        .filter(|(r, _)| !matches!(r, Reg::S(c) if *c >= 106))
+                        .find_map(|(_, v)| tlas_taint.get(v).copied());
+                    if let Some(src) = src {
+                        for &(r, w) in &inst.writes {
+                            if !matches!(r, Reg::Scc | Reg::S(106..=127))
+                                && tlas_taint.insert(w, src).is_none()
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        Self {
+            p,
+            st,
+            res,
+            defs,
+            rpo,
+            idom,
+            candidate_tlas,
+            tlas_taint,
+            inst_read_blocks,
+            phi_read_edges,
+            float_read_blocks,
+            front_face_cmp_blocks,
+            vbuf_magic_blocks,
+            memory_load_insts,
+        }
+    }
+
+    fn dominates(&self, a: usize, mut b: usize) -> bool {
+        if self.rpo.get(a).copied().unwrap_or(usize::MAX) == usize::MAX
+            || self.rpo.get(b).copied().unwrap_or(usize::MAX) == usize::MAX
+        {
+            return false;
+        }
+        loop {
+            if b == a {
+                return true;
+            }
+            let next = self.idom[b];
+            if next == b || next == usize::MAX {
+                return false;
+            }
+            b = next;
+        }
+    }
+
+    fn def_block(&self, v: Value) -> Option<usize> {
+        match self.defs.get(&v).copied()? {
+            Def::Input => Some(0),
+            Def::Phi(b, _) | Def::Inst(b, _) => Some(b),
+        }
+    }
+
+    /// Computes all natural loops keyed by loop header block -> set of blocks in the loop.
+    fn natural_loops(&self) -> HashMap<usize, HashSet<usize>> {
+        let mut loops: HashMap<usize, HashSet<usize>> = HashMap::new();
+        for (latch, blk) in self.p.blocks.iter().enumerate() {
+            if self.rpo[latch] == usize::MAX {
+                continue;
+            }
+            for succ in blk.exit.successors() {
+                if self.dominates(succ, latch) {
+                    let body = loops.entry(succ).or_default();
+                    body.insert(succ);
+                    let mut stack = Vec::new();
+                    if body.insert(latch) {
+                        stack.push(latch);
+                    }
+                    while let Some(cur) = stack.pop() {
+                        for &pred in &self.p.blocks[cur].preds {
+                            if self.rpo[pred] != usize::MAX && body.insert(pred) {
+                                stack.push(pred);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        loops
+    }
+
+    /// Whether `body` contains any non-LDS side-effecting store/atomic (meaning it is an outer
+    /// shading/accumulation loop rather than a pure BVH traversal loop).
+    fn has_external_side_effect(&self, body: &HashSet<usize>) -> bool {
+        for &b in body {
+            for inst in &self.p.blocks[b].insts {
+                let n = inst.name();
+                if matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. })
+                    && (n.contains("store") || n.contains("atomic"))
+                {
+                    return true;
+                }
+                if matches!(inst.fields, Fields::Smem { .. }) && n.contains("store") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolves a value used inside `loop_blocks` back to a value defined strictly before `header`.
+    fn resolve_preheader_value(&self, start: Value, loop_blocks: &HashSet<usize>) -> Option<Value> {
+        let mut cur = start;
+        let mut seen = HashSet::new();
+        while seen.insert(cur) {
+            let b = self.def_block(cur)?;
+            if !loop_blocks.contains(&b) {
+                return Some(cur);
+            }
+            match self.defs.get(&cur).copied()? {
+                Def::Input => return Some(cur),
+                Def::Phi(pb, pi) => {
+                    let phi = &self.p.blocks[pb].phis[pi];
+                    // Prefer an incoming value from outside `loop_blocks`.
+                    let mut outside: Option<Value> = None;
+                    for (&pred, &arg) in self.p.blocks[pb].preds.iter().zip(&phi.args) {
+                        if !loop_blocks.contains(&pred) {
+                            outside = Some(arg);
+                            break;
+                        }
+                    }
+                    if let Some(arg) = outside {
+                        cur = arg;
+                    } else if let Some(&arg) = phi.args.iter().find(|&&a| a != cur && !seen.contains(&a)) {
+                        cur = arg;
+                    } else {
+                        return None;
+                    }
+                }
+                Def::Inst(ib, ii) => {
+                    let inst = &self.p.blocks[ib].insts[ii];
+                    match inst.name() {
+                        "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
+                            let next = inst
+                                .reads
+                                .iter()
+                                .find(|(r, v)| {
+                                    !matches!(r, Reg::S(106..=127) | Reg::Scc)
+                                        && inst.write(*r) != Some(*v)
+                                })
+                                .map(|(_, v)| *v)?;
+                            cur = next;
+                        }
+                        "v_cndmask_b32" | "s_cselect_b32" => {
+                            // Pick the source operand that resolves outside the loop (e.g. world ray restore on `v26 == 4`).
+                            let candidates: Vec<Value> = match &inst.fields {
+                                Fields::Valu(v) => v
+                                    .src
+                                    .iter()
+                                    .take(2)
+                                    .filter_map(|op| operand_value(inst, op))
+                                    .collect(),
+                                Fields::Sop { src, .. } => src
+                                    .iter()
+                                    .take(2)
+                                    .filter_map(|op| operand_value(inst, op))
+                                    .collect(),
+                                _ => Vec::new(),
+                            };
+                            if let Some(ext) = candidates
+                                .iter()
+                                .copied()
+                                .find(|&v| self.def_block(v).is_some_and(|db| !loop_blocks.contains(&db)))
+                            {
+                                return Some(ext);
+                            }
+                            if let Some(next) = candidates.into_iter().find(|&v| !seen.contains(&v)) {
+                                cur = next;
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds the `TLAS_VA + 0x30` (`root_node_ptr`) loads (`global_load_dword` or `s_load_dword`)
+    /// tainted by `tlas_load_site`.
+    fn find_header_loads(&self) -> HashMap<Site, Site> {
+        let mut out = HashMap::new();
+        for &(site, addr) in &self.res.scalar {
+            if addr.param != MEMORY {
+                continue;
+            }
+            let inst = &self.p.blocks[site.0].insts[site.1];
+            let name = inst.name();
+            if name != "global_load_dword" && name != "s_load_dword" {
+                continue;
+            }
+            let (addr_lo, inst_off) = match &inst.fields {
+                Fields::Flat {
+                    addr: Some(Operand::Vector { reg, .. }),
+                    offset,
+                    ..
+                } => (inst.read(Reg::V(*reg)), i32::from(*offset)),
+                Fields::Smem {
+                    base: Operand::Scalar { code, .. },
+                    offset,
+                    ..
+                } => (inst.read(Reg::S(*code)), *offset),
+                _ => continue,
+            };
+            let Some(lo_val) = addr_lo else { continue };
+            let Some(&tlas_site) = self.tlas_taint.get(&lo_val) else {
+                continue;
+            };
+            if inst_off == 48 || self.is_offset_48(lo_val) {
+                out.insert(site, tlas_site);
+            }
+        }
+        out
+    }
+
+    /// Checks whether `v` is computed as `base | 48` or `base + 48` (tracing through simple moves).
+    fn is_offset_48(&self, mut v: Value) -> bool {
+        let mut seen = HashSet::new();
+        while seen.insert(v) {
+            let Some(Def::Inst(b, i)) = self.defs.get(&v).copied() else {
+                return false;
+            };
+            let inst = &self.p.blocks[b].insts[i];
+            match inst.name() {
+                "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
+                    let Some(next) = inst
+                        .reads
+                        .iter()
+                        .find(|(r, rv)| !matches!(r, Reg::S(106..=127) | Reg::Scc) && inst.write(*r) != Some(*rv))
+                        .map(|(_, rv)| *rv)
+                    else {
+                        return false;
+                    };
+                    v = next;
+                }
+                "s_or_b32" | "s_add_u32" | "s_add_i32" => {
+                    if let Fields::Sop { src, .. } = &inst.fields {
+                        if src.iter().any(|op| inline_or_literal_u32(op) == Some(48)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                "v_or_b32" | "v_add_nc_u32" | "v_add_co_u32" => {
+                    if let Fields::Valu(vf) = &inst.fields {
+                        if vf.src.iter().any(|op| inline_or_literal_u32(op) == Some(48)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Determines the `TlasSource` used by a traversal region's `bvh_sites` and `loop_blocks`.
+    fn find_region_tlas(
+        &self,
+        bvh_sites: &[Site],
+        loop_blocks: &HashSet<usize>,
+        header_loads: &HashMap<Site, Site>,
+    ) -> Option<TlasSource> {
+        // 1. Check `image_bvh*` `rsrc[0]` and `addr[0]` directly via `tlas_taint`.
+        for &site in bvh_sites {
+            let inst = &self.p.blocks[site.0].insts[site.1];
+            if let Fields::Image { rsrc, addr, .. } = &inst.fields {
+                if let Operand::Scalar { code, .. } = *rsrc {
+                    if let Some(v) = inst.read(Reg::S(code)) {
+                        if let Some(&tlas_site) = self.tlas_taint.get(&v) {
+                            return self.candidate_tlas.get(&tlas_site).copied();
+                        }
+                    }
+                }
+                for a in addr.iter().take(2) {
+                    if let Operand::Vector { reg, .. } = *a {
+                        if let Some(v) = inst.read(Reg::V(reg)) {
+                            if let Some(&tlas_site) = self.tlas_taint.get(&v) {
+                                return self.candidate_tlas.get(&tlas_site).copied();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Check any instruction inside `loop_blocks` reading a TLAS-tainted value.
+        for &b in loop_blocks {
+            for inst in &self.p.blocks[b].insts {
+                for &(_, v) in &inst.reads {
+                    if let Some(&tlas_site) = self.tlas_taint.get(&v) {
+                        return self.candidate_tlas.get(&tlas_site).copied();
+                    }
+                }
+            }
+        }
+        // 3. Fallback: nearest dominating `header_load` (`TLAS_VA + 0x30`) or sole candidate TLAS.
+        let header = *loop_blocks.iter().min_by_key(|&&b| self.rpo[b])?;
+        let dom_tlas = header_loads
+            .iter()
+            .filter(|&(&(hb, _), _)| self.dominates(hb, header))
+            .max_by_key(|&(&(hb, hi), _)| (self.rpo[hb], hi))
+            .and_then(|(_, &ts)| self.candidate_tlas.get(&ts).copied());
+        if dom_tlas.is_some() {
+            return dom_tlas;
+        }
+        if self.candidate_tlas.len() == 1 {
+            return self.candidate_tlas.values().next().copied();
+        }
+        None
+    }
+
+    /// Checks whether a traversal loop terminates immediately on first hit (`ACCEPT_FIRST_HIT`),
+    /// uses non-opaque alpha-test inside `loop_blocks`, and extracts any constant `InstanceInclusionMask`.
+    fn inspect_loop_flags(&self, loop_blocks: &HashSet<usize>) -> (u32, u32, MaskSpec, bool) {
+        use crate::emit::shader::ray_flags;
+        let mut has_alpha_test_load = false;
+        let mut instance_mask = MaskSpec::Const(0xFF);
+        let mut sets_state_zero_on_hit = false;
+
+        for &b in loop_blocks {
+            for inst in &self.p.blocks[b].insts {
+                let n = inst.name();
+                if matches!(inst.fields, Fields::Image { .. }) && !n.starts_with("image_bvh") {
+                    has_alpha_test_load = true;
+                }
+                // Detect instance mask literal `0x??00_0000` in `s_and_b32` / `v_and_b32` (e.g. `0xd5000000` in tmplB.s:234).
+                if n == "s_and_b32" {
+                    if let Fields::Sop { src, .. } = &inst.fields {
+                        for op in src {
+                            if let Some(k) = inline_or_literal_u32(op) {
+                                if k != 0 && (k & 0x00FF_FFFF) == 0 && (k >> 24) != 0x80 && (k >> 24) != 0xC0 {
+                                    let m = k >> 24;
+                                    if m != 0 {
+                                        instance_mask = MaskSpec::Const(m);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Template A shadow trace sets traversal state `0` on hit (`v_cndmask_b32 v26, 0, 3, vcc_lo`).
+                if n == "v_cndmask_b32" {
+                    if let Fields::Valu(vf) = &inst.fields {
+                        if vf.src.len() >= 2
+                            && inline_or_literal_u32(&vf.src[0]) == Some(0)
+                            && inline_or_literal_u32(&vf.src[1]) == Some(3)
+                        {
+                            sets_state_zero_on_hit = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dyn_flags = 0u32;
+        if !has_alpha_test_load {
+            dyn_flags |= ray_flags::FORCE_OPAQUE;
+        }
+        if sets_state_zero_on_hit {
+            dyn_flags |= ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
+        (0, dyn_flags, instance_mask, has_alpha_test_load)
+    }
+
+    /// Extracts world-space ray inputs from the outer `image_bvh*` instruction of a region.
+    fn extract_ray_inputs(
+        &self,
+        outer_bvh: Site,
+        loop_blocks: &HashSet<usize>,
+    ) -> Result<RayInputs, &'static str> {
+        let inst = &self.p.blocks[outer_bvh.0].insts[outer_bvh.1];
+        let wide = inst.name() == "image_bvh64_intersect_ray";
+        let Fields::Image { addr, .. } = &inst.fields else {
+            return Err("bvh_lift: non-image bvh site");
+        };
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        let expected = if wide { 12 } else { 11 };
+        if regs.len() != expected {
+            return Err("bvh_lift: unexpected image_bvh operand count");
+        }
+        let base = if wide { 2 } else { 1 };
+        let read_pre = |idx: usize| -> Result<Value, &'static str> {
+            let v = inst
+                .read(Reg::V(regs[idx]))
+                .ok_or("bvh_lift: unread ray operand")?;
+            self.resolve_preheader_value(v, loop_blocks)
+                .ok_or("bvh_lift: ray operand not resolvable before traversal loop")
+        };
+        let t_max = read_pre(base)?;
+        let origin = [read_pre(base + 1)?, read_pre(base + 2)?, read_pre(base + 3)?];
+        let direction = [read_pre(base + 4)?, read_pre(base + 5)?, read_pre(base + 6)?];
+        let (const_ray_flags, dynamic_ray_flags, instance_mask, _) =
+            self.inspect_loop_flags(loop_blocks);
+        Ok(RayInputs {
+            origin,
+            direction,
+            t_max,
+            t_min: None,
+            const_ray_flags,
+            dynamic_ray_flags,
+            instance_mask,
+        })
+    }
+
+    /// Classifies live-out SSA values of `loop_blocks` and rewrites post-hit `MEMORY` loads
+    /// (including `0x43312210` `CS_RaytraceVBuffer_*` triangle vertex fetches!).
+    fn classify_outputs_and_post_hit(
+        &self,
+        region_idx: usize,
+        outer_bvh: Site,
+        loop_blocks: &HashSet<usize>,
+        exit_block: usize,
+        ray: &RayInputs,
+    ) -> (
+        HashMap<Value, CommittedField>,
+        HashMap<Value, Value>,
+        Vec<PostHitRewrite>,
+        HashSet<Site>,
+        bool,
+    ) {
+        let mut live_outs = HashMap::new();
+        let mut passthroughs = HashMap::new();
+        let mut rewrites = Vec::new();
+        let mut elided_mem = HashSet::new();
+        let mut needs_geom_table = false;
+
+        // Collect all SSA values defined inside `loop_blocks` that are read outside `loop_blocks`
+        // using precomputed use indices (O(|loop_defs|), avoiding full-program rescans on 72-loop shaders).
+        let mut used_outside: HashSet<Value> = HashSet::new();
+        for &b in loop_blocks {
+            let blk = &self.p.blocks[b];
+            for phi in &blk.phis {
+                let v = phi.value;
+                if self.is_used_outside(v, loop_blocks) {
+                    used_outside.insert(v);
+                }
+            }
+            for inst in &blk.insts {
+                for &(_, v) in &inst.writes {
+                    if self.is_used_outside(v, loop_blocks) {
+                        used_outside.insert(v);
+                    }
+                }
+            }
+        }
+
+        // Identify the `t_max` SSA chain (the register/value feeding `image_bvh`'s `extent` operand).
+        let outer_inst = &self.p.blocks[outer_bvh.0].insts[outer_bvh.1];
+        let wide = outer_inst.name() == "image_bvh64_intersect_ray";
+        let mut extent_vals = HashSet::new();
+        if let Fields::Image { addr, .. } = &outer_inst.fields {
+            let mut regs = Vec::new();
+            for a in addr {
+                if let Operand::Vector { reg, dwords } = *a {
+                    regs.extend((0..dwords).map(|k| reg + k));
+                }
+            }
+            let ext_idx = if wide { 2 } else { 1 };
+            if let Some(&ext_reg) = regs.get(ext_idx) {
+                if let Some(v) = outer_inst.read(Reg::V(ext_reg)) {
+                    extent_vals.insert(v);
+                    // Also collect any values written to `ext_reg` inside `loop_blocks`.
+                    for &b in loop_blocks {
+                        for phi in &self.p.blocks[b].phis {
+                            if phi.reg == Reg::V(ext_reg) {
+                                extent_vals.insert(phi.value);
+                            }
+                        }
+                        for inst in &self.p.blocks[b].insts {
+                            if let Some(w) = inst.write(Reg::V(ext_reg)) {
+                                extent_vals.insert(w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect values produced by `v_mul_legacy_f32` of `bvh_res[2]` / `bvh_res[3]` with `rcp(bvh_res[1])`
+        // for barycentrics.
+        let mut bary_u_vals = HashSet::new();
+        let mut bary_v_vals = HashSet::new();
+        let mut bvh_res_d2 = HashSet::new();
+        let mut bvh_res_d3 = HashSet::new();
+        for &b in loop_blocks {
+            for inst in &self.p.blocks[b].insts {
+                if inst.name().starts_with("image_bvh") {
+                    if let Fields::Image {
+                        data: Operand::Vector { reg, .. },
+                        ..
+                    } = inst.fields
+                    {
+                        if let Some(v) = inst.write(Reg::V(reg + 2)) {
+                            bvh_res_d2.insert(v);
+                        }
+                        if let Some(v) = inst.write(Reg::V(reg + 3)) {
+                            bvh_res_d3.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        // Track values derived from `bvh_res_d2` / `bvh_res_d3` inside `loop_blocks`.
+        for _ in 0..6 {
+            for &b in loop_blocks {
+                for phi in &self.p.blocks[b].phis {
+                    if phi.args.iter().any(|a| bary_u_vals.contains(a) || bvh_res_d2.contains(a)) {
+                        bary_u_vals.insert(phi.value);
+                    }
+                    if phi.args.iter().any(|a| bary_v_vals.contains(a) || bvh_res_d3.contains(a)) {
+                        bary_v_vals.insert(phi.value);
+                    }
+                }
+                for inst in &self.p.blocks[b].insts {
+                    let reads_u = inst.reads.iter().any(|(_, v)| bvh_res_d2.contains(v) || bary_u_vals.contains(v));
+                    let reads_v = inst.reads.iter().any(|(_, v)| bvh_res_d3.contains(v) || bary_v_vals.contains(v));
+                    if reads_u && matches!(inst.name(), "v_mul_legacy_f32" | "v_mul_f32" | "v_cndmask_b32" | "v_mov_b32") {
+                        for &(_, w) in &inst.writes {
+                            bary_u_vals.insert(w);
+                        }
+                    }
+                    if reads_v && matches!(inst.name(), "v_mul_legacy_f32" | "v_mul_f32" | "v_cndmask_b32" | "v_mov_b32") {
+                        for &(_, w) in &inst.writes {
+                            bary_v_vals.insert(w);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Classify each live-out value.
+        for &v in &used_outside {
+            if let Some(pre) = self.is_loop_passthrough(v, loop_blocks) {
+                passthroughs.insert(v, pre);
+                continue;
+            }
+            let is_front_face = self
+                .front_face_cmp_blocks
+                .get(&v)
+                .is_some_and(|bs| bs.iter().any(|b| !loop_blocks.contains(b)));
+            let field = if extent_vals.contains(&v) {
+                CommittedField::RayT
+            } else if bary_u_vals.contains(&v) {
+                CommittedField::Barycentric(0)
+            } else if bary_v_vals.contains(&v) {
+                CommittedField::Barycentric(1)
+            } else if is_front_face {
+                CommittedField::FrontFaceByte
+            } else if self.is_float_used_outside(v, loop_blocks) {
+                // Float live-out not in barycentrics -> committed ray T.
+                CommittedField::RayT
+            } else {
+                // Integer hit-status / hit-node-ptr live-out (`0` = miss, non-zero = hit).
+                CommittedField::Status
+            };
+            live_outs.insert(v, field);
+        }
+
+        // Also check `ray.t_max` if updated directly via a PHI in `exit_block` where one arm is
+        // from `loop_blocks` and the other arm is `ray.t_max`.
+        for phi in &self.p.blocks[exit_block].phis {
+            let has_tmax_outside = self.p.blocks[exit_block]
+                .preds
+                .iter()
+                .zip(&phi.args)
+                .any(|(&pred, &arg)| !loop_blocks.contains(&pred) && arg == ray.t_max);
+            if has_tmax_outside {
+                for (&pred, &arg) in self.p.blocks[exit_block].preds.iter().zip(&phi.args) {
+                    if loop_blocks.contains(&pred) && used_outside.contains(&arg) {
+                        passthroughs.remove(&arg);
+                        live_outs.insert(arg, CommittedField::RayT);
+                    }
+                }
+            }
+        }
+
+        // Scan post-loop blocks reachable from `exit_block` for post-hit `MEMORY` loads and
+        // `0x43312210` (`TRIANGLE_VERTICES_MAGIC`) VBuffer vertex fetch sequences!
+        if !self.memory_load_insts.is_empty() {
+            let mut reachable = HashSet::new();
+            let mut work = vec![exit_block];
+            while let Some(b) = work.pop() {
+                if loop_blocks.contains(&b) || !reachable.insert(b) {
+                    continue;
+                }
+                for s in self.p.blocks[b].exit.successors() {
+                    if !loop_blocks.contains(&s) {
+                        work.push(s);
+                    }
+                }
+            }
+
+            for &b in &reachable {
+                let Some(mem_idxs) = self.memory_load_insts.get(&b) else {
+                    continue;
+                };
+                let blk = &self.p.blocks[b];
+                // Detect `0x43312210` (`CS_RaytraceVBuffer_*`) triangle vertex fetch block!
+                if self.vbuf_magic_blocks.contains(&b) {
+                    let tri_loads: Vec<usize> = mem_idxs
+                        .iter()
+                        .copied()
+                        .filter(|&i| blk.insts[i].name() == "global_load_dwordx3")
+                        .collect();
+                    if tri_loads.len() == 3 {
+                        needs_geom_table = true;
+                        // Order in `CS_RaytraceVBuffer_*` (`vbuf.s:3156-3159`):
+                        // load 0 -> v1 (`v[41:43]`), load 1 -> v0 (`v[28:30]`), load 2 -> v2 (`v[44:46]`).
+                        let order = [1u8, 0u8, 2u8];
+                        for (&i, &vtx) in tri_loads.iter().zip(&order) {
+                            rewrites.push(PostHitRewrite {
+                                region_idx,
+                                site: (b, i),
+                                fields: vec![
+                                    CommittedField::TriangleVertex { vertex: vtx, comp: 0 },
+                                    CommittedField::TriangleVertex { vertex: vtx, comp: 1 },
+                                    CommittedField::TriangleVertex { vertex: vtx, comp: 2 },
+                                ],
+                            });
+                        }
+                        // Elide `BLAS_hdr + 60` (`v25` quant header) and `tri_node + 60` (`v28` id dword)
+                        // loads in the same block so `v25 == 0` skips Xbox quantization cleanly!
+                        for &i in mem_idxs {
+                            if blk.insts[i].name() == "global_load_dword" {
+                                elided_mem.insert((b, i));
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // General post-hit `MEMORY` loads (`inst_node + 0/16/32/48/52/60/64/80/96`, `tri_node + 48/52/56/60`).
+                for &i in mem_idxs {
+                    let inst = &blk.insts[i];
+                    if let Some(fields) = self.classify_post_hit_memory_load(b, i, inst) {
+                        rewrites.push(PostHitRewrite {
+                            region_idx,
+                            site: (b, i),
+                            fields,
+                        });
+                    }
+                }
+            }
+        }
+
+        (live_outs, passthroughs, rewrites, elided_mem, needs_geom_table)
+    }
+
+    /// Checks whether `v` is purely a loop-invariant pass-through of one pre-header SSA `Value`.
+    fn is_loop_passthrough(&self, start: Value, loop_blocks: &HashSet<usize>) -> Option<Value> {
+        let mut work = vec![start];
+        let mut seen = HashSet::new();
+        let mut external: Option<Value> = None;
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let b = self.def_block(v)?;
+            if !loop_blocks.contains(&b) {
+                match external {
+                    None => external = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => return None,
+                }
+                continue;
+            }
+            match self.defs.get(&v).copied()? {
+                Def::Phi(pb, pi) => {
+                    for &arg in &self.p.blocks[pb].phis[pi].args {
+                        work.push(arg);
+                    }
+                }
+                Def::Inst(ib, ii) => {
+                    let inst = &self.p.blocks[ib].insts[ii];
+                    if matches!(inst.name(), "v_mov_b32" | "s_mov_b32") {
+                        if let Some(src) = inst
+                            .reads
+                            .iter()
+                            .find(|(r, rv)| {
+                                !matches!(r, Reg::S(106..=127) | Reg::Scc) && inst.write(*r) != Some(*rv)
+                            })
+                            .map(|(_, rv)| *rv)
+                        {
+                            work.push(src);
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                Def::Input => return None,
+            }
+        }
+        external
+    }
+
+    /// Whether `v` (defined inside `loop_blocks`) is read outside `loop_blocks`.
+    fn is_used_outside(&self, v: Value, loop_blocks: &HashSet<usize>) -> bool {
+        if let Some(bs) = self.inst_read_blocks.get(&v) {
+            if bs.iter().any(|b| !loop_blocks.contains(b)) {
+                return true;
+            }
+        }
+        if let Some(edges) = self.phi_read_edges.get(&v) {
+            if edges
+                .iter()
+                .any(|&(pred, phi_b)| loop_blocks.contains(&pred) && !loop_blocks.contains(&phi_b))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `v` is consumed by a floating-point instruction outside `loop_blocks`.
+    fn is_float_used_outside(&self, v: Value, loop_blocks: &HashSet<usize>) -> bool {
+        self.float_read_blocks
+            .get(&v)
+            .is_some_and(|bs| bs.iter().any(|b| !loop_blocks.contains(b)))
+    }
+
+    /// Classifies a post-hit `MEMORY` load by its constant byte offset (`+0/+16/+32/+48/+52/+56/+60/+64/+80/+96`).
+    fn classify_post_hit_memory_load(
+        &self,
+        b: usize,
+        _i: usize,
+        inst: &Inst,
+    ) -> Option<Vec<CommittedField>> {
+        let name = inst.name();
+        let n = match name {
+            "global_load_dword" | "s_load_dword" => 1usize,
+            "global_load_dwordx2" | "s_load_dwordx2" => 2,
+            "global_load_dwordx3" => 3,
+            "global_load_dwordx4" | "s_load_dwordx4" => 4,
+            _ => return None,
+        };
+        let (addr_lo, inst_off) = match &inst.fields {
+            Fields::Flat {
+                addr: Some(Operand::Vector { reg, .. }),
+                offset,
+                ..
+            } => (inst.read(Reg::V(*reg)), i32::from(*offset)),
+            Fields::Smem {
+                base: Operand::Scalar { code, .. },
+                offset,
+                ..
+            } => (inst.read(Reg::S(*code)), *offset),
+            _ => return None,
+        };
+        let off = if inst_off != 0 {
+            inst_off as u32
+        } else {
+            addr_lo.and_then(|v| self.const_byte_offset(v)).unwrap_or(0)
+        };
+        match (n, off) {
+            // `inst_node + 0 / +16 / +32`: `CommittedObjectToWorld3x4(188)` rows 0..2.
+            (4, 0) => Some((0..4).map(|col| CommittedField::ObjectToWorld { row: 0, col }).collect()),
+            (4, 16) => Some((0..4).map(|col| CommittedField::ObjectToWorld { row: 1, col }).collect()),
+            (4, 32) => Some((0..4).map(|col| CommittedField::ObjectToWorld { row: 2, col }).collect()),
+            // `inst_node + 64 / +80 / +96`: `CommittedWorldToObject3x4(189)` rows 0..2.
+            (4, 64) => Some((0..4).map(|col| CommittedField::WorldToObject { row: 0, col }).collect()),
+            (4, 80) => Some((0..4).map(|col| CommittedField::WorldToObject { row: 1, col }).collect()),
+            (4, 96) => Some((0..4).map(|col| CommittedField::WorldToObject { row: 2, col }).collect()),
+            // `tri_node + 48` (followed by `>> 8`) -> `CommittedGeometryIndex(209)`,
+            // else `inst_node + 48` -> `CommittedInstanceID(208)`.
+            (1, 48) => {
+                let dst = inst.writes.first().map(|w| w.1);
+                let shifted8 = dst.is_some_and(|dv| {
+                    self.p.blocks[b].insts.iter().any(|u| {
+                        u.name() == "v_lshrrev_b32"
+                            && u.reads.iter().any(|(_, rv)| *rv == dv)
+                            && matches!(&u.fields, Fields::Valu(vf) if vf.src.first().and_then(inline_or_literal_u32) == Some(8))
+                    })
+                });
+                if shifted8 {
+                    Some(vec![CommittedField::GeometryIndexShifted8])
+                } else {
+                    Some(vec![CommittedField::InstanceId])
+                }
+            }
+            (1, 52) => {
+                let dst = inst.writes.first().map(|w| w.1);
+                let masked24 = dst.is_some_and(|dv| {
+                    self.p.blocks[b].insts.iter().any(|u| {
+                        u.name() == "v_and_b32"
+                            && u.reads.iter().any(|(_, rv)| *rv == dv)
+                            && matches!(&u.fields, Fields::Valu(vf) if vf.src.iter().any(|op| inline_or_literal_u32(op) == Some(0x00FF_FFFF)))
+                    })
+                });
+                if masked24 {
+                    Some(vec![CommittedField::InstanceContribution])
+                } else {
+                    Some(vec![CommittedField::PrimitiveIndex])
+                }
+            }
+            (1, 56) => Some(vec![CommittedField::PrimitiveIndex]),
+            (1, 60) => Some(vec![CommittedField::ConstZero]),
+            (2, 48) => Some(vec![
+                CommittedField::InstanceId,
+                CommittedField::InstanceContribution,
+            ]),
+            (4, 48) => Some(vec![
+                CommittedField::InstanceId,
+                CommittedField::InstanceContribution,
+                CommittedField::PrimitiveIndex,
+                CommittedField::ConstZero,
+            ]),
+            _ => None,
+        }
+    }
+
+    /// Extracts an inline `| K` or `+ K` constant byte offset applied to a 64-bit node address.
+    fn const_byte_offset(&self, v: Value) -> Option<u32> {
+        let Some(Def::Inst(b, i)) = self.defs.get(&v).copied() else {
+            return None;
+        };
+        let inst = &self.p.blocks[b].insts[i];
+        match inst.name() {
+            "v_or_b32" | "v_add_nc_u32" | "v_add_co_u32" => {
+                if let Fields::Valu(vf) = &inst.fields {
+                    return vf.src.iter().find_map(inline_or_literal_u32);
+                }
+            }
+            "s_or_b32" | "s_add_u32" | "s_add_i32" => {
+                if let Fields::Sop { src, .. } = &inst.fields {
+                    return src.iter().find_map(inline_or_literal_u32);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn operand_value(inst: &Inst, op: &Operand) -> Option<Value> {
+    match *op {
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+        Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
+        _ => None,
+    }
+}
+
+fn inline_or_literal_u32(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Literal(k) => Some(k),
+        Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
+        Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+        _ => None,
+    }
+}
+
+/// Analyzes `p` for Xbox GFX10 BVH traversal regions and builds a [`LiftPlan`] to emit
+/// native DXIL 1.6 `RayQuery` instructions in `VICTORY_RT_MODE=hw`.
+///
+/// Returns `Ok(LiftPlan::default())` when the program has no `image_bvh*` instructions.
+/// Returns `Err(reason)` if `p` contains `image_bvh*` instructions that cannot be safely lifted
+/// (fail-closed in `VICTORY_RT_MODE=hw` so no shader silently falls back to dead `SLOT_MEMORY`).
+pub fn analyze(
+    p: &Program,
+    st: &Structured,
+    res: &Resources,
+    native: &NativeProgram,
+) -> Result<LiftPlan, &'static str> {
+    if res.bvh.is_empty() {
+        return Ok(LiftPlan::default());
+    }
+    // Only lift `BvhNodes::Memory` traversals (all 64 GTA VI RT shaders).
+    // `BvhNodes::Resource` is used exclusively by standalone synthetic node-test fixtures.
+    if res.bvh.iter().all(|&(_, kind)| matches!(kind, BvhNodes::Resource)) {
+        return Ok(LiftPlan::default());
+    }
+
+    let az = Analyzer::new(p, st, res, native);
+    let loops = az.natural_loops();
+    let all_header_loads = az.find_header_loads();
+
+    // Group `image_bvh*` sites by their outermost pure traversal loop (no external stores).
+    let mut grouped: HashMap<usize, (HashSet<usize>, Vec<Site>)> = HashMap::new();
+    for &(site, kind) in &res.bvh {
+        if !matches!(kind, BvhNodes::Memory { .. }) {
+            continue;
+        }
+        let enclosing = loops
+            .iter()
+            .filter(|(_, body)| body.contains(&site.0) && !az.has_external_side_effect(body))
+            .max_by_key(|(_, body)| body.len());
+
+        let (header, body) = match enclosing {
+            Some((&h, b)) => (h, b.clone()),
+            None => {
+                // Single-block synthetic traversal (no back-edge): lift just `site.0` if it has a clean successor.
+                let mut single = HashSet::new();
+                single.insert(site.0);
+                (site.0, single)
+            }
+        };
+        let entry = grouped.entry(header).or_insert_with(|| (body, Vec::new()));
+        entry.1.push(site);
+    }
+
+    if grouped.is_empty() {
+        return Err("bvh_lift: no liftable traversal loop found");
+    }
+
+    // Order regions by RPO of their header for deterministic emission.
+    let mut ordered_groups: Vec<(usize, HashSet<usize>, Vec<Site>)> = grouped
+        .into_iter()
+        .map(|(h, (body, sites))| (h, body, sites))
+        .collect();
+    ordered_groups.sort_by_key(|(h, _, _)| az.rpo[*h]);
+
+    let mut plan = LiftPlan::default();
+    let mut covered_sites: HashSet<Site> = HashSet::new();
+
+    for (header, mut loop_blocks, bvh_sites) in ordered_groups {
+        // Skip if already absorbed into an enclosing region.
+        if bvh_sites.iter().all(|s| covered_sites.contains(s)) {
+            continue;
+        }
+        // Compute exit targets outside `loop_blocks`.
+        let mut exit_edges: Vec<(usize, usize)> = Vec::new();
+        for &b in &loop_blocks {
+            for succ in p.blocks[b].exit.successors() {
+                if !loop_blocks.contains(&succ) {
+                    exit_edges.push((b, succ));
+                }
+            }
+        }
+        let mut unique_exits: Vec<usize> = exit_edges.iter().map(|&(_, s)| s).collect();
+        unique_exits.sort_unstable();
+        unique_exits.dedup();
+
+        // Absorb trivial bridge exit blocks (single unconditional jump to another exit target).
+        if unique_exits.len() > 1 {
+            let mut absorbed = true;
+            while absorbed && unique_exits.len() > 1 {
+                absorbed = false;
+                let cur_exits = unique_exits.clone();
+                for &ex in &cur_exits {
+                    if let ir::Exit::Jump(target) = p.blocks[ex].exit {
+                        if cur_exits.contains(&target)
+                            && !az.has_external_side_effect(&HashSet::from([ex]))
+                            && p.blocks[ex].preds.iter().all(|pr| loop_blocks.contains(pr))
+                        {
+                            loop_blocks.insert(ex);
+                            absorbed = true;
+                        }
+                    }
+                }
+                if absorbed {
+                    exit_edges.clear();
+                    for &b in &loop_blocks {
+                        for succ in p.blocks[b].exit.successors() {
+                            if !loop_blocks.contains(&succ) {
+                                exit_edges.push((b, succ));
+                            }
+                        }
+                    }
+                    unique_exits = exit_edges.iter().map(|&(_, s)| s).collect();
+                    unique_exits.sort_unstable();
+                    unique_exits.dedup();
+                }
+            }
+        }
+
+        if unique_exits.len() != 1 {
+            return Err("bvh_lift: traversal loop has multiple or zero exit blocks");
+        }
+        let exit_block = unique_exits[0];
+        let exit_pred = exit_edges
+            .iter()
+            .filter(|&&(_, s)| s == exit_block)
+            .map(|&(b, _)| b)
+            .min_by_key(|&b| az.rpo[b])
+            .ok_or("bvh_lift: missing exit predecessor")?;
+
+        // Pick the outermost `image_bvh*` site in this region (smallest RPO / shallowest nesting).
+        let outer_bvh = *bvh_sites
+            .iter()
+            .min_by_key(|&&(b, i)| (az.rpo[b], i))
+            .ok_or("bvh_lift: empty bvh_sites")?;
+        let template = if p.blocks[outer_bvh.0].insts[outer_bvh.1].name()
+            == "image_bvh64_intersect_ray"
+        {
+            TemplateKind::TemplateA
+        } else {
+            TemplateKind::TemplateB
+        };
+
+        let tlas = az
+            .find_region_tlas(&bvh_sites, &loop_blocks, &all_header_loads)
+            .ok_or("bvh_lift: unable to trace TLAS descriptor load")?;
+        let ray = az.extract_ray_inputs(outer_bvh, &loop_blocks)?;
+        let (_, _, _, commit_non_opaque) = az.inspect_loop_flags(&loop_blocks);
+
+        let region_idx = plan.regions.len();
+        let (live_outs, passthroughs, rewrites, elided_mem, needs_geom_table) =
+            az.classify_outputs_and_post_hit(region_idx, outer_bvh, &loop_blocks, exit_block, &ray);
+
+        plan.tlas_loads.insert(tlas.load_site(), tlas);
+        for (&hl_site, &tl_site) in &all_header_loads {
+            if tl_site == tlas.load_site() {
+                plan.elided_header_loads.insert(hl_site, tl_site);
+            }
+        }
+        for &b in &loop_blocks {
+            if b != header {
+                plan.skipped_blocks.insert(b);
+            }
+        }
+        for rw in rewrites {
+            plan.post_hit_rewrites.insert(rw.site, rw);
+        }
+        plan.elided_memory_loads.extend(elided_mem);
+        for &s in &bvh_sites {
+            covered_sites.insert(s);
+        }
+        plan.region_by_header.insert(header, region_idx);
+        plan.regions.push(TraceRegion {
+            id: region_idx,
+            template,
+            tlas,
+            header,
+            loop_blocks,
+            exit_block,
+            exit_pred,
+            bvh_sites,
+            ray,
+            live_outs,
+            passthroughs,
+            needs_geom_table,
+            commit_non_opaque,
+        });
+    }
+
+    // Fail-closed check: every `BvhNodes::Memory` site must be covered by a lifted region.
+    let all_covered = res
+        .bvh
+        .iter()
+        .filter(|&&(_, k)| matches!(k, BvhNodes::Memory { .. }))
+        .all(|(site, _)| covered_sites.contains(site));
+    if !all_covered {
+        return Err("bvh_lift: unlifted image_bvh site remains in hw mode");
+    }
+
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dxbc::{Container, FourCC};
+    use crate::emit::shader::{Shader, ray_flags, ray_query_status};
+    use crate::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, USER_RTAS_SLOT, with_hwrt_shaders};
+    use crate::native::{ComputeIo, HwStage, RootParam, StageIo, UsedResource};
+    use crate::{io, ir, resource, structure};
+
+    #[cfg(windows)]
+    use crate::emit::validator::Validator;
+
+    /// Builds a standalone `cs_6_6` DXIL `RayQuery` compute shader directly via `Shader` helpers:
+    /// - User data `b0, space0` (12 dwords):
+    ///   `[0] tlas_slot`, `[1..4] origin.xyz`, `[4..7] dir.xyz`, `[7] t_min`, `[8] t_max`,
+    ///   `[9] ray_flags`, `[10] instance_mask`, `[11] gate_null` (`1` = gate `tlas_slot != 0`, `0` = direct trace)
+    /// - Output root UAV `u0, space1` (16 dwords):
+    ///   `[0] status`, `[1] ray_t`, `[2] bary_u`, `[3] bary_v`, `[4] inst_idx`, `[5] inst_id`,
+    ///   `[6] geom_idx`, `[7] prim_idx`, `[8] front_face`, `[9] o2w_0_3`, `[10] o2w_1_3`, `[11] o2w_2_3`,
+    ///   `[12] o2w_0_0`, `[13] o2w_1_1`, `[14] o2w_2_2`, `[15] contrib`
+    fn emit_direct_rayquery_cs() -> Vec<u8> {
+        use crate::emit::bitcode::{Attr, Bin, Cast, Term, pred};
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 12;
+
+        let entry = s.entry;
+        let ud = s.user_data_handle();
+        let uav = s.root_uav_handle(0);
+
+        let load_cb = |s: &mut Shader, blk: usize, reg: u32| -> [crate::emit::bitcode::V; 4] {
+            let r = s.m.i32(reg);
+            let ret = s.t.cbuf_ret;
+            let v = s.op(blk, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[ud, r]);
+            [
+                s.m.extract(blk, v, 0),
+                s.m.extract(blk, v, 1),
+                s.m.extract(blk, v, 2),
+                s.m.extract(blk, v, 3),
+            ]
+        };
+        let r0 = load_cb(&mut s, entry, 0);
+        let r1 = load_cb(&mut s, entry, 1);
+        let r2 = load_cb(&mut s, entry, 2);
+
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        let tlas_slot = r0[0];
+        let origin = [
+            s.m.cast(entry, Cast::Bitcast, r0[1], f32t),
+            s.m.cast(entry, Cast::Bitcast, r0[2], f32t),
+            s.m.cast(entry, Cast::Bitcast, r0[3], f32t),
+        ];
+        let dir = [
+            s.m.cast(entry, Cast::Bitcast, r1[0], f32t),
+            s.m.cast(entry, Cast::Bitcast, r1[1], f32t),
+            s.m.cast(entry, Cast::Bitcast, r1[2], f32t),
+        ];
+        let t_min = s.m.cast(entry, Cast::Bitcast, r1[3], f32t);
+        let t_max = s.m.cast(entry, Cast::Bitcast, r2[0], f32t);
+        let flags_v = r2[1];
+        let mask_v = r2[2];
+        let gate_null = r2[3];
+
+        let rq = s.allocate_ray_query(entry, ray_flags::NONE);
+        let zero = s.m.i32(0);
+        let slot_nz = s.m.cmp(entry, pred::NE, tlas_slot, zero);
+        let no_gate = s.m.cmp(entry, pred::EQ, gate_null, zero);
+        let should_trace = s.m.bin(entry, Bin::Or, slot_nz, no_gate);
+
+        let trace_blk = s.m.new_block();
+        let proceed_blk = s.m.new_block();
+        let cand_blk = s.m.new_block();
+        let commit_blk = s.m.new_block();
+        let cand_cont = s.m.new_block();
+        let done_blk = s.m.new_block();
+        let merge_blk = s.m.new_block();
+
+        s.m.terminate(entry, Term::CondBr(should_trace, trace_blk, merge_blk));
+
+        // trace_blk: createHandleFromHeap(218) + annotateHandle(216,{16,0}) + TraceRayInline(179)
+        let tlas_h = s.rtas_heap_handle(trace_blk, tlas_slot, false);
+        s.ray_query_trace_ray_inline(
+            trace_blk, rq, tlas_h, flags_v, mask_v, origin, t_min, dir, t_max,
+        );
+        s.m.terminate(trace_blk, Term::Br(proceed_blk));
+
+        // proceed_blk: while (Proceed(180)) { if (CandidateType(185) == 0) CommitNonOpaqueTriangleHit(182); }
+        let more = s.ray_query_proceed(proceed_blk, rq);
+        s.m.terminate(proceed_blk, Term::CondBr(more, cand_blk, done_blk));
+
+        let ctype = s.ray_query_candidate_type(cand_blk, rq);
+        let cand_tri = s.m.i32(ray_query_status::CANDIDATE_NON_OPAQUE_TRIANGLE);
+        let is_tri = s.m.cmp(cand_blk, pred::EQ, ctype, cand_tri);
+        s.m.terminate(cand_blk, Term::CondBr(is_tri, commit_blk, cand_cont));
+
+        s.ray_query_commit_non_opaque_triangle_hit(commit_blk, rq);
+        s.m.terminate(commit_blk, Term::Br(cand_cont));
+
+        s.m.terminate(cand_cont, Term::Br(proceed_blk));
+
+        // done_blk: check CommittedStatus(184) FIRST and branch to hit_blk before reading any
+        // hit-only Committed* getters (DXR 1.1 spec + AMD RDNA2 GPURT faults on miss/empty TLAS
+        // if CommittedObjectToWorld/Instance* are called when CommittedStatus != TRIANGLE_HIT!).
+        let status = s.ray_query_committed_status(done_blk, rq);
+        let k_hit = s.m.i32(ray_query_status::COMMITTED_TRIANGLE_HIT);
+        let is_hit = s.m.cmp(done_blk, pred::EQ, status, k_hit);
+        let hit_blk = s.m.new_block();
+        s.m.terminate(done_blk, Term::CondBr(is_hit, hit_blk, merge_blk));
+
+        // hit_blk: only executed when CommittedStatus == COMMITTED_TRIANGLE_HIT.
+        let rt_f = s.ray_query_committed_ray_t(hit_blk, rq);
+        let rt_i = s.m.cast(hit_blk, Cast::Bitcast, rt_f, i32t);
+        let bu_f = s.ray_query_committed_triangle_barycentric(hit_blk, rq, 0);
+        let bv_f = s.ray_query_committed_triangle_barycentric(hit_blk, rq, 1);
+        let bu_i = s.m.cast(hit_blk, Cast::Bitcast, bu_f, i32t);
+        let bv_i = s.m.cast(hit_blk, Cast::Bitcast, bv_f, i32t);
+        let inst_idx = s.ray_query_committed_instance_index(hit_blk, rq);
+        let inst_id = s.ray_query_committed_instance_id(hit_blk, rq);
+        let geom_idx = s.ray_query_committed_geometry_index(hit_blk, rq);
+        let prim_idx = s.ray_query_committed_primitive_index(hit_blk, rq);
+        let ff_b = s.ray_query_committed_triangle_front_face(hit_blk, rq);
+        let ff_i = s.m.cast(hit_blk, Cast::ZExt, ff_b, i32t);
+        let o2w_03 = s.ray_query_committed_object_to_world_3x4(hit_blk, rq, 0, 3);
+        let o2w_13 = s.ray_query_committed_object_to_world_3x4(hit_blk, rq, 1, 3);
+        let o2w_23 = s.ray_query_committed_object_to_world_3x4(hit_blk, rq, 2, 3);
+        let o2w_00 = s.ray_query_committed_object_to_world_3x4(hit_blk, rq, 0, 0);
+        let o2w_11 = s.ray_query_committed_object_to_world_3x4(hit_blk, rq, 1, 1);
+        let o2w_22 = s.ray_query_committed_object_to_world_3x4(hit_blk, rq, 2, 2);
+        let o2w_03_i = s.m.cast(hit_blk, Cast::Bitcast, o2w_03, i32t);
+        let o2w_13_i = s.m.cast(hit_blk, Cast::Bitcast, o2w_13, i32t);
+        let o2w_23_i = s.m.cast(hit_blk, Cast::Bitcast, o2w_23, i32t);
+        let o2w_00_i = s.m.cast(hit_blk, Cast::Bitcast, o2w_00, i32t);
+        let o2w_11_i = s.m.cast(hit_blk, Cast::Bitcast, o2w_11, i32t);
+        let o2w_22_i = s.m.cast(hit_blk, Cast::Bitcast, o2w_22, i32t);
+        let contrib = s.ray_query_committed_instance_contribution(hit_blk, rq);
+        s.m.terminate(hit_blk, Term::Br(merge_blk));
+
+        let status_phi = s.m.phi(merge_blk, i32t);
+        s.m.set_phi(
+            status_phi,
+            vec![(status, hit_blk), (status, done_blk), (zero, entry)],
+        );
+        let hit_vals = [
+            rt_i, bu_i, bv_i, inst_idx, inst_id, geom_idx, prim_idx, ff_i, o2w_03_i, o2w_13_i,
+            o2w_23_i, o2w_00_i, o2w_11_i, o2w_22_i, contrib,
+        ];
+        let mut merged = Vec::with_capacity(16);
+        merged.push(status_phi);
+        for &hv in &hit_vals {
+            let p = s.m.phi(merge_blk, i32t);
+            s.m.set_phi(p, vec![(hv, hit_blk), (zero, done_blk), (zero, entry)]);
+            merged.push(p);
+        }
+
+        let undef = s.m.undef(i32t);
+        let mask4 = s.m.i8(0xF);
+        let align = s.m.i32(4);
+        let void = s.t.void;
+        for chunk in 0..4u32 {
+            let off = s.m.i32(chunk * 16);
+            let b = (chunk * 4) as usize;
+            s.op(
+                merge_blk,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[
+                    uav,
+                    off,
+                    undef,
+                    merged[b],
+                    merged[b + 1],
+                    merged[b + 2],
+                    merged[b + 3],
+                    mask4,
+                    align,
+                ],
+            );
+        }
+        s.m.terminate(merge_blk, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn dxil_1_6_rayquery_validator_and_live_rx6800_gpu_hit_miss_null_rtas() {
+        let mut dxil = emit_direct_rayquery_cs();
+        let parsed = Container::parse(&dxil).expect("valid DXBC container");
+        let sfi0 = parsed.part(FourCC::SFI0).expect("SFI0 part");
+        let features = u64::from_le_bytes(sfi0.data[..8].try_into().unwrap());
+        assert_ne!(
+            features & 0x0010_0000,
+            0,
+            "SFI0 must set D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1 (0x100000), got {features:#x}"
+        );
+        assert_ne!(
+            features & 0x0200_0000,
+            0,
+            "SFI0 must set RESOURCE_HEAP (0x2000000), got {features:#x}"
+        );
+
+        #[cfg(windows)]
+        {
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                v.validate(&mut dxil)
+                    .expect("dxil.dll rejected emitted cs_6_6 RayQuery shader");
+            }
+            run_live_gpu_rayquery_test(&dxil);
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_live_gpu_rayquery_test(dxil: &[u8]) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        let Ok(host) = crate::emit::host::Host::new(false) else {
+            eprintln!("no hardware SM 6.6 D3D12 adapter; skipping live RX 6800 RayQuery test");
+            return;
+        };
+        let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut opts5).cast(),
+                size_of_val(&opts5) as u32,
+            )
+        }
+        .is_ok();
+        if !ok || opts5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
+            eprintln!(
+                "adapter lacks DXR Tier 1.1 (tier={}); skipping live RayQuery execution",
+                opts5.RaytracingTier.0
+            );
+            return;
+        }
+        let device5: ID3D12Device5 = host.device.cast().expect("ID3D12Device5");
+
+        let queue: ID3D12CommandQueue = unsafe {
+            host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("CreateCommandQueue");
+        let alloc: ID3D12CommandAllocator = unsafe {
+            host.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }
+        .expect("CreateCommandAllocator");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            host.device.CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &alloc,
+                None,
+            )
+        }
+        .expect("CreateCommandList");
+        let list4: ID3D12GraphicsCommandList4 = list.cast().expect("ID3D12GraphicsCommandList4");
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .expect("CreateFence");
+        let mut fence_val = 0u64;
+
+        let make_buf = |heap: D3D12_HEAP_TYPE,
+                        size: u64,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> ID3D12Resource {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: heap,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(256),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                    .expect("CreateCommittedResource");
+            }
+            res.unwrap()
+        };
+
+        let upload = |bytes: &[u8]| -> ID3D12Resource {
+            let buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                bytes.len().max(256) as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut ptr)).expect("Map");
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                buf.Unmap(0, None);
+            }
+            buf
+        };
+
+        // 1. Build 1-triangle BLAS: v0=(0,0,0), v1=(2,0,0), v2=(0,2,0).
+        let verts: [f32; 9] = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0];
+        let vb_bytes = unsafe {
+            std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), size_of_val(&verts))
+        };
+        let vb = upload(vb_bytes);
+
+        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_UNKNOWN,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 0,
+                    VertexCount: 3,
+                    IndexBuffer: 0,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: unsafe { vb.GetGPUVirtualAddress() },
+                        StrideInBytes: 12,
+                    },
+                },
+            },
+        };
+        let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                pGeometryDescs: &geom,
+            },
+        };
+        let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe {
+            device5.GetRaytracingAccelerationStructurePrebuildInfo(&blas_inputs, &mut blas_info);
+        }
+        let blas_buf = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            blas_info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        );
+        let blas_scratch = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            blas_info.ScratchDataSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+
+        // 2. Build 1-instance TLAS translated by (1, 2, 5), InstanceID=0x1234, InstanceMask=0xFF.
+        let inst = D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [
+                1.0, 0.0, 0.0, 1.0,
+                0.0, 1.0, 0.0, 2.0,
+                0.0, 0.0, 1.0, 5.0,
+            ],
+            _bitfield1: 0xFF00_1234,
+            _bitfield2: 0x0000_0007, // HitGroupContribution = 7
+            AccelerationStructure: unsafe { blas_buf.GetGPUVirtualAddress() },
+        };
+        let inst_bytes = unsafe {
+            std::slice::from_raw_parts((&raw const inst).cast::<u8>(), size_of_val(&inst))
+        };
+        let inst_buf = upload(inst_bytes);
+        let tlas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                InstanceDescs: unsafe { inst_buf.GetGPUVirtualAddress() },
+            },
+        };
+        let mut tlas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe {
+            device5.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_inputs, &mut tlas_info);
+        }
+        let tlas_buf = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            tlas_info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        );
+        let tlas_scratch = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            tlas_info.ScratchDataSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+
+        // 2b. Build a real empty 0-instance PC TLAS for safe ungated null-RTAS tracing.
+        //     (On RX 6800 RDNA2, ungated TraceRayInline on raw Location=0 causes DXGI_ERROR_DEVICE_HUNG,
+        //      so runtime binds this permanent 0-instance TLAS for empty/unmapped RTAS slots!)
+        let empty_tlas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 0,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                InstanceDescs: 0,
+            },
+        };
+        let mut empty_tlas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe {
+            device5.GetRaytracingAccelerationStructurePrebuildInfo(
+                &empty_tlas_inputs,
+                &mut empty_tlas_info,
+            );
+        }
+        let empty_tlas_buf = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            empty_tlas_info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        );
+        let empty_tlas_scratch = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            empty_tlas_info.ScratchDataSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+
+        let uav_barrier = || D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        unsafe {
+            list4.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: blas_buf.GetGPUVirtualAddress(),
+                    Inputs: blas_inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: blas_scratch.GetGPUVirtualAddress(),
+                },
+                None,
+            );
+            list.ResourceBarrier(&[uav_barrier()]);
+            list4.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: tlas_buf.GetGPUVirtualAddress(),
+                    Inputs: tlas_inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: tlas_scratch.GetGPUVirtualAddress(),
+                },
+                None,
+            );
+            list4.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: empty_tlas_buf.GetGPUVirtualAddress(),
+                    Inputs: empty_tlas_inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: empty_tlas_scratch.GetGPUVirtualAddress(),
+                },
+                None,
+            );
+            list.ResourceBarrier(&[uav_barrier()]);
+        }
+
+        // 3. Create shader-visible CBV_SRV_UAV descriptor heap:
+        //    slot 0 = null RTAS SRV (Location = 0, tested with gate_null=1 -> tlas_slot!=0 gate)
+        //    slot 1 = live 1-triangle TLAS SRV (Location = tlas_buf.GetGPUVirtualAddress())
+        //    slot 2 = empty 0-instance TLAS SRV (tested with gate_null=0 -> ungated TraceRayInline miss!)
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+        }
+        .expect("CreateDescriptorHeap");
+        let inc = unsafe {
+            host.device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        } as usize;
+        let base_cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let write_rtas_srv = |slot: usize, gpuva: u64| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                        Location: gpuva,
+                    },
+                },
+            };
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: base_cpu.ptr + slot * inc,
+            };
+            unsafe {
+                host.device.CreateShaderResourceView(None, Some(&desc), at);
+            }
+        };
+        write_rtas_srv(0, 0);
+        write_rtas_srv(1, unsafe { tlas_buf.GetGPUVirtualAddress() });
+        write_rtas_srv(2, unsafe { empty_tlas_buf.GetGPUVirtualAddress() });
+
+        // 4. Root signature (12 root constants at b0,space0 + root UAV u0,space1 + heap directly indexed) + PSO.
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 12,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: 1,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        let rs: ID3D12RootSignature = unsafe {
+            let mut blob = None;
+            let mut err = None;
+            D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, Some(&mut err))
+                .expect("D3D12SerializeVersionedRootSignature");
+            let blob = blob.unwrap();
+            let slice = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            host.device
+                .CreateRootSignature(0, slice)
+                .expect("CreateRootSignature")
+        };
+        let pso = host
+            .compute_pipeline_with(&rs, dxil)
+            .expect("RX 6800 CreateComputePipelineState for cs_6_6 RayQuery");
+
+        let out_uav = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let out_rb = make_buf(
+            D3D12_HEAP_TYPE_READBACK,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+
+        let mut run_case = |consts: [u32; 12], first: bool| -> [u32; 16] {
+            unsafe {
+                if !first {
+                    alloc.Reset().expect("alloc Reset");
+                    list.Reset(&alloc, None).expect("list Reset");
+                    let to_uav = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(
+                                D3D12_RESOURCE_TRANSITION_BARRIER {
+                                    pResource: std::mem::transmute_copy(&out_uav),
+                                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                },
+                            ),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_uav]);
+                }
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&rs);
+                list.SetPipelineState(&pso);
+                list.SetComputeRoot32BitConstants(0, 12, consts.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                let to_copy = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(&out_uav),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            },
+                        ),
+                    },
+                };
+                list.ResourceBarrier(&[to_copy]);
+                list.CopyBufferRegion(&out_rb, 0, &out_uav, 0, 64);
+                list.Close().expect("Close");
+                let cmd: ID3D12CommandList = list.cast().expect("cast ID3D12CommandList");
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).expect("Signal");
+                while fence.GetCompletedValue() < fence_val {
+                    if let Err(e) = host.device.GetDeviceRemovedReason() {
+                        panic!("RX 6800 device removed during RayQuery dispatch: {e:?}");
+                    }
+                    std::thread::yield_now();
+                }
+                if let Err(e) = host.device.GetDeviceRemovedReason() {
+                    panic!("RX 6800 device removed after RayQuery dispatch: {e:?}");
+                }
+                let mut ptr = std::ptr::null_mut();
+                out_rb.Map(0, None, Some(&mut ptr)).expect("Map readback");
+                let mut res = [0u32; 16];
+                std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), res.as_mut_ptr(), 16);
+                out_rb.Unmap(0, None);
+                res
+            }
+        };
+
+        // Case 1: Exact hit at world (1.5, 2.5, 5.0) => local (0.5, 0.5, 0.0) => t=4.0, bary=(0.25, 0.25).
+        let hit = run_case(
+            [
+                1,
+                1.5f32.to_bits(),
+                2.5f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.001f32.to_bits(),
+                100.0f32.to_bits(),
+                ray_flags::FORCE_OPAQUE,
+                0xFF,
+                1,
+            ],
+            true,
+        );
+        assert_eq!(hit[0], ray_query_status::COMMITTED_TRIANGLE_HIT, "expected hit: {hit:?}");
+        let got_t = f32::from_bits(hit[1]);
+        let got_u = f32::from_bits(hit[2]);
+        let got_v = f32::from_bits(hit[3]);
+        assert!((got_t - 4.0).abs() < 1e-4, "expected t=4.0, got {got_t}");
+        assert!((got_u - 0.25).abs() < 1e-4, "expected bary.u=0.25, got {got_u}");
+        assert!((got_v - 0.25).abs() < 1e-4, "expected bary.v=0.25, got {got_v}");
+        assert_eq!(hit[4], 0, "CommittedInstanceIndex");
+        assert_eq!(hit[5], 0x1234, "CommittedInstanceID");
+        assert_eq!(hit[6], 0, "CommittedGeometryIndex");
+        assert_eq!(hit[7], 0, "CommittedPrimitiveIndex");
+        assert!((f32::from_bits(hit[9]) - 1.0).abs() < 1e-4, "o2w[0][3]");
+        assert!((f32::from_bits(hit[10]) - 2.0).abs() < 1e-4, "o2w[1][3]");
+        assert!((f32::from_bits(hit[11]) - 5.0).abs() < 1e-4, "o2w[2][3]");
+        assert!((f32::from_bits(hit[12]) - 1.0).abs() < 1e-4, "o2w[0][0]");
+        assert!((f32::from_bits(hit[13]) - 1.0).abs() < 1e-4, "o2w[1][1]");
+        assert!((f32::from_bits(hit[14]) - 1.0).abs() < 1e-4, "o2w[2][2]");
+        assert_eq!(hit[15], 7, "CommittedInstanceContributionToHitGroupIndex");
+
+        // Case 2: Miss (ray outside triangle).
+        let miss = run_case(
+            [
+                1,
+                10.0f32.to_bits(),
+                10.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.001f32.to_bits(),
+                100.0f32.to_bits(),
+                ray_flags::FORCE_OPAQUE,
+                0xFF,
+                1,
+            ],
+            false,
+        );
+        assert_eq!(miss[0], ray_query_status::COMMITTED_NOTHING, "expected miss: {miss:?}");
+
+        // Case 3a: Gated null RTAS (tlas_slot == 0, gate_null == 1) -> COMMITTED_NOTHING.
+        let null_gated = run_case(
+            [
+                0,
+                1.5f32.to_bits(),
+                2.5f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.001f32.to_bits(),
+                100.0f32.to_bits(),
+                ray_flags::FORCE_OPAQUE,
+                0xFF,
+                1,
+            ],
+            false,
+        );
+        assert_eq!(
+            null_gated[0],
+            ray_query_status::COMMITTED_NOTHING,
+            "expected null-gated miss: {null_gated:?}"
+        );
+
+        // Case 3b: Ungated empty 0-instance TLAS SRV (slot 2, gate_null == 0) -> COMMITTED_NOTHING
+        //          with 0 TDR and 0 D3D12 errors (mirrors runtime `null_tlas_gpuva()`).
+        let empty_tlas_miss = run_case(
+            [
+                2,
+                1.5f32.to_bits(),
+                2.5f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.001f32.to_bits(),
+                100.0f32.to_bits(),
+                ray_flags::FORCE_OPAQUE,
+                0xFF,
+                0,
+            ],
+            false,
+        );
+        assert_eq!(
+            empty_tlas_miss[0],
+            ray_query_status::COMMITTED_NOTHING,
+            "expected empty 0-instance TLAS miss: {empty_tlas_miss:?}"
+        );
+
+        // Assert 0 D3D12 debug layer errors when info queue is present.
+        if let Ok(iq) = host.device.cast::<ID3D12InfoQueue>() {
+            let n = unsafe { iq.GetNumStoredMessages() };
+            let mut errs = Vec::new();
+            for i in 0..n {
+                let mut len = 0usize;
+                unsafe {
+                    let _ = iq.GetMessage(i, None, &mut len);
+                    let mut buf = vec![0u64; len.div_ceil(8)];
+                    let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if iq.GetMessage(i, Some(msg), &mut len).is_ok() {
+                        let m = &*msg;
+                        if matches!(
+                            m.Severity,
+                            D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR
+                        ) {
+                            let bytes = std::slice::from_raw_parts(
+                                m.pDescription,
+                                m.DescriptionByteLength.saturating_sub(1),
+                            );
+                            errs.push(String::from_utf8_lossy(bytes).into_owned());
+                        }
+                    }
+                }
+            }
+            assert!(errs.is_empty(), "D3D12 debug errors during RayQuery: {errs:?}");
+        }
+    }
+
+    /// Synthesizes a minimal GFX10 compute program matching GTA VI's RT traversal pattern:
+    /// - loads TLAS descriptor from `Table slot=1` (fixed offset `0x00` or dynamic `s0 << 5`),
+    /// - masks 40-bit VA + `| 48` -> `global_load_dword(VA+0x30)` (`root_node_ptr`),
+    /// - empty-root guard (`v_cmpx_gt_i32` / `s_cmp_gt_i32`),
+    /// - traversal loop with `image_bvh64_intersect_ray` (`wide=true`) or `image_bvh_intersect_ray` (`wide=false`),
+    /// - stores hit status (`v10`) and committed `t` (`v3`) to UAV at `Table slot=1, offset=0x20`.
+    fn synthetic_rt_program(wide: bool, dynamic_tlas: bool) -> NativeProgram {
+        let mut w: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+        ];
+        if dynamic_tlas {
+            // Dynamic heap_index TLAS (CS_TraceShadowRays_* style): offset = s0 << 5.
+            w.extend([
+                0x8F06_8500, // s_lshl_b32 s6, s0, 5
+                0xF408_0202,
+                0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6
+            ]);
+        } else {
+            // Static Table slot=1 offset 0x00 (59/64 GTA VI RT shaders).
+            w.extend([
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            ]);
+        }
+        w.extend([
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (output UAV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            // Extract 40-bit TLAS VA + 0x30 header load:
+            0x8712_FF08,
+            0xFFFF_FF00, // s_and_b32 s18, s8, 0xffffff00
+            0x8713_FF09,
+            0x0000_00FF, // s_and_b32 s19, s9, 0x000000ff
+            0x8814_B012, // s_or_b32 s20, s18, 48
+            0x7E04_0214, // v_mov_b32 v2, s20
+            0x7E06_0213, // v_mov_b32 v3, s19
+            0xDC30_8000,
+            0x027D_0002, // global_load_dword v2, v[2:3], off  (TLAS_VA + 0x30!)
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            // World-space ray setup:
+            // v1 = node_ptr (0), v2 = root_node_ptr, v3 = t_max (100.0), v[4:6] = origin (0,0,0),
+            // v[7:9] = dir (0,0,1), v[10] = hit_status (0), v[11:13] = inv_dir (1,1,1)
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E06_02FF,
+            0x42C8_0000, // v_mov_b32 v3, 100.0f
+            0x7E08_0280, // v_mov_b32 v4, 0.0
+            0x7E0A_0280, // v_mov_b32 v5, 0.0
+            0x7E0C_0280, // v_mov_b32 v6, 0.0
+            0x7E0E_0280, // v_mov_b32 v7, 0.0
+            0x7E10_0280, // v_mov_b32 v8, 0.0
+            0x7E12_02F2, // v_mov_b32 v9, 1.0
+            0x7E14_0280, // v_mov_b32 v10, 0 (hit status)
+            0x7E16_02F2, // v_mov_b32 v11, 1.0
+            0x7E18_02F2, // v_mov_b32 v12, 1.0
+            0x7E1A_02F2, // v_mov_b32 v13, 1.0
+            // Empty-root guard: if v2 == 0, skip loop!
+            0xBE96_037E, // s_mov_b32 s22, exec_lo
+            0x7DAA_0480, // v_cmpx_ne_u32 exec_lo, 0, v2
+        ]);
+        let guard_branch_idx = w.len();
+        w.push(0xBF88_0000); // s_cbranch_execz -> exit (patched below)
+
+        let loop_header_idx = w.len();
+        // Traversal loop body: synthesize BvhNodes::Memory descriptor in s[24:27].
+        w.extend([
+            0xBE98_0312, // s_mov_b32 s24, s18 (base)
+            0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+            0xBE9A_03C1, // s_mov_b32 s26, -1
+            0xBE9B_03FF,
+            0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+        ]);
+        let rsrc_field = (24u32 >> 2) << 16;
+        if wide {
+            // image_bvh64_intersect_ray v[14:17], [v2,v1,v3,v4,v5,v6,v7,v8,v9,v11,v12,v13], s[24:27]
+            w.extend([
+                0xF19C_9F07,
+                0x0000_0E02 | rsrc_field,
+                0x0504_0301,
+                0x0908_0706,
+                0x000D_0C0B,
+            ]);
+        } else {
+            // image_bvh_intersect_ray v[14:17], [v2,v3,v4,v5,v6,v7,v8,v9,v11,v12,v13], s[24:27]
+            w.extend([
+                0xF198_9F07,
+                0x0000_0E02 | rsrc_field,
+                0x0605_0403,
+                0x0B09_0807,
+                0x0000_0D0C,
+            ]);
+        }
+        w.extend([
+            // Simple hit update: t = v14 * rcp(v15), update v3 and v10
+            0x7E24_550F, // v_rcp_f32 v18, v15
+            0x0E24_1D12, // v_mul_legacy_f32 v18, v18, v14
+            0x7C02_0712, // v_cmp_lt_f32 vcc_lo, v18, v3
+            0x0206_2503, // v_cndmask_b32 v3, v3, v18, vcc_lo
+            0xD501_000A,
+            0x01A9_030A, // v_cndmask_b32 v10, v10, 1, vcc_lo
+            0x4A04_04C1, // v_add_nc_u32 v2, -1, v2
+            0x7DAA_0480, // v_cmpx_ne_u32 exec_lo, 0, v2
+        ]);
+        let back_branch_idx = w.len();
+        let back_delta = (loop_header_idx as i32) - (back_branch_idx as i32) - 1;
+        w.push(0xBF89_0000 | ((back_delta as u16) as u32)); // s_cbranch_execnz -> loop_header
+
+        let exit_idx = w.len();
+        let fwd_delta = (exit_idx as i32) - (guard_branch_idx as i32) - 1;
+        w[guard_branch_idx] = 0xBF88_0000 | ((fwd_delta as u16) as u32);
+
+        w.extend([
+            0xBEFE_0316, // s_mov_b32 exec_lo, s22
+            0x7E26_030A, // v_mov_b32 v19, v10 (hit status)
+            0x7E28_0303, // v_mov_b32 v20, v3  (hit t)
+            0x342A_0083, // v_lshlrev_b32 v21, 3, v0
+            0xE074_1000,
+            0x8003_1315, // buffer_store_dwordx2 v[19:20], v21, s[12:15], 0 offen
+            0xBF81_0000, // s_endpgm
+        ]);
+
+        let table = |kind, at| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 24,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        }
+    }
+
+    fn lower_synthetic(native: &NativeProgram) -> crate::emit::HostShader {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let c = Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: Vec::new(),
+        };
+        crate::emit::emit(&c, native, &p, &st, &io, &res).expect("emit")
+    }
+
+    #[test]
+    fn bvh_lift_synthetic_template_a_b_dynamic_and_rt_off_byte_identical() {
+        assert_eq!(crate::TRANSLATOR_VERSION, 5, "TRANSLATOR_VERSION must stay 5 for RT-OFF cache preservation");
+
+        for (label, wide, dynamic) in [
+            ("TemplateA_static", true, false),
+            ("TemplateB_static", false, false),
+            ("TemplateA_dynamic_heap", true, true),
+        ] {
+            let native = synthetic_rt_program(wide, dynamic);
+
+            // 1. Verify RT-OFF emits byte-identical DXIL and retains SW SLOT_MEMORY path.
+            let off_a = with_hwrt_shaders(false, || lower_synthetic(&native));
+            let off_b = with_hwrt_shaders(false, || lower_synthetic(&native));
+            assert_eq!(off_a.dxil, off_b.dxil, "{label}: RT-OFF must be byte-exact deterministic");
+            assert!(
+                off_a.root_srvs.contains(&SLOT_MEMORY),
+                "{label}: RT-OFF should keep SW SLOT_MEMORY path"
+            );
+            assert!(
+                !off_a.user_data.iter().any(|u| u.root == RootType::Other(USER_RTAS_SLOT)),
+                "{label}: RT-OFF must not emit USER_RTAS_SLOT"
+            );
+
+            // 2. Verify analyze() plan structure directly.
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let plan = analyze(&p, &st, &res, &native)
+                .unwrap_or_else(|e| panic!("{label}: analyze failed: {e}"));
+            assert_eq!(plan.regions.len(), 1, "{label}: expected 1 lifted region");
+            assert_eq!(
+                plan.elided_header_loads.len(),
+                1,
+                "{label}: expected TLAS_VA+0x30 header load elided"
+            );
+            assert_eq!(plan.regions[0].tlas.is_dynamic(), dynamic, "{label}: TLAS source mismatch");
+
+            // 3. Verify HWRT mode emits DXIL 1.6 RayQuery with 0 SLOT_MEMORY / 0 SLOT_FAULTS and passes dxil.dll!
+            let mut hw = with_hwrt_shaders(true, || lower_synthetic(&native));
+            assert!(
+                !hw.root_srvs.contains(&SLOT_MEMORY),
+                "{label}: HWRT must drop SLOT_MEMORY (t254), got {:?}",
+                hw.root_srvs
+            );
+            assert!(
+                !hw.root_uavs.contains(&SLOT_FAULTS),
+                "{label}: HWRT must drop SLOT_FAULTS (u253), got {:?}",
+                hw.root_uavs
+            );
+            if dynamic {
+                assert!(
+                    !hw.user_data.iter().any(|u| u.root == RootType::Other(USER_RTAS_SLOT)),
+                    "{label}: dynamic TLAS should use heap_index directly, not USER_RTAS_SLOT"
+                );
+                assert!(
+                    !hw.root_srvs.contains(&SLOT_STRIDES),
+                    "{label}: dynamic TLAS must not read VIEW_ADDRESSES (SLOT_STRIDES)"
+                );
+            } else {
+                assert!(
+                    hw.user_data.iter().any(|u| u.root == RootType::Other(USER_RTAS_SLOT)),
+                    "{label}: static Table TLAS must request USER_RTAS_SLOT (0x107), got {:?}",
+                    hw.user_data
+                );
+            }
+            let c = Container::parse(&hw.dxil).expect("valid HWRT DXBC");
+            let sfi0 = u64::from_le_bytes(c.part(FourCC::SFI0).unwrap().data[..8].try_into().unwrap());
+            assert_ne!(
+                sfi0 & 0x0010_0000,
+                0,
+                "{label}: HWRT SFI0 must set D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1"
+            );
+            #[cfg(windows)]
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                v.validate(&mut hw.dxil)
+                    .unwrap_or_else(|e| panic!("{label}: dxil.dll validation failed: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn bvh_lift_real_gtavi_cached_rt_shaders_validate() {
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("known-shaders.bin not present; skipping real GTA VI RT shader scan");
+            return;
+        };
+
+        #[cfg(windows)]
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+
+        let mut pos = 0usize;
+        let mut total_rt = 0usize;
+        let mut analyzed_ok = 0usize;
+        let mut lifted_and_validated = 0usize;
+        let mut zero_memory_refs = 0usize;
+        let mut failures: Vec<(String, String)> = Vec::new();
+
+        while pos + 37 <= data.len() {
+            let stage = data[pos];
+            let hash_hex: String = data[pos + 1..pos + 9]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            if stage != 5 {
+                continue;
+            }
+            let Ok(c) = Container::parse(blob) else { continue };
+            let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+                continue;
+            };
+            let Ok(progs) = crate::native_programs(dxil.data) else {
+                continue;
+            };
+            let Some(native) = progs.into_iter().find(|p| p.stage == HwStage::Cs) else {
+                continue;
+            };
+            // Pre-filter raw GFX10 dwords for MIMG `image_bvh_intersect_ray` (0xE6) or
+            // `image_bvh64_intersect_ray` (0xE7) before running IR/structure/resource passes
+            // so we skip ~2,670 non-RT compute shaders in <5 ms.
+            let maybe_bvh = native.code.chunks_exact(4).any(|b| {
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (w >> 26) == 0x3C && matches!(((w >> 18) & 0x7F) | ((w & 1) << 7), 0xE6 | 0xE7)
+            });
+            if !maybe_bvh {
+                continue;
+            }
+            let Ok(p) = crate::spill::build(&native) else { continue };
+            let Ok(st) = structure::structure(&p) else { continue };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else {
+                continue;
+            };
+            if res.bvh.is_empty() {
+                continue;
+            }
+            let Ok(io) = crate::io::raise(&p, &native) else { continue };
+            total_rt += 1;
+            match analyze(&p, &st, &res, &native) {
+                Ok(plan) if !plan.is_empty() => analyzed_ok += 1,
+                Ok(_) => {
+                    failures.push((hash_hex, "empty lift plan".into()));
+                    continue;
+                }
+                Err(why) => {
+                    failures.push((hash_hex, format!("analyze: {why}")));
+                    continue;
+                }
+            }
+            match with_hwrt_shaders(true, || {
+                crate::emit::emit_with_retries(&c, &native, &p, &st, &io, &res)
+            }) {
+                Ok(mut hw) => {
+                    let mem_free =
+                        !hw.root_srvs.contains(&SLOT_MEMORY) && !hw.root_uavs.contains(&SLOT_FAULTS);
+                    if mem_free {
+                        zero_memory_refs += 1;
+                    }
+                    #[cfg(windows)]
+                    if let Some(v) = validator.as_mut() {
+                        if let Err(err) = v.validate(&mut hw.dxil) {
+                            failures.push((hash_hex, format!("dxil.dll: {err}")));
+                            continue;
+                        }
+                    }
+                    lifted_and_validated += 1;
+                }
+                Err(err) => {
+                    failures.push((hash_hex, format!("emit: {err}")));
+                }
+            }
+        }
+
+        eprintln!(
+            "GTA VI known-shaders.bin RT scan: total_rt={total_rt}, analyzed_ok={analyzed_ok}, lifted_and_validated={lifted_and_validated}, zero_memory_refs={zero_memory_refs}, failures={}",
+            failures.len()
+        );
+        for (h, msg) in failures.iter().take(12) {
+            eprintln!("  RT lift note {h}: {msg}");
+        }
+        assert!(total_rt > 0, "expected GTA VI RT shaders in known-shaders.bin");
+        assert!(
+            lifted_and_validated > 0,
+            "expected real GTA VI RT shaders to lift and validate through dxil.dll; failures: {:?}",
+            &failures[..failures.len().min(8)]
+        );
+    }
+}

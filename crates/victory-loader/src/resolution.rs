@@ -99,6 +99,43 @@ pub fn asked_upscaler() -> Option<u32> {
     kind
 }
 
+/// `VICTORY_SHADOW_ZCM=0` disables shadow ZCM (`g_UseShadowZCM = 0`), skipping
+/// ~119 MiB of depth-UAV twins and using the title's non-ZCM shadow path.
+/// Unset or `1` leaves the title's code untouched (default parity).
+pub fn asked_shadow_zcm() -> Option<bool> {
+    let spec = std::env::var("VICTORY_SHADOW_ZCM").ok()?;
+    let value = parse_shadow_zcm(&spec);
+    if value.is_none() {
+        eprintln!("VIctory: VICTORY_SHADOW_ZCM={spec}: expected 0/off or 1/on");
+    }
+    value
+}
+
+pub fn parse_shadow_zcm(spec: &str) -> Option<bool> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Some(false),
+        "1" | "on" | "true" => Some(true),
+        _ => None,
+    }
+}
+
+/// `VICTORY_CSM_CASCADES=2|3` lowers the title's CSM max-cascade clamp from
+/// its native 4 (leaving the 4-slot atlas intact and letting the title's own
+/// cascade skip flags drop far cascades). Unset or `4` leaves the title's
+/// code untouched (default parity).
+pub fn asked_csm_cascades() -> Option<u8> {
+    let spec = std::env::var("VICTORY_CSM_CASCADES").ok()?;
+    let count = parse_csm_cascades(&spec);
+    if count.is_none() {
+        eprintln!("VIctory: VICTORY_CSM_CASCADES={spec}: expected 2, 3, or 4");
+    }
+    count
+}
+
+pub fn parse_csm_cascades(spec: &str) -> Option<u8> {
+    spec.trim().parse::<u8>().ok().filter(|n| (2..=4).contains(n))
+}
+
 /// A place to change: its offset in the image and the bytes there
 /// (compared first; the replacement is at most as long).
 pub struct Site {
@@ -299,7 +336,62 @@ pub const ASSERT_EXIT: Site = Site {
     bytes: &[0x8b, 0x44, 0x24, 0x2c, 0xeb, 0xe3, 0xcc, 0xeb, 0xea], // mov eax,[rsp+2Ch] ; jmp ; int3 ; jmp exit
 };
 
-/// Patches applied on every run (not switches): known title asserts.
+/// `g_UseShadowZCM` global flag in `game_scarlett_master.exe` 1.0.2.1.
+pub const SHADOW_ZCM_FLAG: usize = 0x0849fb80;
+
+/// Sole writer of `g_UseShadowZCM` (`+0x00cbfe81`, `game_scarlett_master.exe`
+/// 1.0.2.1): `mov [+0x0849fb80], bpl` where `bpl = 1` (`+0x00cbfe5e`) and
+/// `rdi = 0` (`+0x00cbfe5c: xor edi, edi`, immediately stored to `+0x0849fb68`
+/// and `+0x0849fb70`). Changing ModRM `0x2d` (`bpl`) to `0x3d` (`dil`) writes
+/// `0` to `g_UseShadowZCM`.
+pub const SHADOW_ZCM: Site = Site {
+    at: 0x00cbfe81,
+    what: "shadow ZCM enable (g_UseShadowZCM)",
+    bytes: &[
+        0x40, 0x88, 0x2d, 0xf8, 0xfc, 0x7d, 0x07, // mov [+0x0849fb80], bpl
+        0x48, 0x89, 0x3d, 0xd9, 0xfc, 0x7d, 0x07, // mov [+0x0849fb68], rdi
+        0x48, 0x89, 0x3d, 0xda, 0xfc, 0x7d, 0x07, // mov [+0x0849fb70], rdi
+    ],
+};
+
+/// What goes at [`SHADOW_ZCM`] when `VICTORY_SHADOW_ZCM=0`:
+/// `mov byte ptr [rip + 0x077dfcf8], dil` (`dil == 0`).
+pub fn shadow_zcm_off_code() -> Vec<u8> {
+    let mut c = SHADOW_ZCM.bytes[..7].to_vec();
+    c[2] = 0x3d;
+    c
+}
+
+/// CSM max-cascade count global in `game_scarlett_master.exe` 1.0.2.1.
+pub const CSM_MAX_CASCADES: usize = 0x084ddbe0;
+
+/// CSM max-cascade clamp (`+0x0097dc4a`, `game_scarlett_master.exe` 1.0.2.1):
+/// `min([+0x084ddbe0], 4)`. Patching both `4` immediates (`+0x0097dc51` and
+/// `+0x0097dc57`) lowers the active cascade cap while keeping the 4-slot atlas
+/// and native skip flags intact.
+pub const CSM_CASCADES: Site = Site {
+    at: 0x0097dc4a,
+    what: "CSM max cascades clamp",
+    bytes: &[
+        0x8b, 0x05, 0x90, 0xff, 0xb5, 0x07, // mov eax, [+0x084ddbe0]
+        0xb9, 0x04, 0x00, 0x00, 0x00, // mov ecx, 4
+        0x83, 0xf8, 0x04, // cmp eax, 4
+        0x0f, 0x4c, 0xc8, // cmovl ecx, eax
+        0x89, 0x0d, 0x7f, 0xff, 0xb5, 0x07, // mov [+0x084ddbe0], ecx
+    ],
+};
+
+/// What goes at [`CSM_CASCADES`] for `cascades` in `2..=4`.
+pub fn csm_cascades_code(cascades: u8) -> Vec<u8> {
+    let mut c = CSM_CASCADES.bytes[..14].to_vec();
+    c[7] = cascades;
+    c[13] = cascades;
+    c
+}
+
+/// Patches applied unconditionally on every run regardless of FSR/FG mode:
+/// known title assertions plus opt-in pass-reduction switches
+/// (`VICTORY_SHADOW_ZCM`, `VICTORY_CSM_CASCADES`; each off by default).
 ///
 /// # Safety
 /// As [`apply_asked`].
@@ -310,6 +402,31 @@ pub unsafe fn apply_always(base: usize, size: usize) {
     // SAFETY: the caller's promise.
     let done = unsafe { write(base, size, &ASSERT_EXIT, &code) };
     tracing::info!(site = "0x4dcbc9d", ?done, "title assertion made a nop");
+
+    let mut knobs: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    if asked_shadow_zcm() == Some(false) {
+        knobs.push((&SHADOW_ZCM, shadow_zcm_off_code(), "0 (off)".into()));
+    }
+    if let Some(cascades) = asked_csm_cascades()
+        && cascades < 4
+    {
+        knobs.push((&CSM_CASCADES, csm_cascades_code(cascades), format!("{cascades}")));
+    }
+    for (site, patch, value) in knobs {
+        // SAFETY: the caller's promise.
+        let done = unsafe { write(base, size, site, &patch) };
+        let offset = format!("{:#x}", site.at);
+        match done {
+            Patched::Done => tracing::info!(site = %offset, what = site.what, value, "knob: patched"),
+            Patched::Differs => tracing::warn!(
+                site = %offset,
+                what = site.what,
+                "knob: not patched, the title's bytes there are not the ones expected (another build?)"
+            ),
+            Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "knob: not patched"),
+        }
+        println!("knob: {} ({value}) at title+{offset}: {done:?}", site.what);
+    }
 }
 
 /// Applies what the switches ask for; a line each in the log and on
@@ -447,6 +564,88 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(place.add(0x106), 4), 0.5f32.to_le_bytes());
             let far = Site { at: 0xffa, what: "test", bytes: OWN_SCALE.bytes };
             assert!(matches!(write(place as usize, 0x1000, &far, &own_scale_code(0.5)), Patched::Failed(_)));
+            VirtualFree(place.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn shadow_zcm_and_csm_switches_parse() {
+        assert_eq!(parse_shadow_zcm("0"), Some(false));
+        assert_eq!(parse_shadow_zcm(" off "), Some(false));
+        assert_eq!(parse_shadow_zcm("FALSE"), Some(false));
+        assert_eq!(parse_shadow_zcm("1"), Some(true));
+        assert_eq!(parse_shadow_zcm("on"), Some(true));
+        assert_eq!(parse_shadow_zcm("true"), Some(true));
+        assert_eq!(parse_shadow_zcm("2"), None);
+        assert_eq!(parse_shadow_zcm(""), None);
+        assert_eq!(parse_shadow_zcm("maybe"), None);
+
+        assert_eq!(parse_csm_cascades("2"), Some(2));
+        assert_eq!(parse_csm_cascades(" 3 "), Some(3));
+        assert_eq!(parse_csm_cascades("4"), Some(4));
+        assert_eq!(parse_csm_cascades("1"), None);
+        assert_eq!(parse_csm_cascades("0"), None);
+        assert_eq!(parse_csm_cascades("5"), None);
+        assert_eq!(parse_csm_cascades("three"), None);
+    }
+
+    #[test]
+    fn shadow_zcm_and_csm_sites_match_target_layout() {
+        // SHADOW_ZCM: mov [+0x0849fb80], bpl -> mov [+0x0849fb80], dil
+        let zcm_disp = i32::from_le_bytes(SHADOW_ZCM.bytes[3..7].try_into().unwrap());
+        assert_eq!((SHADOW_ZCM.at + 7) as i64 + i64::from(zcm_disp), SHADOW_ZCM_FLAG as i64);
+        let zcm_off = shadow_zcm_off_code();
+        assert_eq!(zcm_off, [0x40, 0x88, 0x3d, 0xf8, 0xfc, 0x7d, 0x07]);
+        let zcm_changed: Vec<usize> = (0..zcm_off.len()).filter(|&i| zcm_off[i] != SHADOW_ZCM.bytes[i]).collect();
+        assert_eq!(zcm_changed, [2]);
+
+        // CSM_CASCADES: load and store both target +0x084ddbe0; only +7 and +13 change.
+        let load_disp = i32::from_le_bytes(CSM_CASCADES.bytes[2..6].try_into().unwrap());
+        assert_eq!((CSM_CASCADES.at + 6) as i64 + i64::from(load_disp), CSM_MAX_CASCADES as i64);
+        let store_disp = i32::from_le_bytes(CSM_CASCADES.bytes[19..23].try_into().unwrap());
+        assert_eq!((CSM_CASCADES.at + 23) as i64 + i64::from(store_disp), CSM_MAX_CASCADES as i64);
+        let csm3 = csm_cascades_code(3);
+        assert_eq!(csm3.len(), 14);
+        assert_eq!(csm3[7], 3);
+        assert_eq!(csm3[13], 3);
+        let csm_changed: Vec<usize> = (0..csm3.len()).filter(|&i| csm3[i] != CSM_CASCADES.bytes[i]).collect();
+        assert_eq!(csm_changed, [7, 13]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shadow_zcm_and_csm_patch_and_mismatch_safely() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        // SAFETY: fresh private memory of our own, read-only to code like a mapped PE image.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!place.is_null());
+            let zcm_site = Site { at: 0x100, what: SHADOW_ZCM.what, bytes: SHADOW_ZCM.bytes };
+            let csm_site = Site { at: 0x200, what: CSM_CASCADES.what, bytes: CSM_CASCADES.bytes };
+            let bad_site = Site { at: 0x300, what: SHADOW_ZCM.what, bytes: SHADOW_ZCM.bytes };
+            std::ptr::copy_nonoverlapping(zcm_site.bytes.as_ptr(), place.add(0x100), zcm_site.bytes.len());
+            std::ptr::copy_nonoverlapping(csm_site.bytes.as_ptr(), place.add(0x200), csm_site.bytes.len());
+            let mut corrupted = SHADOW_ZCM.bytes.to_vec();
+            corrupted[0] ^= 0xff;
+            std::ptr::copy_nonoverlapping(corrupted.as_ptr(), place.add(0x300), corrupted.len());
+            let mut old = 0;
+            VirtualProtect(place.cast(), 0x1000, PAGE_EXECUTE_READ, &mut old);
+
+            assert_eq!(write(place as usize, 0x1000, &zcm_site, &shadow_zcm_off_code()), Patched::Done);
+            assert_eq!(std::slice::from_raw_parts(place.add(0x100), 7), shadow_zcm_off_code().as_slice());
+            assert_eq!(std::slice::from_raw_parts(place.add(0x107), 14), &SHADOW_ZCM.bytes[7..]);
+            assert_eq!(write(place as usize, 0x1000, &zcm_site, &shadow_zcm_off_code()), Patched::Differs);
+
+            assert_eq!(write(place as usize, 0x1000, &csm_site, &csm_cascades_code(3)), Patched::Done);
+            assert_eq!(std::slice::from_raw_parts(place.add(0x200), 14), csm_cascades_code(3).as_slice());
+            assert_eq!(std::slice::from_raw_parts(place.add(0x20e), 9), &CSM_CASCADES.bytes[14..]);
+
+            // Byte mismatch leaves memory completely untouched without crashing.
+            assert_eq!(write(place as usize, 0x1000, &bad_site, &shadow_zcm_off_code()), Patched::Differs);
+            assert_eq!(std::slice::from_raw_parts(place.add(0x300), corrupted.len()), corrupted.as_slice());
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
     }

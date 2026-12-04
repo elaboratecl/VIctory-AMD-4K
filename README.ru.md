@@ -8,33 +8,35 @@
 
 ---
 
-## Что улучшено поверх `eikkapine/victory-amd`
+## Что улучшено поверх `eikkapine/victory-amd` (Waves 14–30)
 
-Все изменения **без потери качества картинки** (`crates/victory-shader/` не менялся, прогретый кэш пайплайнов полностью совместим):
-
-1. **Починен `VICTORY_RAW_MOVE_AMD=1` под актуальный `D3D12Core.dll`:** убрана ложная блокировка патча дескрипторов при обратном порядке адресов пробного буфера (`0.0 null`, убрано ~800+ нулевых raw-view за кадр).
-2. **Кросс-кадровый lock-free кэш `ListViews` (`65 536` слотов):**
-   - Кэш живёт между списками и кадрами без полных сбросов по `FORGET_GEN` и `BUFFERS_REMOVED` (`clears/frame`: `7.6–8.7` → `0.0–0.8`).
-   - Точечная lock-free валидация (`is_view_live()` + `Shadow::is_removed()`), L1 direct-mapped кэш `fast`, L2 контентный кэш `buf_content`, оптимизация `twin_same` и постоянный null CBV в слоте `0` (минус ~17k вызовов `CreateConstantBufferView(null)` за кадр).
-   - Ускоряет `VICTORY_THIN` примерно вдвое (`470–750 ms` → `240–260 ms` по 6 потокам).
-3. **Асинхронные текстурные readback-и (`VICTORY_TEXBACK_ASYNC=1`) + пул `SPARE`:**
-   - Тайлинг и запись текстур в память игры вынесены с потока `victory-relay` на отдельный фоновый поток (`land_owned`, коалесинг перезаписей, ~98% переиспользования буферов).
-   - Время `read-backs and lists` упало с `43–53 ms` до **`0.9–3.7 ms` (−93%)**.
-4. **Неблокирующая очистка памяти и ровный фреймтайм в езде:**
-   - В `resource::let_go_idle()` блокирующий `.lock()` заменён на `try_lock()`, вызов `retire()` вынесен за пределы глобального лока `textures()` (максимальный стоп sweep упал с `~3000 ms` до `<300 ms`).
-   - Согласованное освобождение ссылок `ListViews` при давлении RAM/VRAM без блокировки догрузки мипов в свободные слоты `pool_tex`.
-   - `VICTORY_LATE_WAIT_LISTS=384`, `VICTORY_LIST_IDLE_MOST=384` (убран синхронный стоп GPU `lists in the air 22.4 ms → 0.0 ms`), `VICTORY_SUBMIT_FRAMES=2`, `VICTORY_SUBMIT_DEPTH=128`, `VICTORY_PORT_CBV_SHADOW=2`, `VICTORY_TEXTURE_STAGE_MS=12`.
+1. **Ускорение CPU-потоков и дескрипторов (`VICTORY_THIN` `470–750 ms` → `130–141 ms`, `State::tables` −40.8%):**
+   - Кросс-кадровый lock-free `ListViews` + **пер-поточный TLS `FrameTableCache` + 64-шардовый L2.5 кэш + Stage-Union дедупликация + O(1) обход некэшируемых таблиц** (`58–63%` hit rate).
+   - **Интернинг Root Signature**, `Rec::raw()`, dirty-bit фильтр fixed-function состояния, O(1) пропуск пустых прелюдий и `Flight`-аллокатор прелюдий.
+   - Чистый no-op хук `SetThreadGroupAffinity` (открывает все логические ядра для 8 воркеров RAGE без поломки `SetProcessDefaultCpuSets`), `dstorage` `BELOW_NORMAL` 4t и opt-in разлок `VICTORY_TITLE_FPS=40|60`.
+2. **GPU (RX 6800) и кодогенерация `victory-shader` (`TRANSLATOR_VERSION=5`, `VSH3` + шардированный `.plib`):**
+   - Сужение **Enhanced Barriers** (74.5% барьеров `+0x490` выведены из `SYNC_ALL`, split-group `+0x490`, scoped Enhanced Buffer Barriers в `place.rs`/`send.rs`, `VICTORY_JOIN_BARRIERS=1`).
+   - Lock-free `clamp_fast` PSO в `indirect/batch.rs`, ленивый `card_hash` (`37.9 → 1.1/f`, −97%), `GATHER_FILLS` CS в `card_steps.rs` и idle-gated `awake.rs`.
+   - **Оптимизации DXIL:** вырез мёртвой ветки `t255` (`SLOT_STRIDES`) в 94.7% COs, элизия `VIEW_LIMIT` clamp, 0-ULP RDNA2 `FMad(46)` нормализация вершин, кап кросс-блочного `REUSE` против VGPR-спиллов, склейка `guard`-блоков (с защитой PS-производных), `rdna::PKRTZ` и асинхронный шардированный `.plib` (`STORE_LATER=1`).
+3. **Память под 16 GB RAM / 16 GB VRAM (0 OOM на Win11 16 GB RAM):**
+   - **2 MiB Tier-2 Tiled Texture Pool** (`VICTORY_TILED_POOL=1`: экономит `~2.26 GB` неиспользуемых мипов 2K/4K текстур при `0` steady `UpdateTileMappings`) + **GPU Compute Detiler (`gpudetile.rs`, `cs_5_1`)**.
+   - Убита Frame-1 утечка `sh_cp[2]` (`LazyPieces`: `426 MB → 11 MB` RAM), компакция Zone 0+1 `HostHeap`, ленивый `VirtualAlloc` в `ApuAlloc`/`XApuConnect`, RT-off `NullMemory` (`−20 MiB` VRAM / `−20 MiB` RAM) и асинхронный `texback`.
+4. **Экспериментальный нативный DXR 1.1 Hardware Ray Tracing (`VICTORY_RT_MODE=hw`, opt-in):**
+   - Перехват всех 7 импортов `XboxBvhBuilder.dll`, распаковка кастомных форматов Rockstar (`vfmt=16`, `ifmt=53`, `bit15`) через `RTAS_UNPACK_HLSL` -> нативные `BuildRaytracingAccelerationStructure` + `CopyRTAS(COMPACT)` в `576–640 MiB` GPU-only `DEFAULT` sub-heap (`0 B` Host RAM), GPU-патчер TLAS и лифтер `bvh_lift.rs` в DXIL 1.6 `RayQuery`.
+   - Уже заходит в открытый мир на RX 6800 (`1,207` живых BLAS, `5` TLAS, `538.6/640 MiB` sub-heap, `vram_mb=7,939 MiB`); дожим покрытия 64/64 шейдеров и стабильности в процессе (по умолчанию `VICTORY_RT_MODE=off`).
 
 ---
 
-## Измеренные результаты
+## Измеренные результаты (Wave 30)
 
-Железо теста: **AMD Ryzen 5 5600 (6c/12t) + AMD Radeon RX 6800 16 GB + 16 GB DDR4 + Windows 11 x64** (`Series S`, FSR 4.1.2 `720p → 1080p` + FSR 3.1.6 Frame Generation):
+Железо теста: **AMD Ryzen 5 5600 (6c/12t) + AMD Radeon RX 6800 16 GB + 16 GB DDR4 + Windows 11 x64** (`Series S`, FSR 4.1.2 `720p → 1080p` + FSR 3.1.6 Frame Generation, `VICTORY_RT_MODE=off`):
 
-- **Езда по открытому миру (без FG):** **`12.9–20.7 render FPS`** (`p50 = 49–68 ms`, было `6.5–10.8 fps`).
-- **С AMD FSR 3 Frame Generation:** **`26–41 display FPS`** (`0` пропущенных кадров генерации).
-- **1% low (`p99`) в езде:** **`5.4–10.6 fps`** (`94–184 ms` вместо `346–571 ms` и 3-секундных фризов).
-- **Стабильность:** **18+ минут** непрерывной езды по городу без вылетов и device removed.
+- **Мир без FG (`WORLD_ALL` медиана):** **`32.1 render FPS`** (`p50 = 31.17 ms`, `avg = 37.98 ms`; было `6.5–10.8 fps`).
+- **Разлок `VICTORY_TITLE_FPS=60` (`LAST_30S`, без FG):** **`26.7 render FPS`** (`avg = 37.48 ms`, `p25 = 29.77 ms`, **`32.8%` кадров `<33.33 ms`**, `p95 = 52.62 ms`).
+- **С AMD FSR 3 Frame Generation:** **`52–67 display FPS`** (`2.00×`, `0` пропущенных кадров).
+- **Память и тесты:** `vram_mb = 8.15 GB`, `sh_cp[2] = 11 MB`, **`0` OOM на 16 GB RAM**, **`1,210` автотестов (0 ошибок, 0 предупреждений)**.
+
+> *После обновления с более старых сборок нажмите один раз **Warm Shaders** (`TRANSLATOR_VERSION=5`, формат кэша `VSH3` + шардированный `.plib`).*
 
 ---
 

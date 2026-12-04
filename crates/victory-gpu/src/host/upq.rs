@@ -45,7 +45,7 @@ pub(super) fn on() -> bool {
 const MOST: u64 = 512 << 20;
 
 /// Our buffers are made in sizes of powers of two from this on.
-const LEAST: u64 = 4 << 20;
+const LEAST: u64 = 1 << 20;
 
 /// The size of a new buffer for `total` bytes, or `None` if the one we
 /// have (`have` bytes) holds them.
@@ -278,6 +278,24 @@ pub(super) fn give_back(slot: Slot) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
+    }
+}
+
+/// Retires excess idle copy-queue slots through `bury_lag` under host/VRAM pressure.
+pub(super) fn trim(keep: usize) {
+    let gone: Vec<Slot> = {
+        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(q)) = guard.as_mut() else {
+            return;
+        };
+        if q.free.len() <= keep {
+            return;
+        }
+        q.free.sort_by_key(|s| s.bounce.as_ref().map_or(0, |b| b.1));
+        q.free.split_off(keep)
+    };
+    for slot in gone {
+        super::retire(slot);
     }
 }
 

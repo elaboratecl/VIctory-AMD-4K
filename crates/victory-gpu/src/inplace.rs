@@ -229,7 +229,7 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    if STATS[0].load(Ordering::Relaxed) == 0 && STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
@@ -326,6 +326,14 @@ struct Views {
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
+    /// Title placeholder reservations (`MEM_RESERVE_PLACEHOLDER`), disjoint
+    /// `base -> bytes`: unmapped holes inside these ranges have 0 committed
+    /// bytes unless covered by `views`.
+    placeholders: BTreeMap<usize, usize>,
+    /// Linear page-pool master mappings registered via `RegisterPagePoolX`
+    /// (`[start, end)`), excluded from `VIEWS`/`VIEW_BANKS`/`shown_elsewhere`
+    /// so GPU-only tiled pages are not falsely treated as CPU-aliased.
+    page_pools: Vec<(usize, usize)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -336,7 +344,20 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
+    placeholders: BTreeMap::new(),
+    page_pools: Vec::new(),
 });
+
+/// Bitmask of 4 GiB VA banks (`addr >> 32`, for banks `< 64`) that have ever
+/// had a physical-page view mapped. Lets `port::wanted` skip `VIEWS.read()` on
+/// private-only banks like `0x9_0000_0000`.
+static VIEW_BANKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn bank_has_views(at: usize) -> bool {
+    let bank = at >> 32;
+    bank < 64 && (VIEW_BANKS.load(std::sync::atomic::Ordering::Acquire) & (1u64 << bank)) != 0
+}
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
@@ -380,11 +401,111 @@ pub fn title_memory_section_gone(section: usize) {
     }
 }
 
+fn recompute_view_banks(v: &Views) {
+    let mut mask = 0u64;
+    for (&base, &(bytes, _, _)) in &v.views {
+        let first_bank = base >> 32;
+        let last_bank = base.saturating_add(bytes.saturating_sub(1)) >> 32;
+        for b in first_bank..=last_bank.min(63) {
+            mask |= 1u64 << b;
+        }
+    }
+    VIEW_BANKS.store(mask, std::sync::atomic::Ordering::Release);
+}
+
+fn in_page_pool(pools: &[(usize, usize)], at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    pools.iter().any(|&(ps, pe)| at >= ps && end <= pe)
+}
+
+/// Excludes a linear page-pool master mapping (`RegisterPagePoolX`, e.g.
+/// Pool 4 `[0x71bfaa8]` at `0x9_b600_0000`) from `VIEWS`, `VIEW_BANKS`, and
+/// `shown_elsewhere` so bank-9 Port 1 lookups and Op-2 texture rechecks are
+/// not polluted while Op-0 dual-mapped (`CPU_ARENA` + `GPU_ARENA`) pages stay intact.
+pub(crate) fn note_page_pool(base: usize, len: usize) {
+    if base == 0 || len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    let mut v = views_mut();
+    if !v.page_pools.contains(&(base, end)) {
+        v.page_pools.push((base, end));
+    }
+    let first = v
+        .views
+        .range(..=base)
+        .next_back()
+        .filter(|(b, view)| b.saturating_add(view.0) > base)
+        .map(|(b, _)| *b);
+    let hits: Vec<usize> = first
+        .into_iter()
+        .chain(v.views.range(base.saturating_add(1)..end).map(|(b, _)| *b))
+        .collect();
+    let mut removed_views = 0usize;
+    for vb in hits {
+        let Some(&(bytes, _, _)) = v.views.get(&vb) else {
+            continue;
+        };
+        if vb < base || vb.saturating_add(bytes) > end {
+            continue;
+        }
+        let Some((bytes, section, offset)) = v.views.remove(&vb) else {
+            continue;
+        };
+        removed_views += 1;
+        for k in 0..bytes.div_ceil(K64) {
+            let key = (section, offset + (k * K64) as u64);
+            if let Some(pages) = v.pages.get_mut(&key) {
+                let page = vb + k * K64;
+                let before = pages.len();
+                pages.retain(|&shown| shown != page);
+                let after = pages.len();
+                if after == 0 {
+                    v.pages.remove(&key);
+                }
+                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+            }
+        }
+    }
+    if removed_views > 0 {
+        recompute_view_banks(&v);
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            mb = len >> 20,
+            removed_views,
+            view_banks = format_args!("{:#x}", VIEW_BANKS.load(std::sync::atomic::Ordering::Relaxed)),
+            pages_twice = v.pages_twice,
+            "excluded page-pool master range from VIEW_BANKS and shown_elsewhere"
+        );
+    }
+}
+
+pub(crate) fn forget_page_pool(base: usize, len: usize) {
+    if base == 0 || len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    let mut v = views_mut();
+    v.page_pools.retain(|&p| p != (base, end));
+}
+
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
+        if in_page_pool(&v.page_pools, at, len) {
+            return;
+        }
+        let first_bank = at >> 32;
+        let last_bank = at.saturating_add(len.saturating_sub(1)) >> 32;
+        let mut bank_bits = 0u64;
+        for b in first_bank..=last_bank.min(63) {
+            bank_bits |= 1u64 << b;
+        }
+        if bank_bits != 0 {
+            VIEW_BANKS.fetch_or(bank_bits, std::sync::atomic::Ordering::Release);
+        }
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
@@ -397,6 +518,188 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    // Ordering fix: retire hole-clamped windows *after* `VIEWS` includes this
+    // new mapping so concurrent `loose_create` cannot cache a stale hole-clamped
+    // copy that misses invalidation.
+    crate::shadow::clamped_let_go(at as u64, len as u64);
+}
+
+fn remove_placeholder_range(map: &mut BTreeMap<usize, usize>, at: usize, end: usize) {
+    if map.is_empty() || at >= end {
+        return;
+    }
+    let first = map
+        .range(..=at)
+        .next_back()
+        .filter(|(base, plen)| base.saturating_add(**plen) > at)
+        .map(|(base, _)| *base);
+    let hits: Vec<usize> = first
+        .into_iter()
+        .chain(map.range(at.saturating_add(1)..end).map(|(base, _)| *base))
+        .collect();
+    for base in hits {
+        let Some(plen) = map.remove(&base) else {
+            continue;
+        };
+        let pend = base.saturating_add(plen);
+        if base < at {
+            map.insert(base, at - base);
+        }
+        if pend > end {
+            map.insert(end, pend - end);
+        }
+    }
+}
+
+/// Outer `[min, max)` bounds of all registered placeholder ranges so
+/// `placeholder_cleared` skips `VIEWS.write()` on allocations outside placeholders.
+static PLACEHOLDER_BOUNDS: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(usize::MAX),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+fn placeholder_overlaps(placeholders: &BTreeMap<usize, usize>, at: usize, end: usize) -> bool {
+    if placeholders.is_empty() || at >= end {
+        return false;
+    }
+    if placeholders
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(base, plen)| base.saturating_add(*plen) > at)
+    {
+        return true;
+    }
+    placeholders.range(at.saturating_add(1)..end).next().is_some()
+}
+
+/// The runtime reserved `[at, at + len)` as a placeholder for physical-page views.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if at == 0 || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    PLACEHOLDER_BOUNDS[0].fetch_min(at, std::sync::atomic::Ordering::Release);
+    PLACEHOLDER_BOUNDS[1].fetch_max(end, std::sync::atomic::Ordering::Release);
+    let mut v = views_mut();
+    remove_placeholder_range(&mut v.placeholders, at, end);
+    v.placeholders.insert(at, len);
+}
+
+/// The runtime committed non-placeholder memory or freed `[at, at + len)`.
+pub(crate) fn placeholder_cleared(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Acquire;
+    if at == 0 {
+        return;
+    }
+    let lo = PLACEHOLDER_BOUNDS[0].load(Acquire);
+    let hi = PLACEHOLDER_BOUNDS[1].load(Acquire);
+    let end = if len == 0 { at.saturating_add(1) } else { at.saturating_add(len) };
+    if lo >= hi || at >= hi || end <= lo {
+        return;
+    }
+    {
+        let v = views();
+        if v.placeholders.is_empty() {
+            return;
+        }
+        let hit = if len == 0 {
+            v.placeholders.contains_key(&at)
+        } else {
+            placeholder_overlaps(&v.placeholders, at, end)
+        };
+        if !hit {
+            return;
+        }
+    }
+    let mut v = views_mut();
+    if v.placeholders.is_empty() {
+        return;
+    }
+    if len == 0 {
+        v.placeholders.remove(&at);
+    } else {
+        remove_placeholder_range(&mut v.placeholders, at, end);
+    }
+}
+
+/// Single-lock helper for `shadow::loose_create`: returns both (1) the Port 1
+/// single-section contiguous stretch `(run_start, run_bytes)` + the `Cover`
+/// immediately after `min(run_end, lim_end)`, and (2) when `[lim_start, lim_end)`
+/// lies inside a registered placeholder region, the VA-contiguous mapped view
+/// span `(m_start, m_end)` covering `[at, at + len)` so D3D12 `LOOSE` copies
+/// do not allocate 4 MiB across unmapped placeholder holes.
+pub(crate) fn window_clamp_info(
+    at: usize,
+    len: usize,
+    lim_start: usize,
+    lim_end: usize,
+) -> (Option<(usize, usize, Cover)>, Option<(usize, usize)>) {
+    let req_end = at.saturating_add(len.max(1));
+    let v = views();
+    let stretch_info = stretch_in(&v.views, at, len.max(1)).map(|(run_start, run_bytes, _, _)| {
+        let c_end = run_start.saturating_add(run_bytes).min(lim_end);
+        let next_cov = cover_in(&v.views, c_end, 1);
+        (run_start, run_bytes, next_cov)
+    });
+    let mapped_span = if placeholder_overlaps(&v.placeholders, lim_start, lim_end) {
+        v.views
+            .range(..=at)
+            .next_back()
+            .filter(|(b, view)| b.saturating_add(view.0) > at)
+            .and_then(|(&first_base, first_view)| {
+                let mut m_start = first_base;
+                let mut m_end = first_base.saturating_add(first_view.0);
+                while m_start > lim_start {
+                    let Some((&pb, pv)) = v.views.range(..m_start).next_back() else {
+                        break;
+                    };
+                    if pb.saturating_add(pv.0) != m_start {
+                        break;
+                    }
+                    m_start = pb;
+                }
+                while m_end < lim_end {
+                    let Some(nv) = v.views.get(&m_end) else {
+                        break;
+                    };
+                    if nv.0 == 0 {
+                        break;
+                    }
+                    m_end = m_end.saturating_add(nv.0);
+                }
+                let m_start = m_start.max(lim_start);
+                let m_end = m_end.min(lim_end);
+                (m_start <= at && req_end <= m_end && m_end > m_start && (m_end - m_start) < (lim_end - lim_start))
+                    .then_some((m_start, m_end))
+            })
+    } else {
+        None
+    };
+    (stretch_info, mapped_span)
+}
+
+fn placeholder_covers(placeholders: &BTreeMap<usize, usize>, at: usize, end: usize) -> bool {
+    if placeholders.is_empty() || at >= end {
+        return false;
+    }
+    let Some((&base, &plen)) = placeholders.range(..=at).next_back() else {
+        return false;
+    };
+    let mut reached = base.saturating_add(plen);
+    if reached <= at {
+        return false;
+    }
+    while reached < end {
+        let Some(&next_len) = placeholders.get(&reached) else {
+            return false;
+        };
+        let next = reached.saturating_add(next_len);
+        if next <= reached {
+            return false;
+        }
+        reached = next;
+    }
+    true
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -519,7 +822,13 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
             any = true;
         }
     }
-    any.then_some(there)
+    if any {
+        return Some(there);
+    }
+    if len > 0 && placeholder_covers(&v.placeholders, at, end) {
+        return Some(0);
+    }
+    None
 }
 
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
@@ -1444,6 +1753,32 @@ pub(crate) mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::Run(77, 4 * K64 as u64));
         views_gone(at + 4 * K64, K64);
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
+    }
+
+    #[test]
+    fn page_pool_excluded_from_view_banks_and_shown_elsewhere_while_op0_preserved() {
+        let pool_va = 0x9_b600_0000usize;
+        let cpu_va = 0x1_0000_0000usize;
+        let gpu_op2_va = 0x5_0000_0000usize;
+        let gpu_op0_va = 0x5_0001_0000usize;
+        let sec = 0xdead_beefusize;
+        title_memory_view(pool_va, 2 * K64, sec, 0);
+        title_memory_view(gpu_op2_va, K64, sec, 0);
+        title_memory_view(cpu_va, K64, sec, K64 as u64);
+        title_memory_view(gpu_op0_va, K64, sec, K64 as u64);
+        assert!(!shown_elsewhere(gpu_op2_va, gpu_op2_va + K64).is_empty());
+        assert!(!shown_elsewhere(gpu_op0_va, gpu_op0_va + K64).is_empty());
+
+        note_page_pool(pool_va, 2 * K64);
+        // Op-2 page was only aliased by the linear page-pool master -> no longer shown_elsewhere.
+        assert!(shown_elsewhere(gpu_op2_va, gpu_op2_va + K64).is_empty());
+        // Op-0 page is genuinely dual-mapped (CPU_ARENA + GPU_ARENA) -> still detected!
+        assert_eq!(shown_elsewhere(gpu_op0_va, gpu_op0_va + K64), vec![(gpu_op0_va, vec![cpu_va])]);
+
+        views_gone(gpu_op2_va, K64);
+        views_gone(cpu_va, K64);
+        views_gone(gpu_op0_va, K64);
+        forget_page_pool(pool_va, 2 * K64);
     }
 
     /// Only private memory committed whole, read-write, is taken for a part.

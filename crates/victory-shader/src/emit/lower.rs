@@ -59,6 +59,9 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Whether the shader accesses buffer views picked from the view heap
+    /// (`RootType::ResourceHeap`), even when `SLOT_STRIDES` (`t255`) is elided.
+    pub uses_heap_buffers: bool,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -150,9 +153,18 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 }
 
 fn lower_counted_pruned(parts: &Parts, counted: bool, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
+    let bvh_lift = if super::hwrt_shaders_enabled() && !parts.res.bvh.is_empty() {
+        match crate::bvh_lift::analyze(parts.p, parts.st, parts.res, parts.native) {
+            Ok(plan) if !plan.is_empty() => Some(plan),
+            Ok(_) => None,
+            Err(why) => return Err(ShaderError::Unsupported { offset: 0, what: why }),
+        }
+    } else {
+        None
+    };
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad, keep).run(counted) {
+        match Lower::new(parts, &bad, keep, bvh_lift.as_ref()).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -298,6 +310,34 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Exact `(inv_hi, inv_lo)` f32 bit patterns for `1 / (2^w - 1)` (`w = 1..=16`)
+/// such that RDNA2 fused `FMad(f, inv_hi, f * inv_lo)` produces the exact
+/// nearest-even f32 of `a / (2^w - 1)` for every integer `|a| <= 2^w - 1`
+/// (0 ULP across all 131,069 UNORM and SNORM codes, including `0.0`, `1.0`,
+/// and `-1.0`).
+pub(super) fn fmad_norm_recip(w: u32) -> (u32, u32) {
+    const TABLE: [(u32, u32); 16] = [
+        (0x3f80_0000, 0x0000_0000), // w=1,  d=1
+        (0x3eaa_aaab, 0xb22a_aaab), // w=2,  d=3
+        (0x3e12_4925, 0xb1db_6db7), // w=3,  d=7
+        (0x3d88_8889, 0xb16e_eeef), // w=4,  d=15
+        (0x3d04_2108, 0x3084_2108), // w=5,  d=31
+        (0x3c82_0821, 0xb07b_efbf), // w=6,  d=63
+        (0x3c01_0204, 0x2e01_0204), // w=7,  d=127
+        (0x3b80_8081, 0xaf7e_feff), // w=8,  d=255
+        (0x3b00_4020, 0x2d80_4020), // w=9,  d=511
+        (0x3a80_2008, 0x2b80_2008), // w=10, d=1023
+        (0x3a00_1002, 0x2980_1002), // w=11, d=2047
+        (0x3980_0801, 0xad7f_efff), // w=12, d=4095
+        (0x3900_0400, 0x2c00_0400), // w=13, d=8191
+        (0x3880_0200, 0x2a80_0200), // w=14, d=16383
+        (0x3800_0100, 0x2900_0100), // w=15, d=32767
+        (0x3780_0080, 0x2780_0080), // w=16, d=65535
+    ];
+    debug_assert!((1..=16).contains(&w), "width {w} out of FMad norm range");
+    TABLE[(w - 1) as usize]
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -343,6 +383,12 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// Heap slot indices already clamped to `SLOT_STRIDES_COUNT - 1` (`0x1fffff`)
+    /// by `slot_word`, by block and descriptor load, so `raw_twin` drops the
+    /// redundant `0x3fffff` clamp on `idxen` buffer loads.
+    clamped_slots: HashMap<(usize, Site, u8), V>,
+    /// Whether the shader accesses any `RootType::ResourceHeap` buffer view.
+    uses_heap_buffers: bool,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -435,6 +481,31 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// DXR 1.1 HWRT `RayQuery` lifting plan (`None` when RT-OFF).
+    bvh_lift: Option<&'a crate::bvh_lift::LiftPlan>,
+    /// Lifted TLAS `HostHeap` slot per TLAS descriptor load site: `(slot_val, nonuniform)`.
+    rtas_slots: HashMap<Site, (V, bool)>,
+    /// Committed `RayQuery` values produced at each lifted region's `merge_blk` (by `region_idx`).
+    lifted_hits: HashMap<usize, LiftedHit>,
+}
+
+/// Committed `RayQuery` SSA values (all `i32` / bitcast `f32`) available after a lifted region.
+#[derive(Clone)]
+struct LiftedHit {
+    status: V,
+    ray_t: V,
+    bary_u: V,
+    bary_v: V,
+    front_face_byte: V,
+    front_face_bool: V,
+    inst_idx: V,
+    inst_id: V,
+    geom_idx: V,
+    prim_idx: V,
+    contrib: V,
+    o2w: [[V; 4]; 3],
+    w2o: [[V; 4]; 3],
+    tri_verts: Option<[[V; 3]; 3]>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1944,7 +2015,12 @@ fn code_table_start(
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, keep: Option<&KeptOutputs>) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        keep: Option<&KeptOutputs>,
+        bvh_lift: Option<&'a crate::bvh_lift::LiftPlan>,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -2249,6 +2325,8 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             strides: HashMap::new(),
+            clamped_slots: HashMap::new(),
+            uses_heap_buffers: false,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -2308,6 +2386,9 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            bvh_lift,
+            rtas_slots: HashMap::new(),
+            lifted_hits: HashMap::new(),
         }
     }
 
@@ -2382,6 +2463,10 @@ impl<'a> Lower<'a> {
         };
         self.root_copy = None;
         let name = inst.name();
+        if let Some(handled) = self.try_lifted_memory_load(inst, (b, i), false)? {
+            let _ = handled;
+            return Ok(());
+        }
         if self.scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY) {
             return self.memory_flat(inst, b, i);
         }
@@ -2424,7 +2509,8 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            let uniform = a.dynamic.is_none();
+            match self.root_memory(&src, off, guard, false, uniform) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -2939,6 +3025,12 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if self
+                .bvh_lift
+                .is_some_and(|pl| pl.skipped_blocks.contains(&b))
+            {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
@@ -2947,6 +3039,11 @@ impl<'a> Lower<'a> {
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
+            if self.bvh_lift.as_ref().is_some_and(|pl| {
+                pl.region_by_header.contains_key(&b) || pl.skipped_blocks.contains(&b)
+            }) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2965,6 +3062,21 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            if self
+                .bvh_lift
+                .as_ref()
+                .is_some_and(|pl| pl.skipped_blocks.contains(&b))
+            {
+                continue;
+            }
+            if let Some(region_idx) = self
+                .bvh_lift
+                .as_ref()
+                .and_then(|pl| pl.region_by_header.get(&b).copied())
+            {
+                self.emit_lifted_region(region_idx)?;
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -3017,12 +3129,15 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let uses_heap_buffers =
+            self.uses_heap_buffers || root_srvs.contains(&super::shader::SLOT_STRIDES);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         Ok(Lowered {
             wave_size,
+            uses_heap_buffers,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -3699,6 +3814,7 @@ impl<'a> Lower<'a> {
         let base = self.s.m.i32(VIEW_ADDRESSES);
         let byte = self.s.m.bin(c, Bin::Add, byte, base);
         let h = self.s.root_srv_handle(SLOT_STRIDES);
+        self.uses_heap_buffers = true;
         let words = self.raw_dwords(h, byte, 2);
         Ok(Some((words[0], words[1])))
     }
@@ -3732,6 +3848,10 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        self.memory_with(lo, hi, guard, store, false)
+    }
+
+    fn memory_with(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, uniform: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3805,7 +3925,10 @@ impl<'a> Lower<'a> {
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let nonuniform = !(uniform && super::uniform_memory());
+        let h = self
+            .s
+            .heap_handle(c, slot, false, nonuniform, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3839,7 +3962,14 @@ impl<'a> Lower<'a> {
     /// another block.
     /// shortcut: an access of several dwords is taken not to cross the end
     /// of a host copy (the builder's records lie on their size).
-    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+    fn root_memory(
+        &mut self,
+        src: &Source,
+        off: V,
+        guard: Option<V>,
+        store: bool,
+        uniform: bool,
+    ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3862,7 +3992,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte) = self.memory_with(sum, hi, guard, store, uniform);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -4096,7 +4226,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+            let (h, byte) = self.memory_with(lo, hi, None, false, true);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -4502,6 +4632,12 @@ impl<'a> Lower<'a> {
         let h = self
             .s
             .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        if host_rdna() & super::rdna::PKRTZ != 0 && super::native_f16() {
+            // On AMD RDNA, `dx.op.legacyF32ToF16` lowers directly to
+            // `v_cvt_pkrtz_f16_f32` (round toward zero), including clamping
+            // finite overflow to ±65504 and preserving ±inf/NaN.
+            return h;
+        }
         let back = self
             .s
             .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
@@ -6159,6 +6295,16 @@ impl<'a> Lower<'a> {
             // program where its results are needed, and two trace programs
             // came out without their test that way.
             Fields::Image { .. } if name.starts_with("image_bvh") => {
+                if super::hwrt_shaders_enabled()
+                    && self.x.res.bvh.iter().any(|&(s, k)| {
+                        s == (b, i) && matches!(k, crate::resource::BvhNodes::Memory { .. })
+                    })
+                {
+                    return Err(unsupported(
+                        offset,
+                        "unlifted image_bvh in VICTORY_RT_MODE=hw",
+                    ));
+                }
                 return self
                     .bvh(inst, b, i)
                     .map_err(|why| unsupported(offset, why));
@@ -6908,6 +7054,10 @@ impl<'a> Lower<'a> {
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
+        if let Some(handled) = self.try_lifted_memory_load(inst, site, true)? {
+            let _ = handled;
+            return Ok(());
+        }
         if self.scalar.get(&site).is_some_and(|a| a.param == MEMORY) {
             return self.memory_smem(inst);
         }
@@ -6965,6 +7115,23 @@ impl<'a> Lower<'a> {
         // The host's table of strides by heap slot tells a buffer view
         // (not 0) from anything else, which is still read as a constant
         // buffer; only the load that fits the slot runs.
+        // When raw-twin constant buffers are active (`constants_raw() && raw_views() != 0`),
+        // both the buffer (`stride != 0`) and constant (`stride == 0`) branches read the same
+        // raw-twin view (`(11, 0)`) with `raw_dwords`, so short-circuit without loading `t255`
+        // (`SLOT_STRIDES`) or branching, while still flagging `uses_heap_buffers` for the host.
+        if kind.is_none()
+            && super::elide_t255()
+            && super::shader::constants_raw()
+            && super::shader::raw_views() != 0
+            && self.is_resource_heap(src)
+        {
+            self.uses_heap_buffers = true;
+            let h = self.handle(site, src, false, (11, 0))?;
+            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let picked = match kind {
             None => self.slot_stride(src)?,
             Some(_) => None,
@@ -7038,7 +7205,7 @@ impl<'a> Lower<'a> {
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
+            let h = match self.root_memory(src, addr, None, false, true) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -7238,6 +7405,34 @@ impl<'a> Lower<'a> {
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
+            }
+            // In HWRT mode (`VICTORY_RT_MODE=hw`), a lifted TLAS descriptor load resolves
+            // directly to a 1-dword `USER_RTAS_SLOT` (`0x107`) for static `Table` slots, or
+            // directly to `heap_index` for dynamic `HostHeap` RTAS SRVs (0 `VIEW_ADDRESSES` /
+            // 0 `SLOT_MEMORY`).
+            if count <= 4
+                && let Some(tlas) = self
+                    .bvh_lift
+                    .as_ref()
+                    .and_then(|pl| pl.tlas_loads.get(&site).copied())
+            {
+                let (slot_val, nonuniform) = self.resolve_tlas_slot(tlas)?;
+                self.rtas_slots.insert(site, (slot_val, nonuniform));
+                let zero = self.s.m.i32(0);
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    match k {
+                        0 => self.write(inst, reg, slot_val, None),
+                        1 => self.write(inst, reg, zero, None),
+                        _ => {
+                            if let Some(v) = inst.write(reg) {
+                                self.vals.insert(v, Val::Missing(OTHER));
+                                self.stale.insert(v);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
             }
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
@@ -7726,47 +7921,79 @@ impl<'a> Lower<'a> {
             let x = match numeric {
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
-                    let q = if w <= 16 {
-                        let q = self.norm_quotient(field, w);
-                        self.as_float(q)
-                    } else {
+                    if w <= 16 && host_rdna() != 0 && super::fmad_norm() {
                         let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                        let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
-                    };
-                    let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::EQ, field, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    float(self, q)
+                        let q = if w == 1 {
+                            f
+                        } else {
+                            let (hi_bits, lo_bits) = fmad_norm_recip(w);
+                            let inv_hi = self.s.m.f32(hi_bits);
+                            let inv_lo = self.s.m.f32(lo_bits);
+                            let lo = self.s.m.bin(c, Bin::Mul, f, inv_lo);
+                            self.fmad(f, inv_hi, lo)
+                        };
+                        float(self, q)
+                    } else {
+                        let q = if w <= 16 {
+                            let q = self.norm_quotient(field, w);
+                            self.as_float(q)
+                        } else {
+                            let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
+                            let max = self.s.m.f32((top as f32).to_bits());
+                            self.s.m.bin(c, Bin::SDiv, f, max)
+                        };
+                        let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::EQ, field, high);
+                        let q = self.s.m.select(c, at_top, one, q);
+                        float(self, q)
+                    }
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    let q = if w <= 17 {
-                        // The magnitude's quotient, signed (codes at and
-                        // below -top are -1.0 below).
-                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
-                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
-                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
-                        let m = self.s.m.select(c, neg, minus, s);
-                        let q = self.norm_quotient(m, w - 1);
-                        let sign = self.s.m.select(c, neg, sign, zero);
-                        let q = self.s.m.bin(c, Bin::Or, q, sign);
-                        self.as_float(q)
+                    if w <= 17 && host_rdna() != 0 && super::fmad_norm() {
+                        let low = self.s.m.i32(top.wrapping_neg());
+                        let i32t = self.s.t.i32;
+                        // `dx.op.binary.i32` IMax = 37: clamps -(top + 1) to -top.
+                        let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[s, low]);
+                        let f = self.s.m.cast(c, Cast::SiToFp, clamped, f32t);
+                        let q = if w <= 2 {
+                            f
+                        } else {
+                            let (hi_bits, lo_bits) = fmad_norm_recip(w - 1);
+                            let inv_hi = self.s.m.f32(hi_bits);
+                            let inv_lo = self.s.m.f32(lo_bits);
+                            let lo = self.s.m.bin(c, Bin::Mul, f, inv_lo);
+                            self.fmad(f, inv_hi, lo)
+                        };
+                        float(self, q)
                     } else {
-                        let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
-                        let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
-                    };
-                    // The lowest value is -1.0 too, as is the one above it.
-                    let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::SGE, s, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    let low = self.s.m.i32(top.wrapping_neg());
-                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
-                    let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
-                    let q = self.s.m.select(c, at_bottom, minus_one, q);
-                    float(self, q)
+                        let q = if w <= 17 {
+                            // The magnitude's quotient, signed (codes at and
+                            // below -top are -1.0 below).
+                            let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
+                            let neg = self.s.m.cmp(c, pred::SLT, s, zero);
+                            let minus = self.s.m.bin(c, Bin::Sub, zero, s);
+                            let m = self.s.m.select(c, neg, minus, s);
+                            let q = self.norm_quotient(m, w - 1);
+                            let sign = self.s.m.select(c, neg, sign, zero);
+                            let q = self.s.m.bin(c, Bin::Or, q, sign);
+                            self.as_float(q)
+                        } else {
+                            let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
+                            let max = self.s.m.f32((top as f32).to_bits());
+                            self.s.m.bin(c, Bin::SDiv, f, max)
+                        };
+                        // The lowest value is -1.0 too, as is the one above it.
+                        let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::SGE, s, high);
+                        let q = self.s.m.select(c, at_top, one, q);
+                        let low = self.s.m.i32(top.wrapping_neg());
+                        let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                        let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
+                        let q = self.s.m.select(c, at_bottom, minus_one, q);
+                        float(self, q)
+                    }
                 }
                 Numeric::Uscaled => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
@@ -8061,6 +8288,60 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// Whether `src` is a scalar load from the dynamic view heap (`RootType::ResourceHeap`).
+    fn is_resource_heap(&self, src: &Source) -> bool {
+        let Source::Loaded { load, .. } = src else {
+            return false;
+        };
+        self.scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::ResourceHeap)
+    }
+
+    /// Whether any leaf of `src` loads from the dynamic view heap (`RootType::ResourceHeap`).
+    fn has_resource_heap_leaf(&self, src: &Source) -> bool {
+        src.leaves().into_iter().any(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap),
+            _ => false,
+        })
+    }
+
+    /// Whether `Source::Loaded { load, first }` is a statically indexed
+    /// `RootType::Table` view whose range is host-bounded at bind time
+    /// (`table_base + max_static_slot < views - 1`, else null table), so its
+    /// shader-side `VIEW_LIMIT` clamp can be elided.
+    fn is_bounded_table_load(&self, load: Site, first: u8, sampler: bool) -> bool {
+        if sampler || !super::elide_table_clamp() || self.x.res.waterfall.loads.contains(&load) {
+            return false;
+        }
+        let Some(a) = self.scalar.get(&load) else {
+            return false;
+        };
+        if a.dynamic.is_some() {
+            return false;
+        }
+        let Some(rp) = self.x.native.layout.get(a.param) else {
+            return false;
+        };
+        if rp.root != RootType::Table {
+            return false;
+        }
+        let Some(byte_off) = a.offset.checked_add(4 * u32::from(first)) else {
+            return false;
+        };
+        let slot = byte_off >> 5;
+        self.x.native.used.iter().any(|u| {
+            u.root == RootType::Table
+                && u.user_data == rp.user_data
+                && slot <= u.table_offset_dwords / 8
+        })
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -8069,17 +8350,39 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        if !sampler
+            && matches!(props.0 & 0xFF, 10 | 11 | 12 | 13)
+            && self.has_resource_heap_leaf(src)
+        {
+            self.uses_heap_buffers = true;
+        }
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
+                let (index, pre_bounded) = if !sampler
+                    && super::elide_t255()
+                    && let Some(&clamped) = self.clamped_slots.get(&(self.cur, *load, *first))
+                    && (super::shader::raw_views() >= super::shader::SLOT_STRIDES_COUNT
+                        || (super::shader::raw_views() == 0
+                            && super::shader::view_heap_limit()
+                                >= super::shader::SLOT_STRIDES_COUNT - 1))
+                {
+                    // Already clamped to `SLOT_STRIDES_COUNT - 1` (`0x1fffff`) by
+                    // `slot_word` in this block; drop the redundant `0x3fffff` clamp.
+                    (clamped, true)
+                } else {
+                    let index = self.heap_index(*load, *first, sampler)?;
+                    let pre_bounded =
+                        !per_lane && self.is_bounded_table_load(*load, *first, sampler);
+                    (index, pre_bounded)
+                };
+                let (index, bounded) = self.raw_twin(src, index, sampler, props, pre_bounded);
                 let h = self
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
@@ -8129,7 +8432,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
+                let (index, bounded) = self.raw_twin(src, phi, sampler, props, false);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
             Source::Select { scc, args } => {
@@ -8148,7 +8451,7 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.raw_twin(src, index, sampler, props, false);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -8156,7 +8459,7 @@ impl<'a> Lower<'a> {
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.raw_twin(src, index, sampler, props, false);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
         }
@@ -8174,7 +8477,14 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    fn raw_twin(
+        &mut self,
+        src: &Source,
+        index: V,
+        sampler: bool,
+        props: (u32, u32),
+        pre_bounded: bool,
+    ) -> (V, bool) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
@@ -8191,15 +8501,21 @@ impl<'a> Lower<'a> {
                 })
         };
         if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
-            return (index, false);
+            return (index, pre_bounded);
         }
         let c = self.cur;
-        let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
-        let i32t = self.s.t.i32;
-        // (As `dx.op.binary` UMin, see `heap_handle`.)
-        let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        self.s.m.tag(index, Tag::Clamp);
-        (self.s.m.bin(c, Bin::Or, index, first), true)
+        let first_v = self.s.m.i32(first);
+        let index = if pre_bounded {
+            index
+        } else {
+            let last = self.s.m.i32(first - 1);
+            let i32t = self.s.t.i32;
+            // (As `dx.op.binary` UMin, see `heap_handle`.)
+            let v = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.s.m.tag(v, Tag::Clamp);
+            v
+        };
+        (self.s.m.bin(c, Bin::Or, index, first_v), true)
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
@@ -8423,6 +8739,15 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
         self.s.m.tag(slot, Tag::Clamp);
+        self.clamped_slots.insert(key, slot);
+        if super::elide_t255() {
+            // Evict any pre-`slot_word` handle cached by `descriptor_data` so
+            // subsequent `idxen` buffer ops reuse `slot` (`0x1fffff`) directly
+            // instead of keeping a redundant `0x3fffff` clamp live.
+            self.handles
+                .retain(|k, _| !(k.0 == self.cur && k.1 == *load && k.2 == *first && !k.3));
+        }
+        self.uses_heap_buffers = true;
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
@@ -10298,8 +10623,12 @@ impl<'a> Lower<'a> {
                 } else {
                     x
                 };
-                let m = self.s.m.i32(0xFFFF);
-                let x = self.s.m.bin(c, Bin::And, x, m);
+                let x = if super::native_f16() {
+                    x
+                } else {
+                    let m = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, x, m)
+                };
                 self.s
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
             } else {
@@ -10671,8 +11000,12 @@ impl<'a> Lower<'a> {
                     }
                 }
             };
-            let m = self.s.m.i32(0xFFFF);
-            halves.push(self.s.m.bin(c, Bin::And, r, m));
+            if (float || high) && super::native_f16() {
+                halves.push(r);
+            } else {
+                let m = self.s.m.i32(0xFFFF);
+                halves.push(self.s.m.bin(c, Bin::And, r, m));
+            }
         }
         let k16 = self.s.m.i32(16);
         let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
@@ -12668,14 +13001,20 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
-            && let Some(element) = index
+        if let Some(element) = index
             && !typed
             && used.is_none()
+            && let Some(stride) = self.slot_stride(src)?
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
             off = self.s.m.bin(c, Bin::Add, at, off);
             index = None;
+        } else if super::elide_t255() {
+            if self.is_resource_heap(src) {
+                self.uses_heap_buffers = true;
+            }
+        } else {
+            let _ = self.slot_stride(src)?;
         }
         // A structured buffer by its used-resource entry's stride: raw
         // bytes too. The host makes its buffer views raw (a raw read
@@ -12732,7 +13071,12 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            let uniform = !*idxen
+                && !*offen
+                && matches!(src, Source::Built { address, .. } if address.dynamic.is_none());
+            if let Some((_, byte)) =
+                self.root_memory(src, off, guard, store || atomic.is_some(), uniform)
+            {
                 off = byte;
             }
         }
@@ -13595,7 +13939,17 @@ impl<'a> Lower<'a> {
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                let x = match self.boolean(args[n], qb) {
+                    Ok(x) => x,
+                    Err(_)
+                        if self.bvh_lift.as_ref().is_some_and(|pl| {
+                            pl.regions.iter().any(|r| r.exit_pred == q && r.exit_block == b)
+                        }) =>
+                    {
+                        self.s.m.bool(true)
+                    }
+                    Err(w) => return Err(unsupported(offset, w)),
+                };
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
@@ -13722,6 +14076,859 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(phi, incoming);
         }
         Ok(())
+    }
+
+    // ---- DXR 1.1 HWRT RayQuery lifting helpers ----
+
+    /// Resolves a lifted [`crate::bvh_lift::TlasSource`] to `(host_heap_slot: V, nonuniform: bool)`.
+    fn resolve_tlas_slot(&mut self, tlas: crate::bvh_lift::TlasSource) -> Result<(V, bool), Why> {
+        use crate::bvh_lift::TlasSource;
+        match tlas {
+            TlasSource::StaticTable { slot, dword, .. } => {
+                let w = self.host_word(RootType::Other(super::shader::USER_RTAS_SLOT), slot, dword);
+                Ok((w, false))
+            }
+            TlasSource::DynamicHeap { load_site } => {
+                let idx = self.heap_index(load_site, 0, false)?;
+                Ok((idx, true))
+            }
+        }
+    }
+
+    /// Selects a committed [`crate::bvh_lift::CommittedField`] from a previously emitted [`LiftedHit`].
+    fn read_lifted_field(&mut self, hit: &LiftedHit, field: crate::bvh_lift::CommittedField) -> V {
+        use crate::bvh_lift::CommittedField;
+        match field {
+            CommittedField::Status => hit.status,
+            CommittedField::RayT => hit.ray_t,
+            CommittedField::Barycentric(0) => hit.bary_u,
+            CommittedField::Barycentric(_) => hit.bary_v,
+            CommittedField::FrontFaceByte => hit.front_face_byte,
+            CommittedField::FrontFaceBool => hit.front_face_bool,
+            CommittedField::InstanceIndex => hit.inst_idx,
+            CommittedField::InstanceId => hit.inst_id,
+            CommittedField::GeometryIndex => hit.geom_idx,
+            CommittedField::GeometryIndexShifted8 => {
+                let k8 = self.s.m.i32(8);
+                self.s.m.bin(self.cur, Bin::Shl, hit.geom_idx, k8)
+            }
+            CommittedField::PrimitiveIndex => hit.prim_idx,
+            CommittedField::InstanceContribution => hit.contrib,
+            CommittedField::ObjectToWorld { row, col } => {
+                hit.o2w[(row as usize).min(2)][(col as usize).min(3)]
+            }
+            CommittedField::WorldToObject { row, col } => {
+                hit.w2o[(row as usize).min(2)][(col as usize).min(3)]
+            }
+            CommittedField::TriangleVertex { vertex, comp } => hit
+                .tri_verts
+                .map(|tv| tv[(vertex as usize).min(2)][(comp as usize).min(2)])
+                .unwrap_or_else(|| self.s.m.i32(0)),
+            CommittedField::ConstZero => self.s.m.i32(0),
+        }
+    }
+
+    /// Intercepts `TLAS_VA + 0x30` header loads and post-hit `MEMORY` loads in `VICTORY_RT_MODE=hw`
+    /// so lifted shaders have 0 `SLOT_MEMORY` / `SLOT_FAULTS` references.
+    fn try_lifted_memory_load(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        scalar: bool,
+    ) -> Result<Option<()>, Why> {
+        let elided_header = self.bvh_lift.as_ref().and_then(|pl| {
+            pl.elided_header_loads
+                .get(&site)
+                .copied()
+                .map(|ts| (ts, pl.tlas_loads.get(&ts).copied()))
+        });
+        // 1. Elide `TLAS_VA + 0x30` (`root_node_ptr`) header load -> `select(tlas_slot != 0, 1, 0)`.
+        if let Some((tlas_load_site, tlas_src)) = elided_header {
+            let tlas_slot = if let Some(&(slot, _)) = self.rtas_slots.get(&tlas_load_site) {
+                slot
+            } else if let Some(tlas) = tlas_src {
+                let (slot, nu) = self.resolve_tlas_slot(tlas)?;
+                self.rtas_slots.insert(tlas_load_site, (slot, nu));
+                slot
+            } else {
+                self.s.m.i32(0)
+            };
+            let c = self.cur;
+            let zero = self.s.m.i32(0);
+            let one = self.s.m.i32(1);
+            let non_null = self.s.m.cmp(c, pred::NE, tlas_slot, zero);
+            let root = self.s.m.select(c, non_null, one, zero);
+            let guard = if scalar { None } else { self.memory_guard(site.0, site.1)? };
+            match &inst.fields {
+                Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } => {
+                    self.write(inst, Reg::V(*reg), root, guard);
+                }
+                Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } => {
+                    self.write(inst, Reg::S(*code), root, None);
+                }
+                _ => {}
+            }
+            return Ok(Some(()));
+        }
+
+        // 2. Rewrite post-hit `MEMORY` loads (CommittedObjectToWorld3x4, InstanceID, GeomIdx,
+        //    PrimIdx, or `0x43312210` VBuffer triangle vertices from `t252`).
+        let post_hit = self
+            .bvh_lift
+            .as_ref()
+            .and_then(|pl| pl.post_hit_rewrites.get(&site).cloned());
+        if let Some(rw) = post_hit {
+            let hit = self
+                .lifted_hits
+                .get(&rw.region_idx)
+                .cloned()
+                .ok_or("bvh_lift: post-hit rewrite before region emission")?;
+            let guard = if scalar { None } else { self.memory_guard(site.0, site.1)? };
+            match &inst.fields {
+                Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } => {
+                    for (k, &field) in rw.fields.iter().enumerate() {
+                        let x = self.read_lifted_field(&hit, field);
+                        self.write(inst, Reg::V(*reg + k as u8), x, guard);
+                    }
+                }
+                Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } => {
+                    for (k, &field) in rw.fields.iter().enumerate() {
+                        let x = self.read_lifted_field(&hit, field);
+                        self.write(inst, Reg::S(*code + k as u8), x, None);
+                    }
+                }
+                _ => {}
+            }
+            return Ok(Some(()));
+        }
+
+        // 3. Elide dead/replaced BVH metadata loads (`BLAS_hdr + 60`, `tri_node + 60`).
+        let elided_mem = self
+            .bvh_lift
+            .as_ref()
+            .is_some_and(|pl| pl.elided_memory_loads.contains(&site));
+        if elided_mem {
+            let zero = self.s.m.i32(0);
+            let guard = if scalar { None } else { self.memory_guard(site.0, site.1)? };
+            for &(reg, _) in &inst.writes {
+                if !matches!(reg, Reg::Scc | Reg::S(106..=127)) {
+                    self.write(inst, reg, zero, if matches!(reg, Reg::V(_)) { guard } else { None });
+                }
+            }
+            return Ok(Some(()));
+        }
+
+        Ok(None)
+    }
+
+    /// Emits a complete DXIL 1.6 `RayQuery` sequence replacing the Xbox traversal loop of `region_idx`:
+    /// - gates `TraceRayInline(179)` on `tlas_slot != 0` so null RTAS returns `COMMITTED_NOTHING` cleanly,
+    /// - executes `allocateRayQuery(178)` -> `createHandleFromHeap(218)` + `annotateHandle(216,{16,0})`
+    ///   -> `TraceRayInline(179)` -> `Proceed(180)` (with optional `CandidateType(185)==0 -> CommitNonOpaqueTriangleHit(182)`),
+    /// - queries committed state (`184/188/189/192/194/200/207/208/209/210/215`) and optionally
+    ///   fetches resident triangle vertices via `SLOT_RT_GEOM_TABLE` (`t252`),
+    /// - merges committed vs null-RTAS miss outputs at `merge_blk` and branches to `exit_block`.
+    fn emit_lifted_region(&mut self, region_idx: usize) -> Result<(), Stop> {
+        let region = self
+            .bvh_lift
+            .as_ref()
+            .expect("bvh_lift plan")
+            .regions[region_idx]
+            .clone();
+        let offset = self.x.p.blocks[region.header].offset;
+        let pre_blk = self.block[region.header].expect("reachable");
+        self.cur = pre_blk;
+        self.cur_ir = region.header;
+
+        // Resolve TLAS `HostHeap` slot (from earlier descriptor load, or lazily now).
+        let (tlas_slot, nonuniform) = if let Some(&pair) = self.rtas_slots.get(&region.tlas.load_site()) {
+            pair
+        } else {
+            let pair = self
+                .resolve_tlas_slot(region.tlas)
+                .map_err(|w| unsupported(offset, w))?;
+            self.rtas_slots.insert(region.tlas.load_site(), pair);
+            pair
+        };
+
+        // Resolve world-space ray parameters (all defined before `region.header`).
+        let t_max_i = self.i32_of(region.ray.t_max).map_err(|w| unsupported(offset, w))?;
+        let ox_i = self.i32_of(region.ray.origin[0]).map_err(|w| unsupported(offset, w))?;
+        let oy_i = self.i32_of(region.ray.origin[1]).map_err(|w| unsupported(offset, w))?;
+        let oz_i = self.i32_of(region.ray.origin[2]).map_err(|w| unsupported(offset, w))?;
+        let dx_i = self.i32_of(region.ray.direction[0]).map_err(|w| unsupported(offset, w))?;
+        let dy_i = self.i32_of(region.ray.direction[1]).map_err(|w| unsupported(offset, w))?;
+        let dz_i = self.i32_of(region.ray.direction[2]).map_err(|w| unsupported(offset, w))?;
+        let t_min_f = match region.ray.t_min {
+            Some(v) => {
+                let vi = self.i32_of(v).map_err(|w| unsupported(offset, w))?;
+                self.as_float(vi)
+            }
+            None => self.s.m.f32(0.0f32.to_bits()),
+        };
+        let t_max_f = self.as_float(t_max_i);
+        let origin_f = [self.as_float(ox_i), self.as_float(oy_i), self.as_float(oz_i)];
+        let dir_f = [self.as_float(dx_i), self.as_float(dy_i), self.as_float(dz_i)];
+
+        let dyn_flags = self.s.m.i32(region.ray.dynamic_ray_flags);
+        let inst_mask = match region.ray.instance_mask {
+            crate::bvh_lift::MaskSpec::Const(m) => self.s.m.i32(m),
+            crate::bvh_lift::MaskSpec::Value(v) => {
+                self.i32_of(v).map_err(|w| unsupported(offset, w))?
+            }
+        };
+
+        let rq = self.s.allocate_ray_query(pre_blk, region.ray.const_ray_flags);
+        let zero = self.s.m.i32(0);
+        let non_null = self.s.m.cmp(pre_blk, pred::NE, tlas_slot, zero);
+
+        let trace_blk = self.s.m.new_block();
+        let proceed_blk = self.s.m.new_block();
+        let done_blk = self.s.m.new_block();
+        let merge_blk = self.s.m.new_block();
+
+        self.s
+            .m
+            .terminate(pre_blk, Term::CondBr(non_null, trace_blk, merge_blk));
+
+        // trace_blk: bindless RTAS handle + TraceRayInline(179)
+        let tlas_h = self.s.rtas_heap_handle(trace_blk, tlas_slot, nonuniform);
+        self.s.ray_query_trace_ray_inline(
+            trace_blk,
+            rq,
+            tlas_h,
+            dyn_flags,
+            inst_mask,
+            origin_f,
+            t_min_f,
+            dir_f,
+            t_max_f,
+        );
+        self.s.m.terminate(trace_blk, Term::Br(proceed_blk));
+
+        // proceed_blk: while (Proceed(180)) { ... }
+        let more = self.s.ray_query_proceed(proceed_blk, rq);
+        if region.commit_non_opaque {
+            let cand_blk = self.s.m.new_block();
+            let commit_blk = self.s.m.new_block();
+            let cand_cont = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(proceed_blk, Term::CondBr(more, cand_blk, done_blk));
+            let ctype = self.s.ray_query_candidate_type(cand_blk, rq);
+            let tri_kind = self
+                .s
+                .m
+                .i32(super::shader::ray_query_status::CANDIDATE_NON_OPAQUE_TRIANGLE);
+            let is_tri = self.s.m.cmp(cand_blk, pred::EQ, ctype, tri_kind);
+            self.s
+                .m
+                .terminate(cand_blk, Term::CondBr(is_tri, commit_blk, cand_cont));
+            self.s.ray_query_commit_non_opaque_triangle_hit(commit_blk, rq);
+            self.s.m.terminate(commit_blk, Term::Br(cand_cont));
+            self.s.m.terminate(cand_cont, Term::Br(proceed_blk));
+        } else {
+            self.s
+                .m
+                .terminate(proceed_blk, Term::CondBr(more, proceed_blk, done_blk));
+        }
+
+        // done_blk: query only the committed fields actually referenced by this region's
+        // live-outs, post-hit rewrites, or `SLOT_RT_GEOM_TABLE` vertex fetch (keeps DXIL lean
+        // on 72-loop shaders so optimization & `dxil.dll` validation stay fast).
+        self.cur = done_blk;
+        let i32t = self.s.t.i32;
+        let plan_ref = self.bvh_lift.expect("bvh_lift plan");
+        let mut need_ray_t = false;
+        let mut need_bary_u = false;
+        let mut need_bary_v = false;
+        let mut need_ff_byte = false;
+        let mut need_ff_bool = false;
+        let mut need_inst_idx = region.needs_geom_table;
+        let mut need_inst_id = false;
+        let mut need_geom_idx = region.needs_geom_table;
+        let mut need_prim_idx = region.needs_geom_table;
+        let mut need_contrib = false;
+        let mut need_o2w = [[false; 4]; 3];
+        let mut need_w2o = [[false; 4]; 3];
+        let mut mark_field = |f: crate::bvh_lift::CommittedField| {
+            use crate::bvh_lift::CommittedField;
+            match f {
+                CommittedField::Status | CommittedField::ConstZero => {}
+                CommittedField::RayT => need_ray_t = true,
+                CommittedField::Barycentric(0) => need_bary_u = true,
+                CommittedField::Barycentric(_) => need_bary_v = true,
+                CommittedField::FrontFaceByte => need_ff_byte = true,
+                CommittedField::FrontFaceBool => need_ff_bool = true,
+                CommittedField::InstanceIndex => need_inst_idx = true,
+                CommittedField::InstanceId => need_inst_id = true,
+                CommittedField::GeometryIndex | CommittedField::GeometryIndexShifted8 => {
+                    need_geom_idx = true
+                }
+                CommittedField::PrimitiveIndex => need_prim_idx = true,
+                CommittedField::InstanceContribution => need_contrib = true,
+                CommittedField::ObjectToWorld { row, col } => {
+                    need_o2w[(row as usize).min(2)][(col as usize).min(3)] = true;
+                }
+                CommittedField::WorldToObject { row, col } => {
+                    need_w2o[(row as usize).min(2)][(col as usize).min(3)] = true;
+                }
+                CommittedField::TriangleVertex { .. } => {
+                    need_inst_idx = true;
+                    need_geom_idx = true;
+                    need_prim_idx = true;
+                }
+            }
+        };
+        for &f in region.live_outs.values() {
+            mark_field(f);
+        }
+        for rw in plan_ref.post_hit_rewrites.values() {
+            if rw.region_idx == region_idx {
+                for &f in &rw.fields {
+                    mark_field(f);
+                }
+            }
+        }
+
+        // done_blk: check CommittedStatus(184) FIRST and guard ALL hit-only Committed* getters
+        // (and `t252` triangle vertex fetch) behind `status == COMMITTED_TRIANGLE_HIT`:
+        // DXR 1.1 defines calling hit-only getters on miss as UB, and AMD RDNA2 GPURT faults
+        // (`DXGI_ERROR_DEVICE_HUNG`) if CommittedObjectToWorld/Instance* dereference a null hit!
+        let status = self.s.ray_query_committed_status(done_blk, rq);
+        let k_hit = self
+            .s
+            .m
+            .i32(super::shader::ray_query_status::COMMITTED_TRIANGLE_HIT);
+        let is_hit = self.s.m.cmp(done_blk, pred::EQ, status, k_hit);
+        let hit_blk = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(done_blk, Term::CondBr(is_hit, hit_blk, merge_blk));
+
+        // hit_blk: only executed when CommittedStatus == COMMITTED_TRIANGLE_HIT.
+        self.cur = hit_blk;
+        let ray_t = if need_ray_t {
+            let rt_f = self.s.ray_query_committed_ray_t(hit_blk, rq);
+            self.as_int(rt_f)
+        } else {
+            t_max_i
+        };
+        let bary_u = if need_bary_u {
+            let bu_f = self.s.ray_query_committed_triangle_barycentric(hit_blk, rq, 0);
+            self.as_int(bu_f)
+        } else {
+            zero
+        };
+        let bary_v = if need_bary_v {
+            let bv_f = self.s.ray_query_committed_triangle_barycentric(hit_blk, rq, 1);
+            self.as_int(bv_f)
+        } else {
+            zero
+        };
+        let k_fe = self.s.m.i32(0xFE);
+        let k_ff = self.s.m.i32(0xFF);
+        let (front_face_byte, front_face_bool) = if need_ff_byte || need_ff_bool {
+            let ff_b = self.s.ray_query_committed_triangle_front_face(hit_blk, rq);
+            let byte = if need_ff_byte {
+                self.s.m.select(hit_blk, ff_b, k_fe, k_ff)
+            } else {
+                k_ff
+            };
+            let flag = if need_ff_bool {
+                self.s.m.cast(hit_blk, Cast::ZExt, ff_b, i32t)
+            } else {
+                zero
+            };
+            (byte, flag)
+        } else {
+            (k_ff, zero)
+        };
+        let inst_idx = if need_inst_idx {
+            self.s.ray_query_committed_instance_index(hit_blk, rq)
+        } else {
+            zero
+        };
+        let inst_id = if need_inst_id {
+            self.s.ray_query_committed_instance_id(hit_blk, rq)
+        } else {
+            zero
+        };
+        let geom_idx = if need_geom_idx {
+            self.s.ray_query_committed_geometry_index(hit_blk, rq)
+        } else {
+            zero
+        };
+        let prim_idx = if need_prim_idx {
+            self.s.ray_query_committed_primitive_index(hit_blk, rq)
+        } else {
+            zero
+        };
+        let contrib = if need_contrib {
+            self.s.ray_query_committed_instance_contribution(hit_blk, rq)
+        } else {
+            zero
+        };
+        let mut o2w = [[zero; 4]; 3];
+        let mut w2o = [[zero; 4]; 3];
+        for r in 0..3u32 {
+            for col in 0..4u8 {
+                if need_o2w[r as usize][col as usize] {
+                    let m = self.s.ray_query_committed_object_to_world_3x4(hit_blk, rq, r, col);
+                    o2w[r as usize][col as usize] = self.as_int(m);
+                }
+                if need_w2o[r as usize][col as usize] {
+                    let w = self.s.ray_query_committed_world_to_object_3x4(hit_blk, rq, r, col);
+                    w2o[r as usize][col as usize] = self.as_int(w);
+                }
+            }
+        }
+        let tri_verts_done = if region.needs_geom_table {
+            Some(self.emit_rt_geom_triangle_vertices(inst_idx, geom_idx, prim_idx))
+        } else {
+            None
+        };
+        let hit_end = self.cur;
+        self.s.m.terminate(hit_end, Term::Br(merge_blk));
+
+        // merge_blk: merge hit results (`hit_end`) vs miss (`done_blk`) vs null-RTAS (`pre_blk`).
+        self.cur = merge_blk;
+        let status_phi = self.s.m.phi(merge_blk, i32t);
+        self.s.m.set_phi(
+            status_phi,
+            vec![(status, hit_end), (status, done_blk), (zero, pre_blk)],
+        );
+        let merge_v = |l: &mut Self, hv: V, miss: V| -> V {
+            let p = l.s.m.phi(merge_blk, i32t);
+            l.s.m.set_phi(p, vec![(hv, hit_end), (miss, done_blk), (miss, pre_blk)]);
+            p
+        };
+        let one_f_bits = self.s.m.i32(1.0f32.to_bits());
+        let mut m_o2w = [[zero; 4]; 3];
+        let mut m_w2o = [[zero; 4]; 3];
+        for r in 0..3 {
+            for col in 0..4 {
+                let id_default = if r == col { one_f_bits } else { zero };
+                m_o2w[r][col] = if need_o2w[r][col] {
+                    merge_v(self, o2w[r][col], id_default)
+                } else {
+                    id_default
+                };
+                m_w2o[r][col] = if need_w2o[r][col] {
+                    merge_v(self, w2o[r][col], id_default)
+                } else {
+                    id_default
+                };
+            }
+        }
+        let m_tri_verts = tri_verts_done.map(|tv| {
+            let mut out = [[zero; 3]; 3];
+            for v in 0..3 {
+                for comp in 0..3 {
+                    out[v][comp] = merge_v(self, tv[v][comp], zero);
+                }
+            }
+            out
+        });
+        let hit = LiftedHit {
+            status: status_phi,
+            ray_t: if need_ray_t { merge_v(self, ray_t, t_max_i) } else { t_max_i },
+            bary_u: if need_bary_u { merge_v(self, bary_u, zero) } else { zero },
+            bary_v: if need_bary_v { merge_v(self, bary_v, zero) } else { zero },
+            front_face_byte: if need_ff_byte { merge_v(self, front_face_byte, k_ff) } else { k_ff },
+            front_face_bool: if need_ff_bool { merge_v(self, front_face_bool, zero) } else { zero },
+            inst_idx: if need_inst_idx { merge_v(self, inst_idx, zero) } else { zero },
+            inst_id: if need_inst_id { merge_v(self, inst_id, zero) } else { zero },
+            geom_idx: if need_geom_idx { merge_v(self, geom_idx, zero) } else { zero },
+            prim_idx: if need_prim_idx { merge_v(self, prim_idx, zero) } else { zero },
+            contrib: if need_contrib { merge_v(self, contrib, zero) } else { zero },
+            o2w: m_o2w,
+            w2o: m_w2o,
+            tri_verts: m_tri_verts,
+        };
+
+        // Bind live-out and pass-through SSA values from the replaced traversal loop.
+        for (&ir_val, &field) in &region.live_outs {
+            let v = self.read_lifted_field(&hit, field);
+            self.vals.insert(ir_val, Val::I32(v));
+        }
+        for (&ir_val, &pre_val) in &region.passthroughs {
+            if let Some(&val) = self.vals.get(&pre_val) {
+                self.vals.insert(ir_val, val);
+            }
+        }
+        self.lifted_hits.insert(region_idx, hit);
+
+        let target = self.block[region.exit_block].expect("reachable");
+        let is_back = self.counters.contains_key(&region.exit_block)
+            && self.rpo[region.exit_block] <= self.rpo[region.exit_pred];
+        if !is_back {
+            self.enter_loop(region.exit_pred, region.exit_block, merge_blk);
+        }
+        self.s.m.terminate(merge_blk, Term::Br(target));
+        self.tail[region.exit_pred] = Some(merge_blk);
+        Ok(())
+    }
+
+    /// Resident title VB/IB post-hit triangle vertex fetch via `SLOT_RT_GEOM_TABLE` (`t252`)
+    /// for the 6 `CS_RaytraceVBuffer_*` (`0x43312210`) shaders:
+    /// - looks up `blas_geom_base = t252[(inst_idx & 0x3FFF) * 4]` (64 KiB instance base table,
+    ///   never touching `InstanceContributionToHitGroupIndex`),
+    /// - loads 32-byte `RtGeomRecord` at `RT_GEOM_RECORDS_OFFSET + (blas_geom_base + geom_idx) * 32`,
+    /// - decodes `(i0, i1, i2)` from resident `ib_slot` (supporting `ifmt == 53` Rockstar meshlet IB,
+    ///   `ifmt == 57` `R16_UINT`, `ifmt == 42` `R32_UINT`, non-indexed, and `bit15` winding swap),
+    /// - decodes object-space `(v0, v1, v2)` (`f32x3` bits as `i32`) from resident `vb_slot`
+    ///   (supporting `vfmt == 6` `R32G32B32_FLOAT`, `vfmt == 16` Rockstar quantized `(24,24,16)` with
+    ///   32B header at `vb_off - 32` + axis permutation, and compact UNORM/SNORM formats `11/24/28/31/35/49/51`).
+    fn emit_rt_geom_triangle_vertices(&mut self, inst_idx: V, geom_idx: V, prim_idx: V) -> [[V; 3]; 3] {
+        use super::shader::{RT_GEOM_RECORDS_OFFSET, SLOT_RT_GEOM_TABLE};
+        let i32t = self.s.t.i32;
+        let f32t = self.s.t.f32;
+        let zero = self.s.m.i32(0);
+        let t252 = self.s.root_srv_handle(SLOT_RT_GEOM_TABLE);
+
+        let c = self.cur;
+        let k_mask = self.s.m.i32(0x3FFF);
+        let inst_clamped = self.s.m.bin(c, Bin::And, inst_idx, k_mask);
+        let k2 = self.s.m.i32(2);
+        let base_off = self.s.m.bin(c, Bin::Shl, inst_clamped, k2);
+        let blas_geom_base = self.raw_dwords(t252, base_off, 1)[0];
+
+        let c = self.cur;
+        let rec_idx = self.s.m.bin(c, Bin::Add, blas_geom_base, geom_idx);
+        let k5 = self.s.m.i32(5);
+        let rec_rel = self.s.m.bin(c, Bin::Shl, rec_idx, k5);
+        let rec_base = self.s.m.i32(RT_GEOM_RECORDS_OFFSET);
+        let rec_off = self.s.m.bin(c, Bin::Add, rec_base, rec_rel);
+        let w03 = self.raw_dwords(t252, rec_off, 4);
+        let k16 = self.s.m.i32(16);
+        let rec_off_hi = self.s.m.bin(self.cur, Bin::Add, rec_off, k16);
+        let w47 = self.raw_dwords(t252, rec_off_hi, 4);
+
+        let vb_slot = w03[0];
+        let vb_off = w03[1];
+        let ib_slot = w03[2];
+        let ib_off = w03[3];
+        let stride_flags = w47[0];
+        let formats = w47[1];
+
+        let c = self.cur;
+        let k7fff = self.s.m.i32(0x7FFF);
+        let k8000 = self.s.m.i32(0x8000);
+        let kffff = self.s.m.i32(0xFFFF);
+        let stride = self.s.m.bin(c, Bin::And, stride_flags, k7fff);
+        let swap_bits = self.s.m.bin(c, Bin::And, stride_flags, k8000);
+        let winding_swap = self.s.m.cmp(c, pred::NE, swap_bits, zero);
+        let vfmt = self.s.m.bin(c, Bin::And, formats, kffff);
+        let ifmt = self.s.m.bin(c, Bin::LShr, formats, k16);
+
+        // 1. Resolve triangle indices `(i0, i1, i2)`.
+        let k3 = self.s.m.i32(3);
+        let k1 = self.s.m.i32(1);
+        let ni0 = self.s.m.bin(c, Bin::Mul, prim_idx, k3);
+        let ni1 = self.s.m.bin(c, Bin::Add, ni0, k1);
+        let ni2 = self.s.m.bin(c, Bin::Add, ni1, k1);
+
+        let has_ib = self.s.m.cmp(c, pred::NE, ib_slot, zero);
+        let pre_ib = c;
+        let ib_blk = self.s.m.new_block();
+        let ib_mesh_blk = self.s.m.new_block();
+        let ib_std_blk = self.s.m.new_block();
+        let ib_u32_blk = self.s.m.new_block();
+        let ib_u16_blk = self.s.m.new_block();
+        let ib_join = self.s.m.new_block();
+
+        self.s
+            .m
+            .terminate(pre_ib, Term::CondBr(has_ib, ib_blk, ib_join));
+
+        // Indexed branch: bind resident IB raw view.
+        self.cur = ib_blk;
+        let ib_h = self.s.heap_handle(ib_blk, ib_slot, false, true, (11, 0));
+        let k53 = self.s.m.i32(53);
+        let is_meshlet = self.s.m.cmp(ib_blk, pred::EQ, ifmt, k53);
+        self.s
+            .m
+            .terminate(ib_blk, Term::CondBr(is_meshlet, ib_mesh_blk, ib_std_blk));
+
+        let load_u16 = |l: &mut Self, h: V, byte_addr: V| -> V {
+            let blk = l.cur;
+            let not3 = l.s.m.i32(!3);
+            let aligned = l.s.m.bin(blk, Bin::And, byte_addr, not3);
+            let w = l.raw_dwords(h, aligned, 1)[0];
+            let blk = l.cur;
+            let k2b = l.s.m.i32(2);
+            let hi_half = l.s.m.bin(blk, Bin::And, byte_addr, k2b);
+            let k3s = l.s.m.i32(3);
+            let sh = l.s.m.bin(blk, Bin::Shl, hi_half, k3s);
+            let shifted = l.s.m.bin(blk, Bin::LShr, w, sh);
+            let m16 = l.s.m.i32(0xFFFF);
+            l.s.m.bin(blk, Bin::And, shifted, m16)
+        };
+
+        // Meshlet IB (`ifmt == 53`, matches `rtas.rs::RTAS_UNPACK_HLSL::decode_triangle`).
+        self.cur = ib_mesh_blk;
+        let hdr = self.raw_dwords(ib_h, ib_off, 2);
+        let b = self.cur;
+        let k1ffff = self.s.m.i32(0x1_FFFF);
+        let num_clusters = self.s.m.bin(b, Bin::And, hdr[0], k1ffff);
+        let num_tri_dw = hdr[1];
+        let k4 = self.s.m.i32(4);
+        let k12 = self.s.m.i32(12);
+        let cl_bytes = self.s.m.bin(b, Bin::Shl, num_clusters, k4);
+        let prim_base = self.s.m.bin(b, Bin::Add, k12, cl_bytes);
+        let tri_bytes = self.s.m.bin(b, Bin::Shl, num_tri_dw, k2);
+        let vert_table_base = self.s.m.bin(b, Bin::Add, prim_base, tri_bytes);
+        let prim_off = self.s.m.bin(b, Bin::Shl, prim_idx, k2);
+        let t_rel = self.s.m.bin(b, Bin::Add, prim_base, prim_off);
+        let t_addr = self.s.m.bin(b, Bin::Add, ib_off, t_rel);
+        let tri_word = self.raw_dwords(ib_h, t_addr, 1)[0];
+        let b = self.cur;
+        let k21 = self.s.m.i32(21);
+        let cid = self.s.m.bin(b, Bin::LShr, tri_word, k21);
+        let cid_off = self.s.m.bin(b, Bin::Shl, cid, k4);
+        let ch_rel = self.s.m.bin(b, Bin::Add, k12, cid_off);
+        let ch_addr = self.s.m.bin(b, Bin::Add, ib_off, ch_rel);
+        let ch = self.raw_dwords(ib_h, ch_addr, 2);
+        let b = self.cur;
+        let k10000 = self.s.m.i32(0x1_0000);
+        let ch_hi = self.s.m.bin(b, Bin::Shl, ch[0], k2);
+        let ch_hi = self.s.m.bin(b, Bin::And, ch_hi, k10000);
+        let ch_lo = self.s.m.bin(b, Bin::And, ch[1], kffff);
+        let vert_off = self.s.m.bin(b, Bin::Or, ch_hi, ch_lo);
+        let vert_bytes = self.s.m.bin(b, Bin::Shl, vert_off, k1);
+        let vt_sum = self.s.m.bin(b, Bin::Add, ib_off, vert_table_base);
+        let vbase = self.s.m.bin(b, Bin::Add, vt_sum, vert_bytes);
+        let kfe = self.s.m.i32(0xFE);
+        let k6 = self.s.m.i32(6);
+        let k13 = self.s.m.i32(13);
+        let o0 = self.s.m.bin(b, Bin::Shl, tri_word, k1);
+        let o0 = self.s.m.bin(b, Bin::And, o0, kfe);
+        let o1 = self.s.m.bin(b, Bin::LShr, tri_word, k6);
+        let o1 = self.s.m.bin(b, Bin::And, o1, kfe);
+        let o2 = self.s.m.bin(b, Bin::LShr, tri_word, k13);
+        let o2 = self.s.m.bin(b, Bin::And, o2, kfe);
+        let a0 = self.s.m.bin(b, Bin::Add, vbase, o0);
+        let a1 = self.s.m.bin(b, Bin::Add, vbase, o1);
+        let a2 = self.s.m.bin(b, Bin::Add, vbase, o2);
+        let mi0 = load_u16(self, ib_h, a0);
+        let mi1 = load_u16(self, ib_h, a1);
+        let mi2 = load_u16(self, ib_h, a2);
+        let mesh_end = self.cur;
+        self.s.m.terminate(mesh_end, Term::Br(ib_join));
+
+        // Standard IB (`ifmt == 42` R32_UINT vs `ifmt == 57` R16_UINT).
+        self.cur = ib_std_blk;
+        let k42 = self.s.m.i32(42);
+        let is_u32 = self.s.m.cmp(ib_std_blk, pred::EQ, ifmt, k42);
+        self.s
+            .m
+            .terminate(ib_std_blk, Term::CondBr(is_u32, ib_u32_blk, ib_u16_blk));
+
+        self.cur = ib_u32_blk;
+        let p12 = self.s.m.bin(ib_u32_blk, Bin::Mul, prim_idx, k12);
+        let u32_addr = self.s.m.bin(ib_u32_blk, Bin::Add, ib_off, p12);
+        let u32_idx = self.raw_dwords(ib_h, u32_addr, 3);
+        let u32_end = self.cur;
+        self.s.m.terminate(u32_end, Term::Br(ib_join));
+
+        self.cur = ib_u16_blk;
+        let p6 = self.s.m.bin(ib_u16_blk, Bin::Mul, prim_idx, k6);
+        let u16_base = self.s.m.bin(ib_u16_blk, Bin::Add, ib_off, p6);
+        let u16_b2 = self.s.m.bin(ib_u16_blk, Bin::Add, u16_base, k2);
+        let u16_b4 = self.s.m.bin(ib_u16_blk, Bin::Add, u16_base, k4);
+        let si0 = load_u16(self, ib_h, u16_base);
+        let si1 = load_u16(self, ib_h, u16_b2);
+        let si2 = load_u16(self, ib_h, u16_b4);
+        let u16_end = self.cur;
+        self.s.m.terminate(u16_end, Term::Br(ib_join));
+
+        self.cur = ib_join;
+        let phi_i0 = self.s.m.phi(ib_join, i32t);
+        let phi_i1 = self.s.m.phi(ib_join, i32t);
+        let phi_i2 = self.s.m.phi(ib_join, i32t);
+        self.s.m.set_phi(
+            phi_i0,
+            vec![(ni0, pre_ib), (mi0, mesh_end), (u32_idx[0], u32_end), (si0, u16_end)],
+        );
+        self.s.m.set_phi(
+            phi_i1,
+            vec![(ni1, pre_ib), (mi1, mesh_end), (u32_idx[1], u32_end), (si1, u16_end)],
+        );
+        self.s.m.set_phi(
+            phi_i2,
+            vec![(ni2, pre_ib), (mi2, mesh_end), (u32_idx[2], u32_end), (si2, u16_end)],
+        );
+        // Apply Xbox bit15 winding swap (`i0 <-> i2`).
+        let i0 = self.s.m.select(ib_join, winding_swap, phi_i2, phi_i0);
+        let i1 = phi_i1;
+        let i2 = self.s.m.select(ib_join, winding_swap, phi_i0, phi_i2);
+
+        // 2. Decode `(v0, v1, v2)` from resident `vb_slot`.
+        let has_vb = self.s.m.cmp(ib_join, pred::NE, vb_slot, zero);
+        let vb_blk = self.s.m.new_block();
+        let vb_join = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(ib_join, Term::CondBr(has_vb, vb_blk, vb_join));
+
+        self.cur = vb_blk;
+        let vb_h = self.s.heap_handle(vb_blk, vb_slot, false, true, (11, 0));
+        let k16_fmt = self.s.m.i32(16);
+        let is_quant = self.s.m.cmp(vb_blk, pred::EQ, vfmt, k16_fmt);
+        let q_blk = self.s.m.new_block();
+        let raw_blk = self.s.m.new_block();
+        let dec_join = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(vb_blk, Term::CondBr(is_quant, q_blk, raw_blk));
+
+        let vids = [i0, i1, i2];
+
+        // Rockstar quantized 64-bit `(24, 24, 16)` vertex format (`vfmt == 16`, 32B header at `vb_off - 32`).
+        self.cur = q_blk;
+        let k32 = self.s.m.i32(32);
+        let hdr_addr = self.s.m.bin(q_blk, Bin::Sub, vb_off, k32);
+        let qh0 = self.raw_dwords(vb_h, hdr_addr, 4);
+        let hdr_addr2 = self.s.m.bin(self.cur, Bin::Add, hdr_addr, k16);
+        let qh1 = self.raw_dwords(vb_h, hdr_addr2, 3);
+        let ox_f = self.as_float(qh0[0]);
+        let oy_f = self.as_float(qh0[1]);
+        let oz_f = self.as_float(qh0[2]);
+        let axis_perm = qh0[3];
+        let sx_f = self.as_float(qh1[0]);
+        let sy_f = self.as_float(qh1[1]);
+        let sz_f = self.as_float(qh1[2]);
+        let mut q_verts = [[zero; 3]; 3];
+        for (vi, &vid) in vids.iter().enumerate() {
+            let b = self.cur;
+            let off = self.s.m.bin(b, Bin::Mul, vid, stride);
+            let addr = self.s.m.bin(b, Bin::Add, vb_off, off);
+            let w = self.raw_dwords(vb_h, addr, 2);
+            let b = self.cur;
+            let kffffff = self.s.m.i32(0x00FF_FFFF);
+            let k24 = self.s.m.i32(24);
+            let k8 = self.s.m.i32(8);
+            let qx = self.s.m.bin(b, Bin::And, w[0], kffffff);
+            let qy_lo = self.s.m.bin(b, Bin::LShr, w[0], k24);
+            let qy_hi = self.s.m.bin(b, Bin::Shl, w[1], k8);
+            let qy_raw = self.s.m.bin(b, Bin::Or, qy_lo, qy_hi);
+            let qy = self.s.m.bin(b, Bin::And, qy_raw, kffffff);
+            let qz = self.s.m.bin(b, Bin::LShr, w[1], k16);
+            let qxf = self.s.m.cast(b, Cast::UiToFp, qx, f32t);
+            let qyf = self.s.m.cast(b, Cast::UiToFp, qy, f32t);
+            let qzf = self.s.m.cast(b, Cast::UiToFp, qz, f32t);
+            let px = self.s.m.bin(b, Bin::Mul, sx_f, qxf);
+            let px = self.s.m.bin(b, Bin::Add, ox_f, px);
+            let py = self.s.m.bin(b, Bin::Mul, sy_f, qyf);
+            let py = self.s.m.bin(b, Bin::Add, oy_f, py);
+            let pz = self.s.m.bin(b, Bin::Mul, sz_f, qzf);
+            let pz = self.s.m.bin(b, Bin::Add, oz_f, pz);
+            let (px_i, py_i, pz_i) = (self.as_int(px), self.as_int(py), self.as_int(pz));
+            let p0 = self.s.m.cmp(b, pred::EQ, axis_perm, zero);
+            let p1 = self.s.m.cmp(b, pred::EQ, axis_perm, k1);
+            // perm 0: (z,y,x); perm 1: (y,z,x); else: (x,y,z)
+            let x1 = self.s.m.select(b, p1, py_i, px_i);
+            let y1 = self.s.m.select(b, p1, pz_i, py_i);
+            let z1 = self.s.m.select(b, p1, px_i, pz_i);
+            q_verts[vi] = [
+                self.s.m.select(b, p0, pz_i, x1),
+                self.s.m.select(b, p0, py_i, y1),
+                self.s.m.select(b, p0, px_i, z1),
+            ];
+        }
+        let q_end = self.cur;
+        self.s.m.terminate(q_end, Term::Br(dec_join));
+
+        // Standard `R32G32B32_FLOAT` (`vfmt == 6`) + fallback for compact UNORM/SNORM formats.
+        self.cur = raw_blk;
+        let mut r_verts = [[zero; 3]; 3];
+        let k11 = self.s.m.i32(11);
+        let k24_fmt = self.s.m.i32(24);
+        let k28 = self.s.m.i32(28);
+        let is_unorm16 = self.s.m.cmp(raw_blk, pred::EQ, vfmt, k11);
+        let is_unorm10 = self.s.m.cmp(raw_blk, pred::EQ, vfmt, k24_fmt);
+        let is_unorm8 = self.s.m.cmp(raw_blk, pred::EQ, vfmt, k28);
+        let inv65535 = self.s.m.f32((1.0f32 / 65535.0f32).to_bits());
+        let inv1023 = self.s.m.f32((1.0f32 / 1023.0f32).to_bits());
+        let inv255 = self.s.m.f32((1.0f32 / 255.0f32).to_bits());
+        let k3ff = self.s.m.i32(0x3FF);
+        let kff = self.s.m.i32(0xFF);
+        let k10 = self.s.m.i32(10);
+        let k20 = self.s.m.i32(20);
+        let k8 = self.s.m.i32(8);
+        for (vi, &vid) in vids.iter().enumerate() {
+            let b = self.cur;
+            let off = self.s.m.bin(b, Bin::Mul, vid, stride);
+            let addr = self.s.m.bin(b, Bin::Add, vb_off, off);
+            let w = self.raw_dwords(vb_h, addr, 3);
+            let b = self.cur;
+            // R16G16B16A16_UNORM (vfmt == 11)
+            let u16_x = self.s.m.bin(b, Bin::And, w[0], kffff);
+            let u16_y = self.s.m.bin(b, Bin::LShr, w[0], k16);
+            let u16_z = self.s.m.bin(b, Bin::And, w[1], kffff);
+            let u16_xyz = [u16_x, u16_y, u16_z].map(|q| {
+                let qf = self.s.m.cast(b, Cast::UiToFp, q, f32t);
+                let vf = self.s.m.bin(b, Bin::Mul, qf, inv65535);
+                self.as_int(vf)
+            });
+            // R10G10B10A2_UNORM (vfmt == 24)
+            let u10_x = self.s.m.bin(b, Bin::And, w[0], k3ff);
+            let u10_y = self.s.m.bin(b, Bin::LShr, w[0], k10);
+            let u10_y = self.s.m.bin(b, Bin::And, u10_y, k3ff);
+            let u10_z = self.s.m.bin(b, Bin::LShr, w[0], k20);
+            let u10_z = self.s.m.bin(b, Bin::And, u10_z, k3ff);
+            let u10_xyz = [u10_x, u10_y, u10_z].map(|q| {
+                let qf = self.s.m.cast(b, Cast::UiToFp, q, f32t);
+                let vf = self.s.m.bin(b, Bin::Mul, qf, inv1023);
+                self.as_int(vf)
+            });
+            // R8G8B8A8_UNORM (vfmt == 28)
+            let u8_x = self.s.m.bin(b, Bin::And, w[0], kff);
+            let u8_y = self.s.m.bin(b, Bin::LShr, w[0], k8);
+            let u8_y = self.s.m.bin(b, Bin::And, u8_y, kff);
+            let u8_z = self.s.m.bin(b, Bin::LShr, w[0], k16);
+            let u8_z = self.s.m.bin(b, Bin::And, u8_z, kff);
+            let u8_xyz = [u8_x, u8_y, u8_z].map(|q| {
+                let qf = self.s.m.cast(b, Cast::UiToFp, q, f32t);
+                let vf = self.s.m.bin(b, Bin::Mul, qf, inv255);
+                self.as_int(vf)
+            });
+            for comp in 0..3 {
+                let v = self.s.m.select(b, is_unorm8, u8_xyz[comp], w[comp]);
+                let v = self.s.m.select(b, is_unorm10, u10_xyz[comp], v);
+                let v = self.s.m.select(b, is_unorm16, u16_xyz[comp], v);
+                r_verts[vi][comp] = v;
+            }
+        }
+        let raw_end = self.cur;
+        self.s.m.terminate(raw_end, Term::Br(dec_join));
+
+        self.cur = dec_join;
+        let mut dec_verts = [[zero; 3]; 3];
+        for vi in 0..3 {
+            for comp in 0..3 {
+                let p = self.s.m.phi(dec_join, i32t);
+                self.s
+                    .m
+                    .set_phi(p, vec![(q_verts[vi][comp], q_end), (r_verts[vi][comp], raw_end)]);
+                dec_verts[vi][comp] = p;
+            }
+        }
+        self.s.m.terminate(dec_join, Term::Br(vb_join));
+
+        self.cur = vb_join;
+        let mut out = [[zero; 3]; 3];
+        for vi in 0..3 {
+            for comp in 0..3 {
+                let p = self.s.m.phi(vb_join, i32t);
+                self.s
+                    .m
+                    .set_phi(p, vec![(dec_verts[vi][comp], dec_join), (zero, ib_join)]);
+                out[vi][comp] = p;
+            }
+        }
+        out
     }
 }
 

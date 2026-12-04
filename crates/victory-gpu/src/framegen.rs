@@ -542,6 +542,9 @@ pub(crate) struct Presentation {
     base_presents: u32,
     logged: bool,
     last_logged_gen: u64,
+    last_logged_rendered: u64,
+    last_logged_presents: u32,
+    last_logged_at: Option<std::time::Instant>,
     first_gen_at: Option<std::time::Instant>,
     missing_camera_warning: camera::MissingCameraWarning,
     hudless_ring: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
@@ -654,6 +657,9 @@ impl Presentation {
                 base_presents: 0,
                 logged: false,
                 last_logged_gen: 0,
+                last_logged_rendered: 0,
+                last_logged_presents: 0,
+                last_logged_at: None,
                 first_gen_at: None,
                 missing_camera_warning: camera::MissingCameraWarning::default(),
                 hudless_ring: Vec::new(),
@@ -797,7 +803,7 @@ impl Presentation {
             generate_callback: generator.map(|_| generate as Callback),
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
-            allow_async: false,
+            allow_async: framegen_async_enabled(),
             hudless,
             flags: 0,
             only_generated: false,
@@ -941,6 +947,9 @@ impl Presentation {
         self.continuous = 0;
         self.logged = false;
         self.last_logged_gen = 0;
+        self.last_logged_rendered = 0;
+        self.last_logged_presents = 0;
+        self.last_logged_at = None;
         self.first_gen_at = None;
         let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
         // SAFETY: the proxy swap chain is live; the presenter serializes us.
@@ -996,12 +1005,22 @@ impl Presentation {
                 );
                 self.logged = true;
                 self.last_logged_gen = generated;
+                self.last_logged_rendered = self.next_id;
+                self.last_logged_presents = presents;
+                self.last_logged_at = Some(std::time::Instant::now());
             } else if self.logged && generated >= self.last_logged_gen + 100 {
                 // SAFETY: a live proxy swap chain with completed presents.
                 let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
-                let elapsed_s = self.first_gen_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                let display_fps = if elapsed_s > 0.1 { presents as f64 / elapsed_s } else { 0.0 };
-                let render_fps = if elapsed_s > 0.1 { self.next_id as f64 / elapsed_s } else { 0.0 };
+                let now = std::time::Instant::now();
+                let elapsed_s = self.first_gen_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+                let win_s = self.last_logged_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+                let delta_rendered = self.next_id.saturating_sub(self.last_logged_rendered);
+                let delta_presents = presents.saturating_sub(self.last_logged_presents);
+                let avg_display_fps = if elapsed_s > 0.1 { presents as f64 / elapsed_s } else { 0.0 };
+                let avg_render_fps = if elapsed_s > 0.1 { self.next_id as f64 / elapsed_s } else { 0.0 };
+                let display_fps = if win_s > 0.1 { f64::from(delta_presents) / win_s } else { avg_display_fps };
+                let render_fps = if win_s > 0.1 { delta_rendered as f64 / win_s } else { avg_render_fps };
+                let gen_ratio = f64::from(delta_presents) / (delta_rendered.max(1) as f64);
                 tracing::info!(
                     frame,
                     rendered = self.next_id,
@@ -1009,12 +1028,24 @@ impl Presentation {
                     presents,
                     render_fps = format_args!("{render_fps:.2}"),
                     display_fps = format_args!("{display_fps:.2}"),
+                    avg_render_fps = format_args!("{avg_render_fps:.2}"),
+                    avg_display_fps = format_args!("{avg_display_fps:.2}"),
+                    gen_ratio = format_args!("{gen_ratio:.2}"),
                     "FidelityFX frame generation: periodic stats"
                 );
                 self.last_logged_gen = generated;
+                self.last_logged_rendered = self.next_id;
+                self.last_logged_presents = presents;
+                self.last_logged_at = Some(now);
             }
         }
     }
+}
+
+/// Opt-in async compute execution for FidelityFX frame generation (`VICTORY_FRAMEGEN_ASYNC=1`).
+fn framegen_async_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ASYNC").is_some_and(|v| v == "1"))
 }
 
 /// `copy` as frame generation reads it (compute read), moved there in

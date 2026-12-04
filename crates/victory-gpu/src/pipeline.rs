@@ -135,14 +135,20 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Host DXIL bytecode extracted from `host.dxil` so idle shaders can
+    /// drop their heap bytes after PSO creation (`trim_shader_bytecode`).
+    dxil: Mutex<Option<Arc<[u8]>>>,
+    dxil_used_ms: std::sync::atomic::AtomicU64,
+    can_trim_dxil: bool,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
-    /// true when its code is not known.
+    /// Whether the shader's code can store to buffer memory
+    /// (`crate::shader_cache::analyze_container`); true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    /// Whether it can store through raw addresses
+    /// (`crate::shader_cache::analyze_container`).
     pub(crate) stores_by_address: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
@@ -167,13 +173,17 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(dxil) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), dxil);
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(dxil) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+                        KEPT[3].fetch_add(dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -220,6 +230,32 @@ impl Shader {
             translated: cell,
         })
     }
+
+    /// Returns the host DXIL bytecode for pipeline compilation, reloading from
+    /// `shader_cache` transparently if trimmed during an earlier sweep.
+    pub(crate) fn dxil(&self) -> Option<Arc<[u8]>> {
+        let t = self.translated()?;
+        let now = crate::host::now_ms();
+        t.dxil_used_ms.store(now, std::sync::atomic::Ordering::Relaxed);
+        {
+            let guard = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref bytes) = *guard {
+                return Some(Arc::clone(bytes));
+            }
+        }
+        let reloaded: Arc<[u8]> = crate::shader_cache::host_shader(&self.container).ok()?.dxil.into();
+        let mut guard = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = match guard.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                KEPT[3].fetch_add(reloaded.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                *guard = Some(Arc::clone(&reloaded));
+                reloaded
+            }
+        };
+        t.dxil_used_ms.store(crate::host::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        Some(bytes)
+    }
 }
 
 #[cfg(windows)]
@@ -251,10 +287,14 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let clone_meta = |orig: &Translated, host: victory_shader::emit::HostShader| {
+    let clone_meta = |orig: &Translated, mut host: victory_shader::emit::HostShader| {
         let tables = crate::draw::TablePlan::new(&orig.used, &host.root_indexed_views);
+        let dxil: Arc<[u8]> = std::mem::take(&mut host.dxil).into();
         Translated {
             host,
+            dxil: Mutex::new(Some(dxil)),
+            dxil_used_ms: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+            can_trim_dxil: false,
             threads: orig.threads,
             used: orig.used.clone(),
             tables,
@@ -265,7 +305,7 @@ pub(crate) fn translate_linked(
             ),
         }
     };
-    let result = match victory_shader::emit::translate_linked(
+    let result = match crate::shader_cache::linked_shaders(
         &ms.container,
         ps.map(|p| p.container.as_slice()),
     ) {
@@ -311,39 +351,25 @@ pub(crate) fn translate_linked(
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
+    let (mut host, cached_meta) = crate::shader_cache::host_shader_with_meta(container)?;
+    let meta = match cached_meta {
+        Some(meta) => meta,
+        None => crate::shader_cache::analyze_container(container)?,
     };
-    let host = crate::shader_cache::host_shader(container)?;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let threads = programs.iter().find_map(|p| match &p.io {
-        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
-        _ => None,
-    });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let dxil: Arc<[u8]> = std::mem::take(&mut host.dxil).into();
+    let tables = crate::draw::TablePlan::new(&meta.used, &host.root_indexed_views);
     Ok(Translated {
         host,
-        threads,
-        used,
+        dxil: Mutex::new(Some(dxil)),
+        dxil_used_ms: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+        can_trim_dxil: true,
+        threads: meta.threads,
+        used: meta.used,
         tables,
-        stores,
-        stores_by_address,
+        stores: meta.stores,
+        stores_by_address: meta.stores_by_address,
         picks: Default::default(),
     })
 }
@@ -417,7 +443,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1")) && is_builder(this)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -471,52 +497,6 @@ pub(crate) fn builder_runs() -> bool {
     );
     b.whole = true;
     true
-}
-
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-#[cfg(windows)]
-fn stores(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to memory through raw addresses
-/// (`crate::memory`): a flat or global store or atomic, or code that does
-/// not decode. The programs that only walk ray-tracing structures do not,
-/// whatever they store through views.
-#[cfg(windows)]
-fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-    })
 }
 
 /// Sentinel value for [`Pipeline::cached_host`] indicating the pipeline
@@ -1014,6 +994,93 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// Milliseconds since pipeline loading or compilation last completed, or `None`
+/// while any pipeline call is in flight or before the first call completes.
+#[cfg(windows)]
+pub(crate) fn quiet_ms() -> Option<u64> {
+    library::quiet_ms()
+}
+
+#[cfg(windows)]
+fn shader_trim_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(windows)]
+fn shader_trim_idle_ms(pressured: bool, critical: bool) -> u64 {
+    if critical {
+        10_000
+    } else if pressured {
+        30_000
+    } else {
+        60_000
+    }
+}
+
+/// Drops idle translated DXIL bytecodes from RAM after PSO creation; they are
+/// reloaded from `shader_cache` on demand if a later PSO reuses the shader.
+/// Opt-in; set `VICTORY_SHADER_TRIM=1` to enable.
+#[cfg(windows)]
+pub(crate) fn trim_shader_bytecode(pressured: bool, critical: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| shader_trim_enabled(std::env::var("VICTORY_SHADER_TRIM").ok().as_deref())) {
+        return;
+    }
+    if !critical {
+        return;
+    }
+    static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let prev = LAST_TRIM_MS.load(Relaxed);
+    if now.saturating_sub(prev) < 60_000
+        || LAST_TRIM_MS
+            .compare_exchange(prev, now, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let snapshot: Vec<Arc<Shader>> = {
+        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_ref() else {
+            return;
+        };
+        map.values().cloned().collect()
+    };
+    let now = crate::host::now_ms();
+    let idle_ms = shader_trim_idle_ms(pressured, critical);
+    let mut freed_bytes = 0u64;
+    let mut freed_count = 0u64;
+    for s in snapshot {
+        let Some(Some(t)) = s.translated.get() else {
+            continue;
+        };
+        if !t.can_trim_dxil {
+            continue;
+        }
+        let used = t.dxil_used_ms.load(Relaxed);
+        if now.saturating_sub(used) < idle_ms {
+            continue;
+        }
+        let dropped = {
+            let mut dxil = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+            dxil.take()
+        };
+        if let Some(bytes) = dropped {
+            let len = bytes.len() as u64;
+            freed_bytes += len;
+            freed_count += 1;
+            let _ = KEPT[3].fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(len)));
+            drop(bytes);
+        }
+    }
+    if freed_bytes >= (1 << 20) {
+        crate::host::trail(|| {
+            format!("shader bytecode trimmed: {} MB ({} shaders)", freed_bytes >> 20, freed_count)
+        });
+    }
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
@@ -1045,6 +1112,18 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_trim_toggle_and_thresholds() {
+        assert!(!shader_trim_enabled(None));
+        assert!(shader_trim_enabled(Some("1")));
+        assert!(!shader_trim_enabled(Some("0")));
+        assert!(!shader_trim_enabled(Some(" 0 ")));
+        assert_eq!(shader_trim_idle_ms(false, false), 60_000);
+        assert_eq!(shader_trim_idle_ms(true, false), 30_000);
+        assert_eq!(shader_trim_idle_ms(true, true), 10_000);
     }
 
     use super::*;

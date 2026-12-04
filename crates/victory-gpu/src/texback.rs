@@ -152,7 +152,10 @@ fn spare_most() -> u64 {
         std::env::var("VICTORY_READBACK_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(SPARE_MOST.0, |mb| mb << 20)
+            .map_or_else(
+                || if crate::residency::limited_host_ram() { 32 << 20 } else { SPARE_MOST.0 },
+                |mb| mb << 20,
+            )
     })
 }
 
@@ -407,6 +410,44 @@ fn tile_subresources(
     true
 }
 
+/// Pool 2 (`GpuTransientPool`) title VA window (`0xac2420000 + 0x6feb0000 = 0xb322d0000`).
+/// Wave 29 census (`bench-20261205-005610.log`) measured `pool2_hits=264`,
+/// `pool2_bytes=69,206,016` (66.0 MiB), `pool2_first_va=0xad1010000` — proving
+/// Pool 2's CPU backing MUST remain committed/accessible (NEVER `SEC_RESERVE` /
+/// `PAGE_NOACCESS`), while GPU `CopyTextureRegion` readback works identically on
+/// `CreatePlacedResource` textures in Pool 2's aliased `DEFAULT` heap.
+const POOL2_VA_START: usize = 0xac24_20000;
+const POOL2_VA_END: usize = 0xb322_d0000;
+
+/// Pool-2 VA census counters for `texback` writes:
+/// `[0]` inside/overlapping Pool 2, `[1]` outside Pool 2, `[2]` Pool-2 bytes,
+/// `[3]` first Pool-2 VA seen (0 if none).
+static POOL2_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[inline]
+fn va_overlaps_pool2(at: usize, end: usize) -> bool {
+    at < POOL2_VA_END && end > POOL2_VA_START
+}
+
+#[inline]
+fn note_pool2_va(at: usize, end: usize) {
+    if va_overlaps_pool2(at, end) {
+        let prev = POOL2_CENSUS[0].fetch_add(1, Ordering::Relaxed);
+        POOL2_CENSUS[2].fetch_add(end.saturating_sub(at) as u64, Ordering::Relaxed);
+        let _ = POOL2_CENSUS[3].compare_exchange(0, at as u64, Ordering::Relaxed, Ordering::Relaxed);
+        if prev == 0 {
+            tracing::info!(
+                va = format_args!("{at:#x}"),
+                end = format_args!("{end:#x}"),
+                bytes = end.saturating_sub(at),
+                "texback Pool-2 VA census: first readback overlapping Pool 2 (0xac2420000..0xb322d0000)"
+            );
+        }
+    } else {
+        POOL2_CENSUS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn write(landing: &Landing) {
     use crate::land::{count, spent, stat};
     static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -420,6 +461,7 @@ fn write(landing: &Landing) {
         return;
     }
     let (at, end) = (ticket.at, ticket.end);
+    note_pool2_va(at, end);
     let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
@@ -458,6 +500,11 @@ fn write(landing: &Landing) {
             bytes = size,
             buffers_reused = SPARE_STATS[0].load(Ordering::Relaxed),
             buffers_made = SPARE_STATS[1].load(Ordering::Relaxed),
+            pool2_hits = POOL2_CENSUS[0].load(Ordering::Relaxed),
+            non_pool2_hits = POOL2_CENSUS[1].load(Ordering::Relaxed),
+            pool2_bytes = POOL2_CENSUS[2].load(Ordering::Relaxed),
+            pool2_first_va = format_args!("{:#x}", POOL2_CENSUS[3].load(Ordering::Relaxed)),
+            last_va = format_args!("{:#x}", at),
             "texture readback landed"
         );
     }
@@ -542,5 +589,14 @@ mod tests {
         assert_eq!(pool_size(16 << 20, true), 16 << 20);
         assert_eq!(pool_size((16 << 20) + 1, true), 0);
         assert_eq!(pool_size(1, false), 0);
+    }
+
+    #[test]
+    fn pool2_va_census_window_boundaries() {
+        assert!(!va_overlaps_pool2(POOL2_VA_START - 0x1000, POOL2_VA_START));
+        assert!(va_overlaps_pool2(POOL2_VA_START - 0x1000, POOL2_VA_START + 1));
+        assert!(va_overlaps_pool2(POOL2_VA_START, POOL2_VA_START + 0x40000));
+        assert!(va_overlaps_pool2(POOL2_VA_END - 1, POOL2_VA_END + 0x1000));
+        assert!(!va_overlaps_pool2(POOL2_VA_END, POOL2_VA_END + 0x40000));
     }
 }

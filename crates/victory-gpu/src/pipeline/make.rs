@@ -398,16 +398,38 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// mutex when early-started pipelines finish with nobody waiting.
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Waiting allowed per title frame, over all threads.
-fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
+/// Waiting allowed per title frame, over all threads, for regular graphics
+/// pipelines. Startup frames (`frame < 180`) default to 75 ms so initial world
+/// pipelines compile promptly; post-startup gameplay (`frame >= 180`) defaults
+/// to 12 ms to avoid runtime PSO compilation hitches.
+/// `VICTORY_PIPELINE_WAIT_MS` overrides both when set.
+fn wait_budget(frame: u64) -> Duration {
+    static EXPLICIT: OnceLock<Option<Duration>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        match millis {
+            Some(millis) => {
+                tracing::info!(millis, "host pipeline wait budget per frame");
+                Some(Duration::from_millis(millis))
+            }
+            None => {
+                tracing::info!(
+                    startup_millis = 75u64,
+                    late_millis = 12u64,
+                    "host pipeline wait budget per frame"
+                );
+                None
+            }
+        }
+    });
+    explicit.unwrap_or_else(|| {
+        if frame < 180 {
+            Duration::from_millis(75)
+        } else {
+            Duration::from_millis(12)
+        }
     })
 }
 
@@ -536,7 +558,7 @@ fn shared_budget() -> bool {
 }
 
 /// Per-frame compute wait cap once world startup has completed
-/// (`VICTORY_COMPUTE_LATE_WAIT_MS`, default 400 ms; 0 = use full `compute_budget`).
+/// (`VICTORY_COMPUTE_LATE_WAIT_MS`, default 20 ms; 0 = use full `compute_budget`).
 /// Startup frames (`frame < 180`) and the head blend-shape shader
 /// (`61e54e90adccaf6a`) always keep the full `VICTORY_COMPUTE_WAIT_MS` budget.
 fn compute_late_budget() -> Duration {
@@ -545,7 +567,7 @@ fn compute_late_budget() -> Duration {
         let millis = std::env::var("VICTORY_COMPUTE_LATE_WAIT_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(400);
+            .unwrap_or(20);
         Duration::from_millis(millis)
     })
 }
@@ -579,7 +601,7 @@ fn wait(p: &Pending, frame: u64) {
     } else if screen {
         (1usize, screen_budget(), shared_budget())
     } else {
-        (0usize, wait_budget(), shared_budget())
+        (0usize, wait_budget(frame), shared_budget())
     };
     let own_left = if compute && !critical_compute {
         let left = pipeline_left(compute_each(), Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));

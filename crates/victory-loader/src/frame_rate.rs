@@ -58,14 +58,107 @@ pub fn parse_interval_ms(spec: &str) -> Option<f64> {
     spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
 }
 
+/// Parsed value of `VICTORY_TITLE_FPS`: either `off` (leave the title's own
+/// 30 Hz rate untouched) or an explicit target rate (`0` = uncapped, `1..=1000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleFps {
+    Off,
+    Rate(u32),
+}
+
+/// Parses `VICTORY_TITLE_FPS`: `off` (case-insensitive) or `0..=1000`.
+pub fn parse_title_fps(spec: &str) -> Option<TitleFps> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Some(TitleFps::Off);
+    }
+    trimmed.parse::<u32>().ok().filter(|r| *r <= 1000).map(TitleFps::Rate)
+}
+
+/// Frame interval in milliseconds matching a target `rate` (`0` -> `0.0`,
+/// `40` -> `25.0`, `60` -> `16.667`, `30` -> `33.333`), rounded to microseconds.
+pub fn interval_ms_for_rate(rate: u32) -> f64 {
+    if rate == 0 {
+        0.0
+    } else {
+        ((1000.0 / f64::from(rate)) * 1000.0).round() / 1000.0
+    }
+}
+
+/// Formats an interval in milliseconds for `VICTORY_FRAME_INTERVAL_MS`.
+pub fn format_interval_ms(ms: f64) -> String {
+    if ms <= 0.0 {
+        "0".into()
+    } else {
+        format!("{ms:.3}")
+    }
+}
+
+/// Resolved frame-rate configuration combining `VICTORY_FRAME_INTERVAL_MS` and
+/// opt-in `VICTORY_TITLE_FPS`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameRatePlan {
+    /// Interval in milliseconds for our frame clock (`victory-gpu`'s `frame`).
+    pub clock_ms: f64,
+    /// Rate to patch into the title's setting reads (`None` leaves the title at 30).
+    pub title_rate: Option<u32>,
+    /// True when `VICTORY_FRAME_INTERVAL_MS` must be updated before the title
+    /// starts so `victory-gpu`'s clock does not stay slower than an explicit
+    /// `VICTORY_TITLE_FPS` opt-in (e.g. `40`, `60`, or `0` uncapped).
+    pub update_clock_env: bool,
+}
+
+/// Combines `VICTORY_FRAME_INTERVAL_MS` and opt-in `VICTORY_TITLE_FPS` while
+/// keeping default behavior 100% unchanged when `VICTORY_TITLE_FPS` is unset.
+pub fn resolve_plan(asked_ms: Option<f64>, asked_fps: Option<&str>) -> Option<FrameRatePlan> {
+    match (asked_ms, asked_fps) {
+        (None, None) => None,
+        (None, Some(raw)) => match parse_title_fps(raw) {
+            Some(TitleFps::Rate(rate)) => Some(FrameRatePlan {
+                clock_ms: interval_ms_for_rate(rate),
+                title_rate: Some(rate),
+                update_clock_env: true,
+            }),
+            Some(TitleFps::Off) | None => None,
+        },
+        (Some(ms), None) => Some(FrameRatePlan {
+            clock_ms: ms,
+            title_rate: title_rate(ms, None),
+            update_clock_env: false,
+        }),
+        (Some(ms), Some(raw)) => match parse_title_fps(raw) {
+            Some(TitleFps::Rate(rate)) => {
+                let target_ms = interval_ms_for_rate(rate);
+                // If the launcher/baseline set a slower clock (e.g. 33.333 ms
+                // for 30 Hz) and the user explicitly opted into a higher
+                // `VICTORY_TITLE_FPS` (40/60/0), shorten the clock to match so
+                // the frame pacer does not silently cap the unlock at 30 FPS.
+                let shorten = ms > target_ms + 0.05;
+                Some(FrameRatePlan {
+                    clock_ms: if shorten { target_ms } else { ms },
+                    title_rate: Some(rate),
+                    update_clock_env: shorten,
+                })
+            }
+            Some(TitleFps::Off) | None => Some(FrameRatePlan {
+                clock_ms: ms,
+                title_rate: None,
+                update_clock_env: false,
+            }),
+        },
+    }
+}
+
 /// The frame rate the title is given for an interval: `1000 / ms` rounded
-/// (16.667 â†’ 60, 8.333 â†’ 120, 33.333 â†’ 30), 0 for no wait (the title's own
+/// (16.667 → 60, 8.333 → 120, 33.333 → 30), 0 for no wait (the title's own
 /// "no limit"). `VICTORY_TITLE_FPS=<rate>` gives it outright, `off` leaves the
 /// title as it is (only our clock changes).
 pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
-    match title_fps.map(str::trim) {
-        Some("off") => None,
-        Some(rate) => rate.parse::<u32>().ok().filter(|r| *r <= 1000),
+    match title_fps {
+        Some(raw) => match parse_title_fps(raw) {
+            Some(TitleFps::Rate(rate)) => Some(rate),
+            Some(TitleFps::Off) | None => None,
+        },
         None if interval_ms <= 0.0 => Some(0),
         None => Some(((1000.0 / interval_ms).round() as u32).clamp(1, 1000)),
     }
@@ -243,6 +336,87 @@ mod tests {
         assert_eq!(title_rate(16.667, Some("off")), None);
         assert_eq!(title_rate(0.0, Some("90")), Some(90));
         assert_eq!(title_rate(0.0, Some("lots")), None);
+    }
+
+    #[test]
+    fn title_fps_opt_in_and_plan_resolution() {
+        assert_eq!(parse_title_fps("40"), Some(TitleFps::Rate(40)));
+        assert_eq!(parse_title_fps(" 60 "), Some(TitleFps::Rate(60)));
+        assert_eq!(parse_title_fps("0"), Some(TitleFps::Rate(0)));
+        assert_eq!(parse_title_fps("OFF"), Some(TitleFps::Off));
+        assert_eq!(parse_title_fps("1001"), None);
+        assert_eq!(parse_title_fps("-10"), None);
+        assert_eq!(parse_title_fps("fast"), None);
+
+        assert_eq!(interval_ms_for_rate(40), 25.0);
+        assert_eq!(interval_ms_for_rate(60), 16.667);
+        assert_eq!(interval_ms_for_rate(30), 33.333);
+        assert_eq!(interval_ms_for_rate(0), 0.0);
+        assert_eq!(format_interval_ms(0.0), "0");
+        assert_eq!(format_interval_ms(25.0), "25.000");
+        assert_eq!(format_interval_ms(16.667), "16.667");
+
+        // Defaults stay 100% unchanged when VICTORY_TITLE_FPS is unset.
+        assert_eq!(resolve_plan(None, None), None);
+        assert_eq!(
+            resolve_plan(Some(33.333), None),
+            Some(FrameRatePlan { clock_ms: 33.333, title_rate: Some(30), update_clock_env: false })
+        );
+        assert_eq!(
+            resolve_plan(Some(16.667), None),
+            Some(FrameRatePlan { clock_ms: 16.667, title_rate: Some(60), update_clock_env: false })
+        );
+
+        // Standalone VICTORY_TITLE_FPS=40|60|0 unlocks both title and host clock.
+        assert_eq!(
+            resolve_plan(None, Some("40")),
+            Some(FrameRatePlan { clock_ms: 25.0, title_rate: Some(40), update_clock_env: true })
+        );
+        assert_eq!(
+            resolve_plan(None, Some("60")),
+            Some(FrameRatePlan { clock_ms: 16.667, title_rate: Some(60), update_clock_env: true })
+        );
+        assert_eq!(
+            resolve_plan(None, Some("0")),
+            Some(FrameRatePlan { clock_ms: 0.0, title_rate: Some(0), update_clock_env: true })
+        );
+        assert_eq!(resolve_plan(None, Some("off")), None);
+        assert_eq!(resolve_plan(None, Some("bad")), None);
+
+        // Explicit VICTORY_TITLE_FPS=40|60|0 over a 33.333 ms baseline shortens
+        // the clock to match, while a faster clock (e.g. 0 or 16.667 ms) is preserved.
+        assert_eq!(
+            resolve_plan(Some(33.333), Some("40")),
+            Some(FrameRatePlan { clock_ms: 25.0, title_rate: Some(40), update_clock_env: true })
+        );
+        assert_eq!(
+            resolve_plan(Some(33.333), Some("60")),
+            Some(FrameRatePlan { clock_ms: 16.667, title_rate: Some(60), update_clock_env: true })
+        );
+        assert_eq!(
+            resolve_plan(Some(33.333), Some("0")),
+            Some(FrameRatePlan { clock_ms: 0.0, title_rate: Some(0), update_clock_env: true })
+        );
+        assert_eq!(
+            resolve_plan(Some(33.333), Some("30")),
+            Some(FrameRatePlan { clock_ms: 33.333, title_rate: Some(30), update_clock_env: false })
+        );
+        assert_eq!(
+            resolve_plan(Some(0.0), Some("60")),
+            Some(FrameRatePlan { clock_ms: 0.0, title_rate: Some(60), update_clock_env: false })
+        );
+        assert_eq!(
+            resolve_plan(Some(16.667), Some("40")),
+            Some(FrameRatePlan { clock_ms: 16.667, title_rate: Some(40), update_clock_env: false })
+        );
+        assert_eq!(
+            resolve_plan(Some(16.667), Some("off")),
+            Some(FrameRatePlan { clock_ms: 16.667, title_rate: None, update_clock_env: false })
+        );
+        assert_eq!(
+            resolve_plan(Some(33.333), Some("bad")),
+            Some(FrameRatePlan { clock_ms: 33.333, title_rate: None, update_clock_env: false })
+        );
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,

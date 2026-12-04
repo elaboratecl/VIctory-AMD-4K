@@ -97,7 +97,7 @@ impl Job {
     }
 
     pub(crate) fn begun_before(&self) -> Option<u64> {
-        crate::pool::begun_before(&self.copy.texture)
+        crate::pool::begun_before(&self.copy.texture).or_else(|| self.copy.tiled_begun_before())
     }
 }
 
@@ -170,9 +170,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
-        || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
+        || !(crate::pool::fresh(&copy.texture) || copy.tiled_fresh())
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()
     {
@@ -192,13 +191,24 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let mut starting = Starting(Some(copy.clone()));
     let prev = super::PICKING.replace(Some(there));
-    let staging = super::staging(resource, &copy, first);
+    let req_first = if copy.tiled.is_some() {
+        crate::resource::effective_min_mip(resource, first)
+    } else {
+        first
+    };
+    let staging = super::staging(resource, &copy, req_first, false);
     super::PICKING.set(prev);
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.gpu_detile
+            && (s.on_demand || s.first == s.level0)
+            && !s.uploaded.load(Relaxed)
+            && s.once.load(Relaxed)
     }) else {
         return turned_down();
     };
+    if staging.on_demand {
+        staging.min_cap.store(req_first, Relaxed);
+    }
     if super::no_wait() && super::fill_unlocked() {
         let expected = if there == u64::MAX {
             super::mapped_bytes(staging.memory, staging.read)
@@ -213,7 +223,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         asked: std::time::Instant::now(),
         then: Mutex::new(State::Pending { on_ok: Vec::new(), on_fail: Vec::new() }),
     });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
+    BYTES.fetch_add(job.staging.bytes, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = way.iter_mut().find(|(serial, _)| *serial == job.copy.serial) {
@@ -319,15 +329,47 @@ impl Worker {
                     jobs.push(job);
                 }
             }
-            let failed: Vec<_> = jobs.extract_if(.., |job| {
+            let mut failed: Vec<_> = jobs.extract_if(.., |job| {
                 job.staging.refresh();
                 let last = job.staging.last.lock().unwrap_or_else(|e| e.into_inner());
                 // Treat an un-detiled staging buffer (`hash.is_none()`, e.g.
-                // unlocked read missed remapped pages or read all zeros) as
-                // failed so we never upload uninitialized/zero texels and mark
-                // the texture done.
-                last.incomplete || last.hash.is_none()
+                // unlocked read missed remapped pages or read all zeros) or a
+                // tiled texture with no held levels as failed so we never
+                // upload uninitialized/zero texels and mark the texture done.
+                last.incomplete
+                    || last.hash.is_none()
+                    || (job.staging.on_demand && job.staging.detiled.load(Relaxed) == 0)
             }).collect();
+            let mut changed_memories: Vec<u64> = Vec::new();
+            if jobs.iter().any(|j| j.copy.tiled.is_some()) {
+                let host = crate::host::host();
+                let room = crate::resource::room(host.and_then(|h| h.video_memory()));
+                let tile_failed: Vec<_> = jobs.extract_if(.., |job| {
+                    let Some(tiled) = &job.copy.tiled else {
+                        return false;
+                    };
+                    let Some(host) = host else {
+                        return true;
+                    };
+                    let detiled = job.staging.detiled.load(Relaxed);
+                    let (changed, waiting) = tiled.uploaded_on_host(
+                        &self.queue,
+                        &host.device,
+                        &job.copy.texture,
+                        detiled,
+                        room,
+                    );
+                    if waiting {
+                        crate::tiles::STATS[9].fetch_add(1, Relaxed);
+                        return true;
+                    }
+                    if changed {
+                        changed_memories.push(job.staging.memory as u64);
+                    }
+                    false
+                }).collect();
+                failed.extend(tile_failed);
+            }
             if !failed.is_empty() {
                 finish(failed, false);
             }
@@ -340,6 +382,11 @@ impl Worker {
                         false
                     }
                 };
+                if ok {
+                    for memory in changed_memories {
+                        crate::descriptor::host::levels_changed_after(memory);
+                    }
+                }
                 finish(jobs, ok);
             }
         }
@@ -369,7 +416,21 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let detiled = if s.on_demand { s.detiled.load(Relaxed) } else { u32::MAX };
         for (i, footprint) in s.footprints.iter().enumerate() {
+            if s.on_demand {
+                let (mip, _) = s.part(i);
+                if mip < 32
+                    && detiled & (1 << mip) == 0
+                    && !self
+                        .copy
+                        .tiled
+                        .as_ref()
+                        .is_some_and(|t| t.with_level(mip) & detiled != 0)
+                {
+                    continue;
+                }
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -401,7 +462,7 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         } else {
             job.copy.ahead.store(LISTED, Release);
         }
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        BYTES.fetch_sub(job.staging.bytes, Relaxed);
     }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,5 +662,39 @@ mod tests {
         assert!(job.staging.dirty.load(Acquire));
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!way.iter().any(|(serial, _)| *serial == copy.serial));
+    }
+
+    #[test]
+    fn a_tiled_texture_is_filled_ahead_of_the_lists() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !crate::tiles::wanted() {
+            return;
+        }
+        // 2048x2048 BC7, twelve levels (~5.33 MiB >= 2048 KiB Tier-2 tiled pool floor).
+        let desc = [3u32, 0, 0, 0, 2048, 0, 2048, 0xc_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 17 + i / 251) as u8)) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let Some(tiled) = copy.tiled.as_ref() else {
+            return;
+        };
+        assert!(copy.tiled_fresh());
+        let Some(Taken::New(job)) = claim(texture, 2, u64::MAX) else {
+            panic!("tiled texture was not claimed by ahead queue");
+        };
+        assert!(job.staging.on_demand && !job.staging.gpu_detile);
+        assert_eq!(job.staging.first, 2, "ahead staging must only cover held mips from 2");
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.then(move || tx.send(true).unwrap());
+        send(&job);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(true));
+        assert!(there(texture));
+        assert!(tiled.given_bytes() > 0);
+        assert_eq!(tiled.first_shown(), Some(2));
+        assert!(copy.holds.lock().unwrap().is_some(), "ahead upload must populate holds for dedup/ghost eviction");
     }
 }

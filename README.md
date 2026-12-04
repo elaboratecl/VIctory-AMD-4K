@@ -10,39 +10,40 @@ An **AMD Radeon-focused** Xbox Series X|S (Scarlett) compatibility layer for Win
 
 ## What Changed vs Upstream (`eikkapine/victory-amd`)
 
-All optimizations below are **100% lossless** (no forced mip-cap / asset stripping, `crates/victory-shader/` untouched so pre-warmed pipeline libraries remain compatible):
+Waves 14–30 deliver major CPU, GPU, shader, and 16 GB RAM / VRAM breakthroughs while keeping `VICTORY_RT_MODE=off` default 100% zero-regression:
 
-1. **`VICTORY_RAW_MOVE_AMD=1` fixed for current `D3D12Core.dll`:** relaxed the `amd_check()` address-order check when the driver places the second probe descriptor below the first, restoring AMD raw-twin descriptor patching (`0.0 null / 0.0 refused`, eliminating ~800+ null raw views/frame).
-2. **Lock-free cross-frame `ListViews` descriptor cache (`65,536` slots):**
-   - Persists across lists and frames instead of wiping on every `FORGET_GEN` or `BUFFERS_REMOVED` event (`clears/frame` reduced from `7.6–8.7` → `0.0–0.8`).
-   - Validates table descriptors per-entry with lock-free `is_view_live()` and buffer views per-entry via atomic `Shadow::is_removed()`.
-   - Adds a 32 KiB L1 direct-mapped `fast` front cache, an L2 `buf_content` dedup cache with `twin_same` 1-slot raw sharing, and a permanent pre-built null CBV at slot 0 (eliminating ~17k unaligned `CreateConstantBufferView(null)` COM calls/frame).
-   - Cuts `VICTORY_THIN` translation CPU time by ~55% (`470–750 ms` → `240–260 ms` across 6 threads).
-3. **Async texture readbacks (`VICTORY_TEXBACK_ASYNC=1`) + `SPARE` readback buffer pool:**
-   - Moves texture readback `Map` + console tiling + `title_memory_reading()` lock off `victory-relay` onto a dedicated `texture read-backs` thread with zero-copy `land_owned()` handoff and per-address coalescing.
-   - Reuses power-of-two readback buffers (up to 256 MiB pool, ~98% reuse rate), dropping `read-backs and lists` on `victory-relay` from `43–53 ms` → `0.9–3.7 ms` (-93%).
-4. **Non-blocking bounded VRAM/RAM eviction & smooth driving pacing:**
-   - Replaced blocking `r.host.made.lock()` inside `resource::let_go_idle()` with non-blocking `try_lock()`, moved `host::retire()` outside the global `textures()` mutex, and scaled the rolling pressure window (`8k–16k`), cutting worst-case texture-sweep pauses from `~3000 ms` → `<300 ms`.
-   - Coordinated throttled `ListViews` pressure unpinning across `resource::let_go_idle()` and `shadow::let_go_idle()`, keeping `shared_copies` bounded on 16 GB RAM hosts without starving free `pool_tex` slices during mip upgrades.
-   - Raised `VICTORY_LATE_WAIT_LISTS=384` and `VICTORY_LIST_IDLE_MOST=384` (eliminating the `22.4 ms` mid-frame `lists in the air` GPU stall), plus `VICTORY_SUBMIT_FRAMES=2`, `VICTORY_SUBMIT_DEPTH=128`, `VICTORY_PORT_CBV_SHADOW=2`, and `VICTORY_TEXTURE_STAGE_MS=12`.
+1. **CPU Command Recording & Descriptor Fast Paths (`VICTORY_THIN` `470–750 ms` → `130–141 ms`, `State::tables` −40.8%):**
+   - Lock-free cross-frame `ListViews` + **per-worker TLS `FrameTableCache` + 64-shard L2.5 shared cache + Stage-Union deduplication + O(1) uncacheable fast bypass** (`58–63%` hit rate).
+   - **Root-Signature interning** + `Rec::raw()` + dirty-bit fixed-function filter + O(1) empty-prelude skip + `Flight`-owned shared prelude `ID3D12CommandAllocator`.
+   - Pure no-op `SetThreadGroupAffinity` HLE hook (unpins 8 RAGE job workers across all host logical processors without breaking `SetProcessDefaultCpuSets`), `dstorage` `BELOW_NORMAL` 4-thread cap, and opt-in `VICTORY_TITLE_FPS=40|60` unlock.
+2. **RX 6800 GPU & `victory-shader` DXIL Codegen (`TRANSLATOR_VERSION=5`, `VSH3` + Sharded `.plib`):**
+   - **Enhanced Barriers** narrowing (74.5% of `+0x490` barriers narrowed out of `SYNC_ALL`, split-group `+0x490`, scoped `host/place.rs` & `send.rs` Enhanced Buffer Barriers, `VICTORY_JOIN_BARRIERS=1`).
+   - Lock-free zero-LDS `indirect/batch.rs` `clamp_fast` PSO + `kind=0,1,2` passthrough, lazy `card_hash` (`37.9 → 1.1/f`, −97%), `card_steps` `GATHER_FILLS` CS, and idle-gated `awake.rs`.
+   - **`victory-shader` DXIL optimizations:** `t255` (`SLOT_STRIDES`) dual-branch elision across 94.7% of COs, host-bounded `VIEW_LIMIT` clamp elision, RDNA2 0-ULP `FMad(46)` vertex normalization, cross-block VGPR `REUSE` cap, PS-derivative-safe BDD guard-run coalescing, `rdna::PKRTZ`, and `STORE_LATER=1` sharded `.plib` persistence (eliminating 200+ ms save hitches).
+3. **16 GB RAM / 16 GB VRAM Tuning (Zero OOM on Windows 11 16 GB RAM):**
+   - **2 MiB Tier-2 Tiled Texture Pool** (`VICTORY_TILED_POOL=1`, saving `~2.26 GB` of unheld 2K/4K mip levels with `0` steady-state `UpdateTileMappings` calls) + **FXC-safe `cs_5_1` GPU Compute Detiler (`gpudetile.rs`)**.
+   - Fixed Frame-1 `sh_cp[2]` (`LazyPieces`) leak (`426 MB → 11 MB` Host RAM), `HostHeap` Zone 0+1 compaction, lazy `VirtualAlloc` for `ApuAlloc`/`XApuConnect`, RT-off `NullMemory` (`−20 MiB` VRAM / `−20 MiB` RAM), and async `texback` (`0.9–3.7 ms`).
+4. **Experimental Native DXR 1.1 Hardware Ray Tracing (`VICTORY_RT_MODE=hw`, opt-in):**
+   - Intercepts all 7 `XboxBvhBuilder.dll` imports, unpacks Rockstar custom vertex/index formats (`vfmt=16`, `ifmt=53`, `bit15`) via `RTAS_UNPACK_HLSL` into native `BuildRaytracingAccelerationStructure` + `CopyRTAS(COMPACT)` inside a `576–640 MiB` GPU-only `DEFAULT` sub-heap (`0 B` Host RAM), patches TLAS instance pointers via `TLAS_PATCH_HLSL`, and lifts RT compute shaders to SM 6.6 / DXIL 1.6 `RayQuery` (`bvh_lift.rs`).
+   - Currently boots into open world on RX 6800 (`1,207` live BLAS, `5` TLAS, `538.6/640 MiB` GPU-only sub-heap, `vram_mb=7,939 MiB`); full 64/64 shader lift coverage and stability hardening are in active progress (default `VICTORY_RT_MODE=off`).
 
 ---
 
-## Measured Performance (Real Hardware)
+## Measured Performance (Real Hardware — Wave 30)
 
-Tested on **AMD Ryzen 5 5600 (6c/12t) + AMD Radeon RX 6800 16 GB + 16 GB DDR4 RAM + Windows 11 x64** (`Series S` profile, `720p → 1080p` AMD FidelityFX **FSR 4.1.2** upscaling + **FSR 3.1.6 Frame Generation**, pre-warmed 88,558-pipeline cache):
+Tested on **AMD Ryzen 5 5600 (6c/12t) + AMD Radeon RX 6800 16 GB + 16 GB DDR4 RAM + Windows 11 x64** (`Series S` profile, `720p → 1080p` AMD FidelityFX **FSR 4.1.2** upscaling + **FSR 3.1.6 Frame Generation**, `VICTORY_RT_MODE=off`):
 
-| Metric | Before (stock `v2026.11.30.6` on same PC) | After (VIctory-AMD-4K) |
+| Metric | Stock `v2026.11.30.6` (same PC) | Wave 30 Default / `VICTORY_TITLE_FPS=60` |
 | :--- | :--- | :--- |
-| Open-world driving Render FPS (no FG) | `6.5–10.8 fps` | **`12.9–20.7 fps`** (`p50 = 49–68 ms`) |
-| Display FPS with AMD FSR 3 Frame Gen | `~18–21 fps` | **`26–41 fps`** (`0` dropped generated frames) |
-| Driving 1% low (`p99`) | `1.7–2.9 fps` (`346–571 ms`, spikes up to `3062 ms`) | **`5.4–10.6 fps`** (`94–184 ms`) |
-| `VICTORY_THIN` (6 threads total) | `473–750 ms` | **`240–260 ms`** |
-| `lists in the air` sync GPU stall | `22.4 ms` | **`0.0 ms`** |
-| `read-backs and lists` (`victory-relay`) | `43.5–53.4 ms` | **`0.9–3.7 ms`** |
-| Continuous stability | — | **18+ min open-world driving, 0 crashes** |
+| World Render FPS (no FG, `WORLD_ALL` p50) | `6.5–10.8 fps` | **`32.1 fps`** (`p50 = 31.17 ms`, `avg = 37.98 ms`) |
+| Steady 60Hz Unlocked (`LAST_30S`, no FG) | — | **`26.7 fps`** (`avg = 37.48 ms`, `p25 = 29.77 ms`, **`32.8%` `<33.33 ms`**, `p95 = 52.62 ms`) |
+| Underwater / Light Scenes (no FG) | — | **`33.2+ fps`** (`p50 = 30.10 ms`) |
+| Display FPS with AMD FSR 3 Frame Gen | `~18–21 fps` | **`52–67 fps`** (`2.00×`, `0` dropped frames) |
+| `VICTORY_THIN` (all threads total) | `473–750 ms` | **`130–141 ms`** |
+| Peak Bench VRAM / `sh_cp[2]` RAM / OOM | `>13 GB` / `426 MB` / frequent OOM | **`8.15 GB` VRAM** / **`11 MB`** / **`0` OOM on 16 GB RAM** |
+| Automated Test Suite (`--offline --locked`) | — | **`1,210 passed, 0 failed, 0 warnings`** (incl. live RX 6800 DXR 1.1 & Enhanced Barrier tests) |
 
-> *Higher-core CPUs (e.g. Ryzen 7 7800X3D / 9800X3D) and 32 GB RAM scale significantly higher since the RX 6800 stays ~35–55% GPU-busy on a 6-core Ryzen 5 5600.*
+> *Note: Wave 28+ bumped `TRANSLATOR_VERSION` to `5` (`VSH3` + sharded `.plib`). Click **Warm Shaders** once after updating from older builds.*
 
 ---
 

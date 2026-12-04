@@ -1,18 +1,15 @@
 //! Keeps the card's clocks up between submissions (`VICTORY_CARD_AWAKE=1`; off
-//! by default). The card stands idle half of every frame, some thirty times for
-//! a millisecond or two each, while the CPU prepares the next submission. The
-//! driver takes that for a light load and lowers the clocks, and what comes
-//! next starts slow: a captured frame whose lists take 30 ms sent in one go
-//! takes 38-40 ms with waits of 1.2-2.4 ms between its submissions
-//! (`victory replay --pace`).
+//! by default). When the main drawing queue (`Q[0]`) drains between submissions,
+//! the driver can take the idle gap for a light load and lower SCLK.
 //!
-//! One group of 64 threads counts on a compute queue, over and
-//! over: it takes one or two of the card's few thousand wave slots, and the
-//! card is never idle. Nothing is sent once no submission has gone out for
-//! a quarter of a second (a title that stands still; not a menu, which goes on
-//! drawing: the system's counter shows the compute queue at 100 % there too).
+//! One group of 64 threads counts on a compute queue, **gated on `Q[0]` being
+//! genuinely idle** (via [`queue_busy`] / [`queue_idle`] driven by `CardClock`
+//! in `host.rs`). During busy frames (`Q[0]` active), zero dummy dispatches run
+//! on `Q[3]` (eliminating the `-0.1..0.3 ms` busy-frame tax). Nothing is sent
+//! once no submission has gone out for a quarter of a second. Use
+//! `VICTORY_CARD_AWAKE=always` to restore the legacy always-on behavior.
 
-use std::sync::OnceLock;
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -21,7 +18,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
 
-/// About 2 ms at full clocks: 500 sends a second.
+/// About 1.2–1.4 ms at full clocks on RX 6800: short enough to overlap minimally
+/// when `Q[0]` resumes, long enough to keep SCLK boosted across idle gaps.
 const COUNT: &str = r#"
 #define RS "UAV(u0)"
 RWByteAddressBuffer sum : register(u0);
@@ -29,7 +27,7 @@ RWByteAddressBuffer sum : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint x = id.x;
-    [loop] for (uint i = 0; i < 400000u; i++) x = x * 1664525u + 1013904223u;
+    [loop] for (uint i = 0; i < 100000u; i++) x = x * 1664525u + 1013904223u;
     sum.Store(id.x * 4u, x);
 }
 "#;
@@ -37,27 +35,73 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Quiet this long after the last submission.
 const QUIET_MS: u64 = 250;
 
-fn now_ms() -> u64 {
+/// Minimum `Q[0]` idle duration before dispatching an SCLK keep-alive wave
+/// (filters sub-200 µs back-to-back submission handoffs).
+const IDLE_THRESHOLD_US: u64 = 200;
+
+fn start_instant() -> &'static std::time::Instant {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    START.get_or_init(std::time::Instant::now)
+}
+
+fn now_ms() -> u64 {
+    start_instant().elapsed().as_millis() as u64
+}
+
+fn now_us() -> u64 {
+    start_instant().elapsed().as_micros() as u64
 }
 
 /// When a submission was last sent ([`now_ms`] plus one; 0: never).
 static LAST: AtomicU64 = AtomicU64::new(0);
 
+/// When `Q[0]` drained idle ([`now_us`].max(1); 0: `Q[0]` currently busy).
+static IDLE_SINCE_US: AtomicU64 = AtomicU64::new(0);
+
+/// Wakeup signal for the `victory-card-awake` thread when `Q[0]` transitions to idle.
+static WAKE: LazyLock<(Mutex<u64>, Condvar)> = LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+fn notify_wake() {
+    let mut epoch = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    *epoch = epoch.wrapping_add(1);
+    WAKE.1.notify_all();
+}
+
+/// Pure decision predicate for [`wanted`] (unit-tested).
+fn should_keep_awake(mode: Mode, last_ms: u64, now_ms: u64, idle_since_us: u64, now_us: u64) -> bool {
+    if mode == Mode::Off || last_ms == 0 || now_ms + 1 >= last_ms + QUIET_MS {
+        return false;
+    }
+    if mode == Mode::ByTurns && (now_ms / TURN_MS) % 2 != 1 {
+        return false;
+    }
+    if mode == Mode::Always {
+        return true;
+    }
+    idle_since_us != 0 && now_us.saturating_sub(idle_since_us) >= IDLE_THRESHOLD_US
+}
+
 fn wanted() -> bool {
-    let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
-    last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1)
+    should_keep_awake(
+        mode(),
+        LAST.load(Ordering::Relaxed),
+        now_ms(),
+        IDLE_SINCE_US.load(Ordering::Acquire),
+        now_us(),
+    )
 }
 
 /// With `VICTORY_CARD_AWAKE=turns`: this long on, this long off.
 const TURN_MS: u64 = 20_000;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
+    /// Idle-gated keep-alive (`VICTORY_CARD_AWAKE=1`).
     On,
-    /// On and off by turns, to compare the two in one run (the log says when).
+    /// Legacy continuous keep-alive (`VICTORY_CARD_AWAKE=always`).
+    Always,
+    /// Idle-gated on and off by turns, to compare in one run.
     ByTurns,
 }
 
@@ -65,9 +109,33 @@ fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
         Ok("1") => Mode::On,
+        Ok("always") => Mode::Always,
         Ok("turns") => Mode::ByTurns,
         _ => Mode::Off,
     })
+}
+
+/// Marks the main drawing queue (`Q[0]`) as busy so no keep-alive compute work
+/// contends with active rendering.
+pub(super) fn queue_busy() {
+    if IDLE_SINCE_US.load(Ordering::Relaxed) != 0 {
+        IDLE_SINCE_US.store(0, Ordering::Release);
+    }
+}
+
+/// Marks the main drawing queue (`Q[0]`) as idle (`CardClock` caught up to the
+/// newest signal) and wakes the keep-alive thread immediately.
+pub(super) fn queue_idle() {
+    if mode() == Mode::Off {
+        return;
+    }
+    let now = now_us().max(1);
+    if IDLE_SINCE_US
+        .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        notify_wake();
+    }
 }
 
 /// A submission of the title's goes to `device`'s drawing queue.
@@ -75,6 +143,7 @@ pub(super) fn sent(device: &ID3D12Device) {
     if mode() == Mode::Off {
         return;
     }
+    queue_busy();
     let now = now_ms();
     let before = LAST.swap(now + 1, Ordering::Relaxed);
     if mode() == Mode::ByTurns && before.saturating_sub(1) / TURN_MS != now / TURN_MS {
@@ -95,7 +164,8 @@ pub(crate) struct Awake {
 
 impl Drop for Awake {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        notify_wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -178,14 +248,29 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
         let event = CreateEventW(None, false, false, None)?;
         let mut value = 0u64;
         let mut result = Ok(());
-        while !stop.load(Ordering::Relaxed) && result.is_ok() {
+        let mut wake_epoch = *WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !stop.load(Ordering::Acquire) && result.is_ok() {
             if !wanted() {
-                std::thread::sleep(Duration::from_millis(2));
+                let idle_since = IDLE_SINCE_US.load(Ordering::Acquire);
+                let wait = if idle_since != 0 {
+                    // `Q[0]` just went idle; wake promptly once IDLE_THRESHOLD_US elapses.
+                    Duration::from_micros(IDLE_THRESHOLD_US.saturating_sub(now_us().saturating_sub(idle_since)).max(50))
+                } else {
+                    Duration::from_millis(2)
+                };
+                let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard == wake_epoch && !stop.load(Ordering::Acquire) {
+                    let (guard, _) = WAKE.1.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
+                    wake_epoch = *guard;
+                } else {
+                    wake_epoch = *guard;
+                }
                 continue;
             }
-            // Never more than two on the way.
-            if value >= 2 && fence.GetCompletedValue() + 2 <= value {
-                result = fence.SetEventOnCompletion(value - 1, event);
+            // Keep at most one keep-alive dispatch in flight so when `Q[0]`
+            // resumes busy work, zero queued follow-up waves contend with it.
+            if value >= 1 && fence.GetCompletedValue() < value {
+                result = fence.SetEventOnCompletion(value, event);
                 if result.is_ok() {
                     WaitForSingleObject(event, 1000);
                     result = device.GetDeviceRemovedReason();
@@ -248,5 +333,28 @@ mod tests {
         };
         assert!(read.iter().enumerate().all(|(i, &b)| b == (i * 7 + i / 251) as u8));
         drop(awake);
+    }
+
+    #[test]
+    fn idle_gate_suppresses_busy_frames_and_fires_on_idle_gaps() {
+        // Off never dispatches.
+        assert!(!should_keep_awake(Mode::Off, 100, 100, 1000, 5000));
+        // Never submitted (`last == 0`) never dispatches.
+        assert!(!should_keep_awake(Mode::On, 0, 100, 1000, 5000));
+        // Busy GPU (`idle_since_us == 0`) suppresses dummy CS in idle-gated mode.
+        assert!(!should_keep_awake(Mode::On, 100, 110, 0, 110_000));
+        // Sub-threshold idle gap (< IDLE_THRESHOLD_US) suppresses dummy CS.
+        assert!(!should_keep_awake(Mode::On, 100, 110, 10_000, 10_000 + IDLE_THRESHOLD_US - 1));
+        // Idle gap >= IDLE_THRESHOLD_US fires SCLK keep-alive.
+        assert!(should_keep_awake(Mode::On, 100, 110, 10_000, 10_000 + IDLE_THRESHOLD_US));
+        // Quiet cutoff (>= QUIET_MS since last submit) suppresses dummy CS even when idle.
+        assert!(!should_keep_awake(Mode::On, 100, 100 + QUIET_MS, 10_000, 10_000 + IDLE_THRESHOLD_US));
+        // Legacy `Always` mode still fires while busy (within QUIET_MS).
+        assert!(should_keep_awake(Mode::Always, 100, 110, 0, 110_000));
+        assert!(!should_keep_awake(Mode::Always, 100, 100 + QUIET_MS, 0, 500_000));
+        // ByTurns honors turn parity and idle gating together.
+        assert!(!should_keep_awake(Mode::ByTurns, 100, 100, 10_000, 10_000 + IDLE_THRESHOLD_US));
+        assert!(should_keep_awake(Mode::ByTurns, TURN_MS + 100, TURN_MS + 100, 10_000, 10_000 + IDLE_THRESHOLD_US));
+        assert!(!should_keep_awake(Mode::ByTurns, TURN_MS + 100, TURN_MS + 100, 0, 10_000 + IDLE_THRESHOLD_US));
     }
 }

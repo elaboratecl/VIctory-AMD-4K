@@ -12,7 +12,7 @@
 //! they point at) to a stream of words; threads of ours run the stream, call
 //! by call and in order, through the list methods there were before, on a list
 //! of ours ([`Recording::back`]) that the title never sees. They begin while
-//! the title still records (every [`CHUNK`] words are handed over), several
+//! the title still records (after [`DEFAULT_FIRST_CHUNK`], then every [`DEFAULT_CHUNK`] words), several
 //! lists at a time. A submission goes into the line of submissions
 //! (`crate::queue::behind`) as it was made, by the recordings' names; the
 //! thread that serves the line goes on with it when they are translated.
@@ -29,7 +29,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -37,8 +37,35 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+/// Default words before the first handover of a stream (`VICTORY_THIN_FIRST_CHUNK`)
+/// so medium command lists begin worker translation earlier while the title still records.
+const DEFAULT_FIRST_CHUNK: usize = 128;
+/// Default words after which subsequent chunks are handed over (`VICTORY_THIN_CHUNK`).
+const DEFAULT_CHUNK: usize = 1024;
+
+#[inline]
+fn first_chunk() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_THIN_FIRST_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_FIRST_CHUNK)
+            .clamp(32, 16384)
+    })
+}
+
+#[inline]
+fn chunk_size() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_CHUNK)
+            .clamp(64, 65536)
+    })
+}
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -64,6 +91,8 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// Inline upload blocks allocated since the last handover (avoids per-op `Box<Upload>`).
+    uploads: Vec<Upload>,
     closed: bool,
     submitted: bool,
     handed_over: bool,
@@ -84,6 +113,8 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        self.uploads.clear();
+        drop_untranslated_uploads(&self.words);
         self.words.clear();
         self.handed_over = false;
     }
@@ -99,88 +130,240 @@ impl Front {
     }
 
     #[inline]
+    fn threshold(&self) -> usize {
+        if self.handed_over { chunk_size() } else { first_chunk() }
+    }
+
+    #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= self.threshold() {
             self.hand_over();
         }
     }
 
-    /// [`Self::put`] of some words and then the bytes of some things.
+    /// [`Self::put`] of some words and then the bytes of some things, without
+    /// redundant zero-filling before `memcpy` (only partial trailing padding
+    /// bytes of the final word are zeroed).
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
         }
-        let at = self.words.len();
-        self.words.push(0);
+        let blob_words: usize = blobs.iter().map(|b| b.len().div_ceil(8)).sum();
+        let payload_len = args.len() + blob_words;
+        self.words.reserve(1 + payload_len);
+        self.words.push(op | (payload_len as u64) << 16);
         self.words.extend_from_slice(args);
         for blob in blobs {
+            let n_words = blob.len().div_ceil(8);
+            if n_words == 0 {
+                continue;
+            }
             let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
+            // SAFETY: capacity for `from + n_words` was reserved above; every
+            // byte in `[0..blob.len())` is overwritten by `copy_nonoverlapping`
+            // and any trailing padding bytes in the final `u64` are zeroed first.
             unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+                let dst = self.words.as_mut_ptr().add(from);
+                if (blob.len() & 7) != 0 {
+                    dst.add(n_words - 1).write(0);
+                }
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), dst.cast::<u8>(), blob.len());
+                self.words.set_len(from + n_words);
+            }
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= self.threshold() {
             self.hand_over();
         }
     }
 
-    fn hand_over(&mut self) {
-        let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+    /// Encodes `OMSetRenderTargets` directly into `self.words` in one copy
+    /// without an intermediate 360-byte stack buffer.
+    fn put_targets(&mut self, count: usize, handles: *const u64, one_range: i32, depth: u64) {
+        if self.closed || self.recording.is_none() {
             return;
         }
+        let total_records = count + 1;
+        let payload_len = 3 + total_records * RECORD;
+        self.words.reserve(1 + payload_len);
+        let at = self.words.len();
+        self.words.push(TARGETS | (payload_len as u64) << 16);
+        self.words.push(count as u64);
+        let present_idx = self.words.len();
+        self.words.push(0);
+        self.words.push(u64::from(depth != 0));
+        let mut present = 0u64;
+        let rec_bytes = size_of::<RtvRecord>();
+        let rec_from = self.words.len();
+        // SAFETY: capacity for `rec_from + total_records * RECORD` was reserved above.
+        unsafe {
+            let base = self.words.as_mut_ptr().add(rec_from);
+            let write_record = |slot: usize, handle: u64| {
+                let dst = base.add(slot * RECORD);
+                if handle == 0 {
+                    std::ptr::write_bytes(dst, 0, RECORD);
+                } else {
+                    if (rec_bytes & 7) != 0 {
+                        dst.add(RECORD - 1).write(0);
+                    }
+                    std::ptr::copy_nonoverlapping(handle as *const u8, dst.cast::<u8>(), rec_bytes);
+                }
+            };
+            for i in 0..count {
+                // SAFETY: the title passes `count` handles, or the first of a range
+                // of views of 128 bytes.
+                let handle = if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) };
+                present |= u64::from(handle != 0) << i;
+                write_record(i, handle);
+            }
+            write_record(count, depth);
+            self.words.set_len(rec_from + total_records * RECORD);
+        }
+        debug_assert_eq!(self.words.len() - at - 1, payload_len);
+        self.words[present_idx] = present;
+        if self.words.len() >= self.threshold() {
+            self.hand_over();
+        }
+    }
+
+    /// Moves buffered words into the recording's chunk queue; returns the
+    /// recording if this call transitioned `inner.scheduled` from `false` to
+    /// `true` and the caller must enqueue it into `READY`.
+    fn hand_over_deferred(&mut self) -> Option<Arc<Recording>> {
+        let recording = self.recording.as_ref()?;
+        if self.words.is_empty() && self.uploads.is_empty() {
+            return None;
+        }
         self.handed_over = true;
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
+            if !self.uploads.is_empty() {
+                inner.uploads.append(&mut self.uploads);
+            }
             inner.chunks.push_back(words);
+            recording.pending_chunks.store(inner.chunks.len(), Release);
             !std::mem::replace(&mut inner.scheduled, true)
         };
-        if schedule {
-            held(&READY).push_back(recording.clone());
+        schedule.then(|| recording.clone())
+    }
+
+    fn hand_over(&mut self) {
+        if let Some(recording) = self.hand_over_deferred() {
+            let mut ready = held(&READY);
+            if recording.priority.load(Acquire) {
+                ready.push_submitted_back(recording);
+            } else {
+                ready.speculative.push_back(recording);
+            }
             WORK.notify_one();
         }
     }
 
-    fn close(&mut self) {
+    /// Closes this list and hands over its trailing chunk without acquiring
+    /// `READY`, returning `Some(recording)` when the caller must enqueue it.
+    fn close_for_submit(&mut self) -> Option<Arc<Recording>> {
         if self.closed {
-            return;
+            return None;
         }
-        // Empty recording (only initial `[RESET, pipeline]`, zero commands recorded):
+        // Empty recording (only initial `[RESET, pipeline]`, zero commands/uploads recorded):
         // mark complete without allocating a D3D12 `HostList` / `ID3D12CommandAllocator`.
         // Eliminates 600+ idle ~5 MB AMD command allocators created on boot.
-        if !self.handed_over && self.words.len() == 2 {
+        if !self.handed_over && self.words.len() == 2 && self.uploads.is_empty() {
             self.closed = true;
             self.words.clear();
             if let Some(recording) = &self.recording {
                 let mut inner = held(&recording.inner);
                 inner.closed = true;
+                recording.has_close.store(true, Release);
                 recording.done.store(true, Release);
                 recording.moved.notify_all();
             }
-            return;
+            return None;
         }
-        self.put(CLOSE, &[]);
+        if let Some(recording) = &self.recording {
+            self.words.push(CLOSE);
+            recording.has_close.store(true, Release);
+        }
         self.closed = true;
-        self.hand_over();
+        self.hand_over_deferred()
+    }
+
+    fn close(&mut self) {
+        if let Some(recording) = self.close_for_submit() {
+            let mut ready = held(&READY);
+            if recording.priority.load(Acquire) {
+                ready.push_submitted_back(recording);
+            } else {
+                ready.speculative.push_back(recording);
+            }
+            WORK.notify_one();
+        }
+    }
+}
+
+/// Mirror of `READY.submitted.len()` updated under the `READY` lock so workers
+/// can check lock-free whether priority submitted work is waiting.
+static SUBMITTED_READY: AtomicUsize = AtomicUsize::new(0);
+
+struct ReadyQueue {
+    submitted: VecDeque<Arc<Recording>>,
+    speculative: VecDeque<Arc<Recording>>,
+}
+
+impl ReadyQueue {
+    const fn new() -> Self {
+        Self {
+            submitted: VecDeque::new(),
+            speculative: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.submitted.is_empty() && self.speculative.is_empty()
+    }
+
+    fn push_submitted_back(&mut self, rec: Arc<Recording>) {
+        self.submitted.push_back(rec);
+        SUBMITTED_READY.store(self.submitted.len(), Release);
+    }
+
+    fn push_submitted_front(&mut self, rec: Arc<Recording>) {
+        self.submitted.push_front(rec);
+        SUBMITTED_READY.store(self.submitted.len(), Release);
+    }
+
+    fn pop_submitted_front(&mut self) -> Option<Arc<Recording>> {
+        let rec = self.submitted.pop_front();
+        if rec.is_some() {
+            SUBMITTED_READY.store(self.submitted.len(), Release);
+        }
+        rec
+    }
+
+    fn remove_submitted(&mut self, idx: usize) -> Option<Arc<Recording>> {
+        let rec = self.submitted.remove(idx);
+        if rec.is_some() {
+            SUBMITTED_READY.store(self.submitted.len(), Release);
+        }
+        rec
+    }
+
+    fn pop_next(&mut self) -> Option<Arc<Recording>> {
+        self.pop_submitted_front().or_else(|| self.speculative.pop_front())
     }
 }
 
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-/// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings with words to translate (submitted prioritized ahead of speculative).
+static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed (stripped of `HostList` allocators).
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -243,6 +426,13 @@ pub(crate) fn trim_backs(keep: usize) {
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Chunks stolen by `victory-submit` while waiting on `WAIT_LISTS` (0 extra OS threads).
+static STOLEN: AtomicU64 = AtomicU64::new(0);
+
+fn submit_steal_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_STEAL").is_none_or(|v| v != "0"))
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -253,17 +443,30 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct Recording {
     kind: u32,
     inner: Mutex<Inner>,
+    /// Lock-free mirror of `inner.back` (`0` = none yet), written with `Release`
+    /// under `inner` lock and read with `Acquire` in [`Self::back`].
+    back: AtomicUsize,
+    /// Lock-free mirror of `inner.chunks.len()` for bounded head-only final-chunk stealing.
+    pending_chunks: AtomicUsize,
+    /// Set once `CLOSE` has been appended to the final chunk.
+    has_close: AtomicBool,
     /// Translated to its end.
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Marked true when submitted to a queue so `victory-list` prioritizes it ahead of speculative lists.
+    priority: AtomicBool,
 }
 
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
-    /// Streams translated (commands may name places in them until the end).
+    /// Inline first translated chunk so 1–2 chunk lists avoid heap-allocating `kept`.
+    first_kept: Option<Vec<u64>>,
+    /// Additional streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// Inline upload blocks handed over from `Front::uploads` (zero `Box<Upload>`).
+    uploads: Vec<Upload>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The title needs the open back list for a synchronous host API call.
@@ -279,14 +482,25 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::default(),
+            back: AtomicUsize::new(0),
+            pending_chunks: AtomicUsize::new(0),
+            has_close: AtomicBool::new(false),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            priority: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// True iff this recording has been closed and has exactly its final chunk
+    /// waiting to be translated (safe for bounded stealing by `victory-submit`).
+    #[inline]
+    fn is_final_chunk_ready(&self) -> bool {
+        !self.done() && self.has_close.load(Acquire) && self.pending_chunks.load(Acquire) == 1
     }
 
     /// Waits until it is translated.
@@ -298,59 +512,279 @@ impl Recording {
     }
 
     /// The list of ours it went to (null: it was never begun).
+    #[inline]
     pub(crate) fn back(&self) -> This {
-        held(&self.inner).back as This
+        self.back.load(Acquire) as This
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
+        let _permit = WorkPermit::acquire();
         loop {
-            let _permit = WorkPermit::acquire();
-            let need_list = held(&self.inner).back == 0;
-            if need_list
-                && crate::host::emergency_pressure()
-                && let Some(host) = crate::host::host()
-            {
-                host.maybe_emergency_reclaim("thin recording back_list pressure");
-            }
-            let (chunk, back) = {
+            let (chunk, back, batch_uploads) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
+                    self.pending_chunks.store(0, Release);
                     inner.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
                     return;
                 };
+                self.pending_chunks.store(inner.chunks.len(), Release);
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    let ptr = back_list(self.kind) as usize;
+                    inner.back = ptr;
+                    self.back.store(ptr, Release);
                 }
-                (chunk, inner.back as This)
+                let uploads = if inner.uploads.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut inner.uploads)
+                };
+                (chunk, inner.back as This, uploads)
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            if !batch_uploads.is_empty() && !self.abandoned.load(Acquire) {
+                // SAFETY: `back` is our list; `RESET` (if any in `chunk`) has already run.
+                let uploads = unsafe { &(*back.cast::<List>()).uploads };
+                held(uploads).extend(batch_uploads);
+            }
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
+                let first_kept = inner.first_kept.take();
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
-                give_back(kept);
-                STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();
+                give_back_one(chunk);
+                if let Some(first) = first_kept {
+                    give_back_one(first);
+                }
+                if !kept.is_empty() {
+                    give_back(kept);
+                }
+                STATS[2].fetch_add(1, Relaxed);
+            } else {
+                if inner.first_kept.is_none() {
+                    inner.first_kept = Some(chunk);
+                } else {
+                    inner.kept.push(chunk);
+                }
+                if !inner.chunks.is_empty()
+                    && !self.priority.load(Acquire)
+                    && SUBMITTED_READY.load(Acquire) > 0
+                {
+                    // Yield speculative multi-chunk translation back to the queue
+                    // so this worker immediately picks up priority `submitted` work.
+                    inner.scheduled = true;
+                    drop(inner);
+                    let mut ready = held(&READY);
+                    if self.priority.load(Acquire) {
+                        ready.push_submitted_front(self.clone());
+                    } else {
+                        ready.speculative.push_back(self.clone());
+                    }
+                    WORK.notify_one();
+                    return;
+                }
             }
         }
     }
+
+    /// Translates a single chunk for `victory-submit` work-stealing, re-queuing
+    /// the recording if more chunks remain so `victory-submit` never blocks
+    /// behind a multi-chunk list when other submissions become ready.
+    fn run_one_chunk(self: &Arc<Self>) -> bool {
+        let (chunk, back, batch_uploads) = {
+            let mut inner = held(&self.inner);
+            let Some(chunk) = inner.chunks.pop_front() else {
+                self.pending_chunks.store(0, Release);
+                inner.scheduled = false;
+                if inner.waiting_for_back {
+                    self.moved.notify_all();
+                }
+                return false;
+            };
+            self.pending_chunks.store(inner.chunks.len(), Release);
+            if inner.back == 0 {
+                let ptr = back_list(self.kind) as usize;
+                inner.back = ptr;
+                self.back.store(ptr, Release);
+            }
+            let uploads = if inner.uploads.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut inner.uploads)
+            };
+            (chunk, inner.back as This, uploads)
+        };
+        let began = std::time::Instant::now();
+        let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+        if !batch_uploads.is_empty() && !self.abandoned.load(Acquire) {
+            // SAFETY: `back` is our list; `RESET` (if any in `chunk`) has already run.
+            let uploads = unsafe { &(*back.cast::<List>()).uploads };
+            held(uploads).extend(batch_uploads);
+        }
+        STATS[0].fetch_add(calls, Relaxed);
+        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let mut inner = held(&self.inner);
+        if closed {
+            inner.closed = true;
+            let first_kept = inner.first_kept.take();
+            let kept = std::mem::take(&mut inner.kept);
+            inner.scheduled = false;
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            drop(inner);
+            crate::queue::line_moved();
+            give_back_one(chunk);
+            if let Some(first) = first_kept {
+                give_back_one(first);
+            }
+            if !kept.is_empty() {
+                give_back(kept);
+            }
+            STATS[2].fetch_add(1, Relaxed);
+        } else {
+            if inner.first_kept.is_none() {
+                inner.first_kept = Some(chunk);
+            } else {
+                inner.kept.push(chunk);
+            }
+            if !inner.chunks.is_empty() {
+                // Re-queue remaining chunks at the front of `submitted` so
+                // `victory-list-*` workers finish this blocking list immediately.
+                inner.scheduled = true;
+                drop(inner);
+                let mut ready = held(&READY);
+                if self.priority.load(Acquire) {
+                    ready.push_submitted_front(self.clone());
+                } else {
+                    ready.speculative.push_back(self.clone());
+                }
+                WORK.notify_one();
+            } else {
+                inner.scheduled = false;
+                if inner.waiting_for_back {
+                    self.moved.notify_all();
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Panic-safe RAII guard that enables `TRANSLATING` on `victory-submit` while
+/// executing a stolen chunk so `HOSTED_TLS` and `shadow::HELD` stay warm.
+struct TranslatingGuard(bool);
+
+impl TranslatingGuard {
+    #[inline]
+    fn enter() -> Self {
+        Self(TRANSLATING.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for TranslatingGuard {
+    #[inline]
+    fn drop(&mut self) {
+        TRANSLATING.with(|c| c.set(self.0));
+    }
+}
+
+/// Selects a stealable recording from `ready` restricted STRICTLY to blocking
+/// head `targets` (preferring a target whose final chunk is ready first, then
+/// any remaining incomplete blocking target so `run_one_chunk()` helps drain
+/// multi-chunk blocking heads). Never falls back to unrelated `ready.submitted`
+/// or `ready.speculative` work.
+fn select_steal_target(ready: &mut ReadyQueue, targets: &[Arc<Recording>]) -> Option<Arc<Recording>> {
+    if targets.is_empty() {
+        return None;
+    }
+    let take_from_ready = |ready: &mut ReadyQueue, target: &Arc<Recording>| {
+        if let Some(pos) = ready.submitted.iter().position(|r| Arc::ptr_eq(r, target)) {
+            return ready.remove_submitted(pos);
+        }
+        if let Some(pos) = ready.speculative.iter().position(|r| Arc::ptr_eq(r, target)) {
+            return ready.speculative.remove(pos);
+        }
+        None
+    };
+    // Pass 1: prefer blocking head targets whose final chunk is ready (1 chunk completes the list).
+    for target in targets {
+        if target.is_final_chunk_ready()
+            && let Some(rec) = take_from_ready(ready, target)
+        {
+            return Some(rec);
+        }
+    }
+    // Pass 2: steal 1 bounded chunk from any remaining incomplete blocking head target.
+    for target in targets {
+        if !target.done()
+            && let Some(rec) = take_from_ready(ready, target)
+        {
+            return Some(rec);
+        }
+    }
+    None
+}
+
+/// Called by `victory-submit` during `WAIT_LISTS`: steals and translates one
+/// bounded chunk STRICTLY from blocking head `targets` (preferring final-chunk
+/// targets first, never stealing unrelated `ready.submitted` or `ready.speculative`).
+pub(crate) fn steal_blocking(targets: &[Arc<Recording>]) -> bool {
+    if targets.is_empty() || !submit_steal_on() || !on() {
+        return false;
+    }
+    if crate::host::recording_concurrency_cap() != usize::MAX {
+        return false;
+    }
+    let rec = {
+        let mut ready = held(&READY);
+        select_steal_target(&mut ready, targets)
+    };
+    let Some(rec) = rec else {
+        return false;
+    };
+    let _translating = TranslatingGuard::enter();
+    if rec.run_one_chunk() {
+        STOLEN.fetch_add(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Drops any TLS caches warmed by `victory-submit` during work-stealing so
+/// VRAM/resource refcounts stay accurate for idle eviction.
+pub(crate) fn flush_steal_tls() {
+    TLS_WORDS.with(|c| c.borrow_mut().clear());
+    crate::host::flush_retired_tls();
+    crate::shadow::let_go_held();
+    crate::resource::let_go_hosted_tls();
+    crate::descriptor::host::let_go_ephemeral_mru();
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        inner.uploads.clear();
+        for chunk in &inner.chunks {
+            drop_untranslated_uploads(chunk);
+        }
+        give_back(
+            inner
+                .chunks
+                .drain(..)
+                .chain(inner.first_kept.take())
+                .chain(inner.kept.drain(..)),
+        );
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -374,14 +808,96 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
+/// Drops any untranslated boxed `UPLOAD` ops in an abandoned or reset chunk so
+/// their `Upload` arena slots return immediately instead of leaking.
+fn drop_untranslated_uploads(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if op == UPLOAD && len >= 1 && i + 1 < stream.len() {
+            // SAFETY: boxed by `allocate_upload` and never consumed by `translate`.
+            drop(unsafe { Box::from_raw(stream[i + 1] as *mut Upload) });
+        }
+        i += 1 + len;
+    }
+}
+
+const TLS_WORDS_MAX: usize = 8;
+
+thread_local! {
+    /// Per-thread word buffer cache so title recording threads and translation
+    /// workers reuse `Vec<u64>` chunks without contending on global `WORDS`.
+    static TLS_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_words() -> Vec<u64> {
+    if let Some(buf) = TLS_WORDS.with(|c| c.borrow_mut().pop()) {
+        return buf;
+    }
+    held(&WORDS)
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(chunk_size() + 256))
+}
+
+fn give_back_one(mut s: Vec<u64>) {
+    let max_cap = 16 * chunk_size();
+    if s.capacity() == 0 || s.capacity() > max_cap {
+        return;
+    }
+    s.clear();
+    let spilled = TLS_WORDS.with(|c| {
+        let mut tls = c.borrow_mut();
+        if tls.len() < TLS_WORDS_MAX {
+            tls.push(s);
+            None
+        } else {
+            Some(s)
+        }
+    });
+    if let Some(s) = spilled {
+        let mut words = held(&WORDS);
+        if words.len() < 1024 {
             words.push(s);
         }
     }
+}
+
+fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
+    let max_cap = 16 * chunk_size();
+    let mut spill = None;
+    for mut s in streams {
+        if s.capacity() == 0 || s.capacity() > max_cap {
+            continue;
+        }
+        s.clear();
+        let overflow = TLS_WORDS.with(|c| {
+            let mut tls = c.borrow_mut();
+            if tls.len() < TLS_WORDS_MAX {
+                tls.push(s);
+                None
+            } else {
+                Some(s)
+            }
+        });
+        if let Some(s) = overflow {
+            let words = spill.get_or_insert_with(|| held(&WORDS));
+            if words.len() < 1024 {
+                words.push(s);
+            }
+        }
+    }
+}
+
+/// Drops excess pooled thin-list word buffers under host pressure.
+pub(crate) fn trim_words(keep: usize) {
+    let gone: Vec<Vec<u64>> = {
+        let mut words = held(&WORDS);
+        if words.len() <= keep {
+            return;
+        }
+        words.split_off(keep)
+    };
+    drop(gone);
 }
 
 /// A shell list of ours with `host: None` (`RESET` immediately acquires a
@@ -406,6 +922,21 @@ pub(crate) fn translating() -> bool {
     TRANSLATING.with(|c| c.get())
 }
 
+static TLS_FLUSH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Requests `victory-list` workers to drop their warm TLS caches before the
+/// next sweep check so idle eviction sees true refcounts without thrashing
+/// caches on every inter-wave pause.
+pub(crate) fn request_tls_flush() {
+    TLS_FLUSH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Current TLS flush epoch bumped by [`request_tls_flush`].
+#[inline]
+pub(crate) fn tls_flush_epoch() -> u64 {
+    TLS_FLUSH_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
@@ -413,22 +944,39 @@ fn start() {
             TRANSLATING.with(|c| c.set(true));
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            let mut tls_warm = false;
+            let mut seen_epoch = TLS_FLUSH_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+            let flush_tls = |warm: &mut bool| {
+                TLS_WORDS.with(|c| c.borrow_mut().clear());
+                crate::shadow::let_go_held();
+                crate::resource::let_go_hosted_tls();
+                crate::descriptor::host::let_go_ephemeral_mru();
+                *warm = false;
+            };
             loop {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        let next = ready.pop_next();
+                        match next {
                             Some(r) => break r,
                             None => {
-                                // Release strong TLS `Arc<Shadow>` and `Arc<HostTexture>`
-                                // caches before parking so idle eviction sees true refcounts.
-                                drop(ready);
-                                crate::shadow::let_go_held();
-                                crate::resource::let_go_hosted_tls();
-                                crate::descriptor::host::let_go_ephemeral_mru();
-                                ready = held(&READY);
-                                if let Some(r) = ready.pop_front() {
-                                    break r;
+                                if tls_warm {
+                                    let (r, wait_res) = WORK
+                                        .wait_timeout(ready, std::time::Duration::from_secs(2))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    ready = r;
+                                    let cur = TLS_FLUSH_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+                                    if cur == seen_epoch && (!ready.is_empty() || !wait_res.timed_out()) {
+                                        continue;
+                                    }
+                                    seen_epoch = cur;
+                                    drop(ready);
+                                    flush_tls(&mut tls_warm);
+                                    ready = held(&READY);
+                                    if !ready.is_empty() {
+                                        continue;
+                                    }
                                 }
                                 ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                             }
@@ -437,6 +985,12 @@ fn start() {
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
+                }
+                tls_warm = true;
+                let cur = TLS_FLUSH_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+                if cur != seen_epoch {
+                    seen_epoch = cur;
+                    flush_tls(&mut tls_warm);
                 }
             }
         };
@@ -448,19 +1002,63 @@ fn start() {
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
-/// out).
+/// out). Marks all recordings priority and promotes/enqueues them into
+/// `READY.submitted` in exact `lists` FIFO order under a single `READY` lock.
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
-        .iter()
-        .filter(|l| !l.is_null())
-        .filter_map(|&l| {
-            // SAFETY: the title passes its lists, which nobody records into now.
-            let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
-            front.close();
-            front.submitted = true;
-            front.recording.clone()
-        })
-        .collect()
+    let mut out: Vec<Arc<Recording>> = Vec::with_capacity(lists.len());
+    let mut sched_stack = [false; 32];
+    let mut sched_heap: Vec<bool> = Vec::new();
+    let use_heap = lists.len() > sched_stack.len();
+    if use_heap {
+        sched_heap.reserve(lists.len());
+    }
+    for &l in lists {
+        if l.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes its lists, which nobody records into now.
+        let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+        if let Some(rec) = &front.recording {
+            rec.priority.store(true, Release);
+        }
+        let schedule = front.close_for_submit().is_some();
+        front.submitted = true;
+        if let Some(rec) = front.recording.clone() {
+            let idx = out.len();
+            out.push(rec);
+            if use_heap {
+                sched_heap.push(schedule);
+            } else {
+                sched_stack[idx] = schedule;
+            }
+        }
+    }
+    if !out.is_empty() {
+        let newly_scheduled = if use_heap { &sched_heap[..] } else { &sched_stack[..out.len()] };
+        let mut ready = held(&READY);
+        let mut added = 0usize;
+        for (rec, &schedule) in out.iter().zip(newly_scheduled.iter()) {
+            if schedule {
+                ready.push_submitted_back(rec.clone());
+                added += 1;
+            } else if let Some(pos) = ready
+                .speculative
+                .iter()
+                .position(|r| Arc::ptr_eq(r, rec))
+            {
+                if let Some(promoted) = ready.speculative.remove(pos) {
+                    ready.push_submitted_back(promoted);
+                    added += 1;
+                }
+            }
+        }
+        if added == 1 {
+            WORK.notify_one();
+        } else if added > 1 {
+            WORK.notify_all();
+        }
+    }
+    Arc::from(out)
 }
 
 /// For the frame-rate line.
@@ -469,12 +1067,14 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let stolen = STOLEN.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces (stolen {:.1}); left in the middle {:.2}",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
+        stolen,
         s[3]
     );
 }
@@ -536,30 +1136,22 @@ impl Word for f32 {
     }
 }
 
-/// The methods whose arguments are all plain values: the one the title calls,
-/// and the call made of it later.
+/// The methods whose arguments are all plain values: generates the opcode
+/// discriminant (`Plain`), dense `u64` match constants (`plain_op`), and the
+/// title-facing `extern "system"` recording thunks.
 macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        #[allow(clippy::upper_case_acronyms)]
+        mod plain_op {
+            use super::Plain;
+            $(pub(super) const $op: u64 = Plain::$op as u64;)*
+        }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
-        /// Whether `op` was one of them; done on `list`.
-        #[inline]
-        fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
-            match op {
-                $(n if n == Plain::$op as u64 => {
-                    let mut words = w.iter();
-                    $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
-                    let _ = words;
-                    $was(list $(, $a)*);
-                })*
-                _ => return false,
-            }
-            true
-        }
     };
 }
 
@@ -614,6 +1206,102 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const BUILD_RTAS: u64 = after(17);
+const REHYDRATE_RTAS: u64 = after(18);
+const COPY_RTAS: u64 = after(19);
+
+impl Front {
+    /// Encodes a `BUILD_RTAS` or `REHYDRATE_RTAS` op with its cloned `RawGeometryDesc` slice into `self.words`.
+    fn put_rtas_build(
+        &mut self,
+        op: u64,
+        hdr: &crate::rtas::EncodedRtasBuildHeader,
+        geoms: &[crate::rtas::RawGeometryDesc],
+    ) {
+        let geom_count = geoms.len() as u32;
+        let args = [
+            hdr.dest_va,
+            hdr.src_va,
+            hdr.scratch_va,
+            hdr.instance_descs_va,
+            u64::from(hdr.kind) | (u64::from(hdr.flags) << 32),
+            u64::from(hdr.num_descs) | (u64::from(geom_count) << 32),
+        ];
+        self.put_with(op, &args, &[bytes_of(geoms.as_ptr(), geoms.len())]);
+    }
+
+    /// Encodes a `COPY_RTAS` op into `self.words`.
+    fn put_rtas_copy(&mut self, dest: u64, src: u64, mode: u32) {
+        self.put(COPY_RTAS, &[dest, src, u64::from(mode)]);
+    }
+}
+
+/// Decodes a `BUILD_RTAS` / `REHYDRATE_RTAS` payload slice from a thin stream chunk.
+fn decode_rtas_build(
+    w: &[u64],
+) -> Option<(crate::rtas::EncodedRtasBuildHeader, &[crate::rtas::RawGeometryDesc])> {
+    if w.len() < 6 {
+        return None;
+    }
+    let geom_count = (w[5] >> 32) as usize;
+    let geom_words = (geom_count * size_of::<crate::rtas::RawGeometryDesc>()).div_ceil(8);
+    if w.len() < 6 + geom_words {
+        return None;
+    }
+    let hdr = crate::rtas::EncodedRtasBuildHeader {
+        dest_va: w[0],
+        src_va: w[1],
+        scratch_va: w[2],
+        instance_descs_va: w[3],
+        kind: w[4] as u32,
+        flags: (w[4] >> 32) as u32,
+        num_descs: w[5] as u32,
+        geom_count: geom_count as u32,
+    };
+    let geoms = if geom_count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `RawGeometryDesc` is 56B (7 u64s, align 8), serialized contiguously at `w[6..]`.
+        unsafe {
+            std::slice::from_raw_parts(
+                w[6..].as_ptr().cast::<crate::rtas::RawGeometryDesc>(),
+                geom_count,
+            )
+        }
+    };
+    Some((hdr, geoms))
+}
+
+/// Enqueues `BUILD_RTAS` or `REHYDRATE_RTAS` into `Front::words` (`VICTORY_THIN=1`) so thin
+/// workers replay it in exact submission order, or executes directly on `HostList` (`VICTORY_THIN=0`).
+pub(crate) fn enqueue_build_rtas(
+    this: This,
+    hdr: &crate::rtas::EncodedRtasBuildHeader,
+    geoms: &[crate::rtas::RawGeometryDesc],
+    rehydrate: bool,
+) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(hl) = super::host_list(this) {
+        crate::rtas::execute_build_rtas(hl, hdr, geoms, rehydrate);
+        return;
+    }
+    let op = if rehydrate { REHYDRATE_RTAS } else { BUILD_RTAS };
+    front(this).put_rtas_build(op, hdr, geoms);
+}
+
+/// Enqueues `COPY_RTAS` into `Front::words` (`VICTORY_THIN=1`) or executes directly (`VICTORY_THIN=0`).
+pub(crate) fn enqueue_copy_rtas(this: This, dest: u64, src: u64, mode: u32) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(hl) = super::host_list(this) {
+        crate::rtas::execute_copy_rtas(hl, dest, src, mode);
+        return;
+    }
+    front(this).put_rtas_copy(dest, src, mode);
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -683,7 +1371,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let start = block.start();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let place = unsafe { start.add(start.align_offset(align)) };
-    front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
+    front.uploads.push(block);
     place
 }
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -692,8 +1380,441 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+/// Diagnostic probe #5: live composition of Enhanced Barrier `+0x490` calls
+/// `[calls, global_groups, texture_groups, buffer_groups, other_groups]`.
+static BARRIER_GROUPS_HIST: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(crate) fn take_barrier_groups_hist() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| BARRIER_GROUPS_HIST[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Summary bits returned by [`classify_barrier_groups`].
+pub(super) const BG_NEED_GLOBAL_UAV: u64 = 1;
+pub(super) const BG_NEED_SYNCED: u64 = 2;
+/// Fail-closed flag: resource identities could not be resolved exhaustively
+/// (global barrier, unknown group type, null/unresolved `pResource`, invalid
+/// buffer slice, or inline key overflow). Disables disjoint-UAV elision.
+pub(super) const BG_RES_OPAQUE: u64 = 4;
+
+/// Inline capacity for capture-time resolved host texture pointers and title
+/// buffer VA intervals serialized per `+0x490` call.
+pub(super) const MAX_BG_TEX: usize = 8;
+pub(super) const MAX_BG_BUF: usize = 8;
+
+/// Homogeneous split-group buckets inside a `+0x490` `Barrier` call so
+/// exclusive writes (`RT` / `COPY_DEST` / `DSW` / `RESOLVE_DEST`) never poison
+/// pure-CS `UAV` into `SYNC_ALL + COMMON`.
+pub(super) const BUCKET_UAV_SHADING: usize = 0;
+pub(super) const BUCKET_COPY_DEST: usize = 1;
+pub(super) const BUCKET_RENDER_TARGET: usize = 2;
+pub(super) const BUCKET_OTHER: usize = 3;
+
+/// One homogeneous synchronization bucket inside a `+0x490` `Barrier` call.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct BarrierBucket {
+    pub(crate) active: bool,
+    pub(crate) sync_before: u32,
+    pub(crate) sync_after: u32,
+    pub(crate) acc_before: u32,
+    pub(crate) acc_after: u32,
+}
+
+/// Parsed split-group synchronization summary + capture-time resolved resource
+/// identities of one `+0x490` `Barrier(count, groups)` call.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct BarrierSummary {
+    pub(super) flags: u64,
+    pub(super) buckets: [BarrierBucket; 4],
+    pub(super) tex_ptrs: [usize; MAX_BG_TEX],
+    pub(super) tex_len: u8,
+    pub(super) buf_va: [(u64, u64); MAX_BG_BUF],
+    pub(super) buf_len: u8,
+}
+
+impl BarrierSummary {
+    pub(super) fn conservative() -> Self {
+        let mut s = Self {
+            flags: BG_NEED_GLOBAL_UAV | BG_NEED_SYNCED | BG_RES_OPAQUE,
+            ..Default::default()
+        };
+        s.buckets[BUCKET_OTHER] = BarrierBucket {
+            active: true,
+            sync_before: 0,
+            sync_after: 0,
+            acc_before: 0,
+            acc_after: 0,
+        };
+        s
+    }
+
+    pub(super) fn tex_slice(&self) -> &[usize] {
+        &self.tex_ptrs[..(self.tex_len as usize).min(MAX_BG_TEX)]
+    }
+
+    pub(super) fn buf_slice(&self) -> &[(u64, u64)] {
+        &self.buf_va[..(self.buf_len as usize).min(MAX_BG_BUF)]
+    }
+
+    pub(super) fn bucket_mask(&self) -> u8 {
+        let mut m = 0u8;
+        for (i, b) in self.buckets.iter().enumerate() {
+            if b.active {
+                m |= 1u8 << i;
+            }
+        }
+        m
+    }
+}
+
+/// Summarizes `count` `D3D12_BARRIER_GROUP` entries into split homogeneous
+/// sync/access buckets plus optional capture-time resolved host texture
+/// pointers and title buffer VA intervals (never raw title `pResource`).
+/// Pure non-UAV layout transitions (`RENDER_TARGET -> SHADER_RESOURCE`, etc.)
+/// are already handled by `list::ensure_state` and skip the GPU barrier.
+#[cfg(test)]
+pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> BarrierSummary {
+    classify_barrier_groups_with(count, groups, true)
+}
+
+pub(super) fn classify_barrier_groups_with(
+    count: u32,
+    groups: *const u8,
+    resolve_keys: bool,
+) -> BarrierSummary {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    const _: () = assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, pResource) == 24);
+    const _: () = assert!(std::mem::offset_of!(D3D12_BUFFER_BARRIER, pResource) == 16);
+    const _: () = assert!(std::mem::offset_of!(D3D12_BUFFER_BARRIER, Offset) == 24);
+    const _: () = assert!(std::mem::offset_of!(D3D12_BUFFER_BARRIER, Size) == 32);
+
+    if count == 0 {
+        return BarrierSummary::default();
+    }
+    if groups.is_null() {
+        return BarrierSummary::conservative();
+    }
+    const ACCESS_RT: u32 = D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+    const ACCESS_UAV: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    const ACCESS_DSW: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+    const ACCESS_COPY_DEST: u32 = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    const ACCESS_RES_DEST: u32 = D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32;
+    const ACCESS_EXCL_WRITE: u32 = ACCESS_RT | ACCESS_DSW | ACCESS_COPY_DEST | ACCESS_RES_DEST;
+    const ACCESS_INDIRECT: u32 = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+    const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    const SYNC_SHADING_OR_ALL: u32 = (D3D12_BARRIER_SYNC_ALL.0
+        | D3D12_BARRIER_SYNC_DRAW.0
+        | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+        | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0) as u32;
+    const SYNC_COPY: u32 = D3D12_BARRIER_SYNC_COPY.0 as u32;
+
+    #[derive(Clone, Copy, Default)]
+    struct BucketAcc {
+        active: bool,
+        sync_b: u32,
+        sync_a: u32,
+        acc_b: u32,
+        acc_a: u32,
+        any_common_b: bool,
+        any_common_a: bool,
+    }
+    impl BucketAcc {
+        #[inline]
+        fn push(&mut self, sb: u32, sa: u32, ab: u32, aa: u32) {
+            self.active = true;
+            self.sync_b |= sb;
+            self.sync_a |= sa;
+            if ab == 0 {
+                self.any_common_b = true;
+            } else {
+                self.acc_b |= ab;
+            }
+            if aa == 0 {
+                self.any_common_a = true;
+            } else {
+                self.acc_a |= aa;
+            }
+        }
+        #[inline]
+        fn finish(self) -> BarrierBucket {
+            BarrierBucket {
+                active: self.active,
+                sync_before: self.sync_b,
+                sync_after: self.sync_a,
+                acc_before: if self.any_common_b { 0 } else { self.acc_b },
+                acc_after: if self.any_common_a { 0 } else { self.acc_a },
+            }
+        }
+    }
+
+    let mut flags = 0u64;
+    let mut accs = [BucketAcc::default(); 4];
+    let mut tex_ptrs = [0usize; MAX_BG_TEX];
+    let mut tex_len = 0usize;
+    let mut buf_va = [(0u64, 0u64); MAX_BG_BUF];
+    let mut buf_len = 0usize;
+    let mut counts = [0u64; 4];
+
+    let push_tex = |raw: usize, tex_ptrs: &mut [usize; MAX_BG_TEX], tex_len: &mut usize, flags: &mut u64| {
+        if raw == 0 {
+            *flags |= BG_RES_OPAQUE;
+            return;
+        }
+        if tex_ptrs[..*tex_len].contains(&raw) {
+            return;
+        }
+        if *tex_len < MAX_BG_TEX {
+            tex_ptrs[*tex_len] = raw;
+            *tex_len += 1;
+        } else {
+            *flags |= BG_RES_OPAQUE;
+        }
+    };
+
+    let push_buf = |start: u64, end: u64, buf_va: &mut [(u64, u64); MAX_BG_BUF], buf_len: &mut usize, flags: &mut u64| {
+        if end <= start {
+            *flags |= BG_RES_OPAQUE;
+            return;
+        }
+        if buf_va[..*buf_len].contains(&(start, end)) {
+            return;
+        }
+        if *buf_len < MAX_BG_BUF {
+            buf_va[*buf_len] = (start, end);
+            *buf_len += 1;
+        } else {
+            *flags |= BG_RES_OPAQUE;
+        }
+    };
+
+    for i in 0..(count as usize) {
+        // D3D12_BARRIER_GROUP (16 B): `{ Type: u32, NumBarriers: u32, pBarriers: *const u8 }`.
+        // SAFETY: title passed `count` valid D3D12_BARRIER_GROUP entries.
+        let gp = unsafe { groups.add(i * 16) };
+        let ty = unsafe { (gp as *const u32).read_unaligned() };
+        let num = unsafe { (gp.add(4) as *const u32).read_unaligned() } as usize;
+        let ptr = unsafe { (gp.add(8) as *const usize).read_unaligned() } as *const u8;
+        let bucket = match ty {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 3,
+        };
+        counts[bucket] += 1;
+        if num == 0 {
+            continue;
+        }
+        if ptr.is_null() {
+            flags |= BG_NEED_GLOBAL_UAV | BG_NEED_SYNCED | BG_RES_OPAQUE;
+            accs[BUCKET_OTHER].push(
+                D3D12_BARRIER_SYNC_ALL.0 as u32,
+                D3D12_BARRIER_SYNC_ALL.0 as u32,
+                0,
+                0,
+            );
+            continue;
+        }
+        match ty {
+            0 => {
+                // GLOBAL barrier = 16 B (`D3D12_GLOBAL_BARRIER`): `{ SyncBefore, SyncAfter, AccessBefore, AccessAfter }`.
+                let stride = size_of::<D3D12_GLOBAL_BARRIER>();
+                for j in 0..num {
+                    // SAFETY: `ptr` points to `num` D3D12_GLOBAL_BARRIER entries.
+                    let bp = unsafe { ptr.add(j * stride) };
+                    let sb = unsafe { (bp as *const u32).read_unaligned() };
+                    let sa = unsafe { (bp.add(4) as *const u32).read_unaligned() };
+                    let ab = unsafe { (bp.add(8) as *const u32).read_unaligned() };
+                    let aa = unsafe { (bp.add(12) as *const u32).read_unaligned() };
+                    flags |= BG_NEED_GLOBAL_UAV | BG_NEED_SYNCED | BG_RES_OPAQUE;
+                    let bidx = if (ab & ACCESS_EXCL_WRITE) == 0 && (aa & ACCESS_EXCL_WRITE) == 0 {
+                        BUCKET_UAV_SHADING
+                    } else if (ab & ACCESS_COPY_DEST) != 0 && (aa & ACCESS_EXCL_WRITE) == 0 {
+                        BUCKET_COPY_DEST
+                    } else if ab == ACCESS_RT && (aa & ACCESS_EXCL_WRITE) == 0 {
+                        BUCKET_RENDER_TARGET
+                    } else {
+                        BUCKET_OTHER
+                    };
+                    accs[bidx].push(sb, sa, ab, aa);
+                }
+            }
+            1 | 2 => {
+                // TEXTURE barrier = 64 B (`pResource` +24); BUFFER barrier = 40 B (`pResource` +16, `Offset` +24, `Size` +32).
+                // Both begin with `{ SyncBefore (+0), SyncAfter (+4), AccessBefore (+8), AccessAfter (+12) }`.
+                let stride = if ty == 1 {
+                    size_of::<D3D12_TEXTURE_BARRIER>()
+                } else {
+                    size_of::<D3D12_BUFFER_BARRIER>()
+                };
+                for j in 0..num {
+                    // SAFETY: `ptr` points to `num` entries of size `stride`.
+                    let bp = unsafe { ptr.add(j * stride) };
+                    let sb = unsafe { (bp as *const u32).read_unaligned() };
+                    let sa = unsafe { (bp.add(4) as *const u32).read_unaligned() };
+                    let ab = unsafe { (bp.add(8) as *const u32).read_unaligned() };
+                    let aa = unsafe { (bp.add(12) as *const u32).read_unaligned() };
+                    if (ab & (ACCESS_UAV | ACCESS_COPY_DEST)) != 0 || (aa & ACCESS_INDIRECT) != 0 {
+                        flags |= BG_NEED_SYNCED;
+                    }
+                    // Pure init/acquire from uninitialized (`SyncBefore == NONE && AccessBefore == NO_ACCESS`)
+                    // has no prior GPU work to wait on.
+                    if sb == 0 && ab == ACCESS_NO_ACCESS {
+                        continue;
+                    }
+                    let uav_involved = (ab & ACCESS_UAV) != 0 || (aa & ACCESS_UAV) != 0;
+                    // `AccessBefore == COMMON (0)` only covers prior UAV work when `SyncBefore`
+                    // includes a shading/ALL stage (or buffer COPY_DEST -> shader/indirect).
+                    let common_shading = ab == 0 && (sb & SYNC_SHADING_OR_ALL) != 0;
+                    let buf_copy_sync = ty == 2 && ((ab & ACCESS_COPY_DEST) != 0 || (ab == 0 && (sb & SYNC_COPY) != 0));
+                    if !(uav_involved || common_shading || buf_copy_sync) {
+                        continue;
+                    }
+
+                    // Depth-texture `DEPTH_STENCIL_WRITE -> UAV` on PC D3D12 is already
+                    // synchronized by `HostList::twin_copy` + `ensure_state` (depth textures
+                    // cannot be bound as UAV directly). Skipping it here prevents `A_DSW`
+                    // from poisoning global barriers into `SYNC_ALL + COMMON`.
+                    if ty == 1 && (ab & ACCESS_UAV) == 0 && (ab & ACCESS_DSW) != 0 {
+                        let res = unsafe { (bp.add(24) as *const This).read_unaligned() };
+                        if !res.is_null() && crate::resource::made_copy(res).is_some() {
+                            flags |= BG_NEED_SYNCED;
+                            continue;
+                        }
+                    }
+
+                    flags |= BG_NEED_GLOBAL_UAV | BG_NEED_SYNCED;
+                    let bidx = if buf_copy_sync && (ab & ACCESS_UAV) == 0 && (aa & ACCESS_EXCL_WRITE) == 0 {
+                        BUCKET_COPY_DEST
+                    } else if (ab & ACCESS_EXCL_WRITE) == 0 && (aa & ACCESS_EXCL_WRITE) == 0 {
+                        BUCKET_UAV_SHADING
+                    } else if ab == ACCESS_RT && (aa & ACCESS_EXCL_WRITE) == 0 {
+                        BUCKET_RENDER_TARGET
+                    } else {
+                        BUCKET_OTHER
+                    };
+                    accs[bidx].push(sb, sa, ab, aa);
+
+                    // Capture-time resource identity resolution for `BUCKET_UAV_SHADING`
+                    // (NEVER treat raw title `pResource` as host `ID3D12Resource*`!).
+                    // Only runs when `resolve_keys` (`VICTORY_UAV_ELIDE=1` or unit tests)
+                    // is enabled to keep the default recording path zero-overhead.
+                    if bidx == BUCKET_UAV_SHADING && (flags & BG_RES_OPAQUE) == 0 {
+                        if !resolve_keys {
+                            flags |= BG_RES_OPAQUE;
+                        } else if ty == 1 {
+                            let res = unsafe { (bp.add(24) as *const This).read_unaligned() };
+                            if res.is_null() {
+                                flags |= BG_RES_OPAQUE;
+                            } else if let Some(host_tex) = crate::resource::made_copy(res) {
+                                push_tex(host_tex.texture.as_raw() as usize, &mut tex_ptrs, &mut tex_len, &mut flags);
+                                if let Some(twin) = crate::resource::twin_resource(res) {
+                                    push_tex(twin.as_raw() as usize, &mut tex_ptrs, &mut tex_len, &mut flags);
+                                }
+                                if let Some(plane) = crate::resource::twin_plane_resource(res) {
+                                    push_tex(plane.as_raw() as usize, &mut tex_ptrs, &mut tex_len, &mut flags);
+                                }
+                            } else {
+                                flags |= BG_RES_OPAQUE;
+                            }
+                        } else {
+                            let res = unsafe { (bp.add(16) as *const This).read_unaligned() };
+                            let off = unsafe { (bp.add(24) as *const u64).read_unaligned() };
+                            let size = unsafe { (bp.add(32) as *const u64).read_unaligned() };
+                            if let Some((base, buf_size)) = (!res.is_null()).then(|| crate::resource::buffer_bytes(res)).flatten() {
+                                let base_va = base as u64;
+                                if base_va == 0 || buf_size == 0 || off >= buf_size {
+                                    flags |= BG_RES_OPAQUE;
+                                } else {
+                                    let avail = buf_size - off;
+                                    let clamped = if size == u64::MAX || size == 0 || size > avail {
+                                        avail
+                                    } else {
+                                        size
+                                    };
+                                    if let Some(start) = base_va.checked_add(off)
+                                        && let Some(end) = start.checked_add(clamped)
+                                    {
+                                        push_buf(start, end, &mut buf_va, &mut buf_len, &mut flags);
+                                    } else {
+                                        flags |= BG_RES_OPAQUE;
+                                    }
+                                }
+                            } else {
+                                flags |= BG_RES_OPAQUE;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                flags |= BG_NEED_GLOBAL_UAV | BG_NEED_SYNCED | BG_RES_OPAQUE;
+                accs[BUCKET_OTHER].push(
+                    D3D12_BARRIER_SYNC_ALL.0 as u32,
+                    D3D12_BARRIER_SYNC_ALL.0 as u32,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    for (i, c) in counts.into_iter().enumerate() {
+        if c != 0 {
+            BARRIER_GROUPS_HIST[i + 1].fetch_add(c, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let buckets = [
+        accs[0].finish(),
+        accs[1].finish(),
+        accs[2].finish(),
+        accs[3].finish(),
+    ];
+    BarrierSummary {
+        flags,
+        buckets,
+        tex_ptrs,
+        tex_len: tex_len as u8,
+        buf_va,
+        buf_len: buf_len as u8,
+    }
+}
+
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    BARRIER_GROUPS_HIST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let s = classify_barrier_groups_with(count, groups, super::uav_elide_on());
+    let bmask = s.bucket_mask();
+    let opaque = (s.flags & BG_RES_OPAQUE) != 0;
+    let tlen = if opaque { 0 } else { (s.tex_len as usize).min(MAX_BG_TEX) };
+    let blen = if opaque { 0 } else { (s.buf_len as usize).min(MAX_BG_BUF) };
+    let mut words = [0u64; 1 + 4 * 2 + MAX_BG_TEX + MAX_BG_BUF * 2];
+    words[0] = u64::from(count)
+        | ((s.flags & 0xff) << 32)
+        | (u64::from(bmask) << 40)
+        | ((tlen as u64) << 48)
+        | ((blen as u64) << 56);
+    let mut n = 1usize;
+    for (idx, b) in s.buckets.iter().enumerate() {
+        if (bmask & (1u8 << idx)) != 0 {
+            words[n] = u64::from(b.sync_before) | (u64::from(b.sync_after) << 32);
+            words[n + 1] = u64::from(b.acc_before) | (u64::from(b.acc_after) << 32);
+            n += 2;
+        }
+    }
+    for &p in &s.tex_ptrs[..tlen] {
+        words[n] = p as u64;
+        n += 1;
+    }
+    for &(start, end) in &s.buf_va[..blen] {
+        words[n] = start;
+        words[n + 1] = end;
+        n += 2;
+    }
+    front(this).put(BARRIER_GROUPS, &words[..n]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -741,22 +1862,7 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-    let mut records = [0u64; RECORD * 9];
-    let mut present = 0u64;
-    for i in 0..count {
-        // SAFETY: the title passes `count` handles, or the first of a range
-        // of views of 128 bytes.
-        let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
-        present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
-    }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
-    let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
-        TARGETS,
-        &[count as u64, present, u64::from(depth != 0)],
-        &[bytes_of(records.as_ptr(), records.len())],
-    );
+    front(this).put_targets(count, handles, one_range, depth);
 }
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
     if handle == 0 || color.is_null() {
@@ -823,11 +1929,33 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[inline]
+fn arg(w: &[u64], idx: usize) -> u64 {
+    w.get(idx).copied().unwrap_or(0)
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
+///
+/// Holds `Mutex<draw::State>` across contiguous state-setter / draw / dispatch
+/// calls within the chunk (50x-100x fewer Mutex locks/frame) and drops the guard
+/// before any non-state op (`RESET`/`CLOSE`/`BARRIER`/`COPY_*`/etc.).
+/// Dispatches every post-`UPLOAD` opcode (`0..=44`) through one dense match table.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let mut held_state: Option<(&crate::host::HostList, std::sync::MutexGuard<'_, crate::draw::State>)> = None;
+    macro_rules! with_held {
+        (|$hl:ident, $st:ident| $body:expr) => {{
+            if held_state.is_none() {
+                held_state = super::lock_state(list);
+            }
+            if let Some(($hl, ref mut st_guard)) = held_state {
+                let $st: &mut crate::draw::State = st_guard;
+                $body
+            }
+        }};
+    }
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -847,51 +1975,329 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
         match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+            // --- 15 plain state / draw / dispatch ops (keep `held_state`) ---
+            plain_op::GRAPHICS_TABLE => {
+                with_held!(|_hl, st| st.set_table(false, arg(w, 0) as u32, arg(w, 1)));
             }
-            CLOSE => {
-                super::close(list);
-                closed = true;
+            plain_op::COMPUTE_TABLE => {
+                with_held!(|_hl, st| st.set_table(true, arg(w, 0) as u32, arg(w, 1)));
             }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
+            plain_op::GRAPHICS_VIEW => {
+                with_held!(|_hl, st| st.set_view(false, arg(w, 0) as u32, arg(w, 1)));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            plain_op::COMPUTE_VIEW => {
+                with_held!(|_hl, st| st.set_view(true, arg(w, 0) as u32, arg(w, 1)));
+            }
+            plain_op::GRAPHICS_CONSTANT => {
+                let val = arg(w, 1) as u32;
+                with_held!(|_hl, st| st.set_constants(false, arg(w, 0) as u32, &[val], arg(w, 2) as u32));
+            }
+            plain_op::COMPUTE_CONSTANT => {
+                let val = arg(w, 1) as u32;
+                with_held!(|_hl, st| st.set_constants(true, arg(w, 0) as u32, &[val], arg(w, 2) as u32));
+            }
+            plain_op::SET_PIPELINE => {
+                let pipeline = arg(w, 0) as This;
+                crate::pipeline::bound(pipeline);
+                with_held!(|_hl, st| st.set_pipeline(pipeline));
+            }
+            plain_op::DRAW_INDEXED => {
+                super::count_draw();
+                with_held!(|hl, st| st.draw_indexed(
+                    hl,
+                    arg(w, 0) as u32,
+                    arg(w, 1) as u32,
+                    arg(w, 2) as u32,
+                    arg(w, 3) as i32,
+                    arg(w, 4) as u32,
+                ));
+            }
+            plain_op::DRAW => {
+                super::count_draw();
+                with_held!(|hl, st| st.draw(
+                    hl,
+                    arg(w, 0) as u32,
+                    arg(w, 1) as u32,
+                    arg(w, 2) as u32,
+                    arg(w, 3) as u32,
+                ));
+            }
+            plain_op::DISPATCH => {
+                super::count_dispatch();
+                with_held!(|hl, st| st.dispatch(hl, arg(w, 0) as u32, arg(w, 1) as u32, arg(w, 2) as u32, 0));
+            }
+            plain_op::DISPATCH_MESH => {
+                super::count_draw();
+                let x = arg(w, 0) as u32;
+                let y = arg(w, 1) as u32;
+                let z = arg(w, 2) as u32;
+                if y * z != 1 {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+                }
+                with_held!(|hl, st| st.dispatch_mesh(hl, x));
+            }
+            plain_op::DISPATCH_MESH_X => {
+                super::count_draw();
+                let x = arg(w, 0) as u32;
+                let indirect = arg(w, 2);
+                if indirect != 0 {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+                } else {
+                    with_held!(|hl, st| st.dispatch_mesh(hl, x));
+                }
+            }
+            plain_op::TOPOLOGY => {
+                with_held!(|hl, st| st.set_topology(hl, arg(w, 0) as u32));
+            }
+            plain_op::STENCIL_REF => {
+                with_held!(|hl, st| st.set_stencil_ref(hl, arg(w, 0) as u32));
+            }
+            plain_op::DEPTH_BOUNDS => {
+                let min = Word::unword(arg(w, 0));
+                let max = Word::unword(arg(w, 1));
+                with_held!(|hl, st| st.set_depth_bounds(hl, min, max));
+            }
+
+            // --- 9 variable-length state ops (keep `held_state`) ---
+            VIEWPORTS => {
+                let n = arg(w, 0) as usize;
+                let ptr: *const D3D12_VIEWPORT = at(w, 1, n);
+                let slice = if ptr.is_null() || n == 0 {
+                    &[]
+                } else {
+                    // SAFETY: serialized into stream by `viewports`.
+                    unsafe { std::slice::from_raw_parts(ptr, n) }
+                };
+                with_held!(|hl, st| st.set_viewports(hl, slice));
+            }
+            SCISSORS => {
+                let n = arg(w, 0) as usize;
+                let ptr: *const RECT = at(w, 1, n);
+                let slice = if ptr.is_null() || n == 0 {
+                    &[]
+                } else {
+                    // SAFETY: serialized into stream by `scissors`.
+                    unsafe { std::slice::from_raw_parts(ptr, n) }
+                };
+                with_held!(|hl, st| st.set_scissors(hl, slice));
+            }
+            BLEND_FACTOR => {
+                let n = arg(w, 0) as usize;
+                let ptr: *const [f32; 4] = at(w, 1, n);
+                // SAFETY: serialized into stream by `blend_factor`.
+                with_held!(|hl, st| st.set_blend_factor(hl, unsafe { ptr.as_ref() }));
+            }
+            HEAPS => {
+                let n = arg(w, 0) as usize;
+                let ptr: *const This = at(w, 1, n);
+                let slice = if ptr.is_null() || n == 0 {
+                    &[]
+                } else {
+                    // SAFETY: serialized into stream by `heaps`.
+                    unsafe { std::slice::from_raw_parts(ptr, n) }
+                };
+                with_held!(|_hl, st| st.set_heaps(slice));
+            }
             COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                let cnt = w[1] as usize;
+                let ptr: *const u32 = at(w, 2, cnt);
+                let slice = if ptr.is_null() || cnt == 0 {
+                    &[]
+                } else {
+                    // SAFETY: serialized into stream by `compute_constants`.
+                    unsafe { std::slice::from_raw_parts(ptr, cnt) }
+                };
+                with_held!(|_hl, st| st.set_constants(true, w[0] as u32, slice, (w[0] >> 32) as u32));
             }
             GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                let cnt = w[1] as usize;
+                let ptr: *const u32 = at(w, 2, cnt);
+                let slice = if ptr.is_null() || cnt == 0 {
+                    &[]
+                } else {
+                    // SAFETY: serialized into stream by `graphics_constants`.
+                    unsafe { std::slice::from_raw_parts(ptr, cnt) }
+                };
+                with_held!(|_hl, st| st.set_constants(false, w[0] as u32, slice, (w[0] >> 32) as u32));
             }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            INDEX_BUFFER => {
+                let n = arg(w, 0) as usize;
+                let ptr: *const IndexView = at(w, 1, n);
+                // SAFETY: serialized into stream by `index_buffer`.
+                with_held!(|_hl, st| st.set_index_buffer(unsafe { ptr.as_ref() }));
+            }
             VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                let start = w[0] as u32;
+                let count = (w[0] >> 32) as u32;
+                let views: *const VertexView = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                with_held!(|_hl, st| {
+                    if views.is_null() {
+                        st.clear_vertex_buffers(start, count);
+                    } else {
+                        // SAFETY: serialized into stream by `vertex_buffers`.
+                        st.set_vertex_buffers(start, unsafe { std::slice::from_raw_parts(views, count as usize) });
+                    }
+                });
             }
             TARGETS => {
+                let n = arg(w, 0) as usize;
                 let mut handles = [0u64; 8];
+                let count = n.min(8);
                 let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                for (k, h) in handles.iter_mut().enumerate().take(count) {
                     if w[1] >> k & 1 != 0 {
                         *h = place(k);
                     }
                 }
                 let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                with_held!(|hl, st| st.set_targets(hl, &handles[..count], depth));
+            }
+
+            // --- 13 plain non-state ops (drop `held_state` first) ---
+            plain_op::DISPATCH_X => {
+                held_state = None;
+                super::dispatch_x(list, arg(w, 0) as u32, arg(w, 1) as u32, arg(w, 2) as u32, arg(w, 3) as u32);
+            }
+            plain_op::COPY_BUFFER => {
+                held_state = None;
+                super::copy_buffer_region(list, arg(w, 0) as This, arg(w, 1), arg(w, 2) as This, arg(w, 3), arg(w, 4));
+            }
+            plain_op::COPY_RESOURCE => {
+                held_state = None;
+                super::copy_resource(list, arg(w, 0) as This, arg(w, 1) as This);
+            }
+            plain_op::COPY_RESOURCE_X => {
+                held_state = None;
+                super::copy_resource_x(list, arg(w, 0) as This, arg(w, 1) as This, arg(w, 2) as u32);
+            }
+            plain_op::COPY_MEMORY => {
+                held_state = None;
+                super::copy_memory(list, arg(w, 0), arg(w, 1), arg(w, 2), arg(w, 3) as u32);
+            }
+            plain_op::RESOLVE => {
+                held_state = None;
+                super::resolve(
+                    list,
+                    arg(w, 0) as This,
+                    arg(w, 1) as u32,
+                    arg(w, 2) as This,
+                    arg(w, 3) as u32,
+                    arg(w, 4) as u32,
+                );
+            }
+            plain_op::RESOLVE_QUERIES => {
+                held_state = None;
+                super::resolve_queries(
+                    list,
+                    arg(w, 0) as This,
+                    arg(w, 1) as u32,
+                    arg(w, 2) as u32,
+                    arg(w, 3) as u32,
+                    arg(w, 4) as This,
+                    arg(w, 5),
+                );
+            }
+            plain_op::EXECUTE_INDIRECT => {
+                held_state = None;
+                super::execute_indirect(
+                    list,
+                    arg(w, 0) as This,
+                    arg(w, 1) as u32,
+                    arg(w, 2) as This,
+                    arg(w, 3),
+                    arg(w, 4) as This,
+                    arg(w, 5),
+                );
+            }
+            plain_op::WRITE32 => {
+                held_state = None;
+                super::write32(list, arg(w, 0), arg(w, 1) as u32, arg(w, 2) as u32, arg(w, 3) as u32);
+            }
+            plain_op::WRITE64 => {
+                held_state = None;
+                super::write64(list, arg(w, 0), arg(w, 1), arg(w, 2) as u32, arg(w, 3) as u32);
+            }
+            plain_op::WAIT_VALUE => {
+                held_state = None;
+                super::wait_value(list, arg(w, 0), arg(w, 1) as u32, arg(w, 2));
+            }
+            plain_op::WAIT_VALUE64 => {
+                held_state = None;
+                super::wait_value64(list, arg(w, 0), arg(w, 1) as u32, arg(w, 2));
+            }
+            plain_op::SYNC => {
+                held_state = None;
+                super::sync(list, arg(w, 0) as u32, arg(w, 1) as u32, arg(w, 2), arg(w, 3));
+            }
+
+            // --- 7 variable-length non-state ops (drop `held_state` first) ---
+            RESET => {
+                held_state = None;
+                // (Only whether there is an allocator is looked at.)
+                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                super::reset(list, allocator, w[0] as This);
+            }
+            CLOSE => {
+                held_state = None;
+                super::close(list);
+                closed = true;
+            }
+            BARRIER => {
+                held_state = None;
+                let n = arg(w, 0) as usize;
+                super::barrier(list, n as u32, at_or(w, 1));
+            }
+            BARRIER_GROUPS => {
+                let count = w[0] as u32;
+                if count == 0 {
+                    continue;
+                }
+                held_state = None;
+                let flags = (w[0] >> 32) & 0xff;
+                let bmask = ((w[0] >> 40) & 0xf) as u8;
+                let tlen = (((w[0] >> 48) & 0xff) as usize).min(MAX_BG_TEX);
+                let blen = (((w[0] >> 56) & 0xff) as usize).min(MAX_BG_BUF);
+                let needed = 1 + (bmask.count_ones() as usize) * 2 + tlen + blen * 2;
+                let summary = if w.len() >= needed {
+                    let mut s = BarrierSummary {
+                        flags,
+                        tex_len: tlen as u8,
+                        buf_len: blen as u8,
+                        ..Default::default()
+                    };
+                    let mut cur = 1usize;
+                    for idx in 0..4 {
+                        if (bmask & (1u8 << idx)) != 0 {
+                            s.buckets[idx] = BarrierBucket {
+                                active: true,
+                                sync_before: w[cur] as u32,
+                                sync_after: (w[cur] >> 32) as u32,
+                                acc_before: w[cur + 1] as u32,
+                                acc_after: (w[cur + 1] >> 32) as u32,
+                            };
+                            cur += 2;
+                        }
+                    }
+                    for k in 0..tlen {
+                        s.tex_ptrs[k] = w[cur] as usize;
+                        cur += 1;
+                    }
+                    for k in 0..blen {
+                        s.buf_va[k] = (w[cur], w[cur + 1]);
+                        cur += 2;
+                    }
+                    s
+                } else {
+                    BarrierSummary::conservative()
+                };
+                super::barrier_groups_parsed(list, count, summary);
             }
             CLEAR_RTV => {
+                held_state = None;
+                let n = arg(w, 0) as usize;
                 super::clear_rtv(
                     list,
                     w[1..].as_ptr() as u64,
@@ -901,6 +2307,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             CLEAR_DSV => {
+                held_state = None;
+                let n = arg(w, 0) as usize;
                 super::clear_dsv(
                     list,
                     w[3..].as_ptr() as u64,
@@ -912,6 +2320,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             COPY_TEXTURE => {
+                held_state = None;
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
                 super::copy_texture_region(
@@ -924,9 +2333,34 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 2 + 2 * step, boxed),
                 );
             }
-            _ => {}
+            BUILD_RTAS => {
+                held_state = None;
+                if let Some((hdr, geoms)) = decode_rtas_build(w)
+                    && let Some(hl) = super::host_list(list)
+                {
+                    crate::rtas::execute_build_rtas(hl, &hdr, geoms, false);
+                }
+            }
+            REHYDRATE_RTAS => {
+                held_state = None;
+                if let Some((hdr, geoms)) = decode_rtas_build(w)
+                    && let Some(hl) = super::host_list(list)
+                {
+                    crate::rtas::execute_build_rtas(hl, &hdr, geoms, true);
+                }
+            }
+            COPY_RTAS => {
+                held_state = None;
+                if let Some(hl) = super::host_list(list) {
+                    crate::rtas::execute_copy_rtas(hl, arg(w, 0), arg(w, 1), arg(w, 2) as u32);
+                }
+            }
+            _ => {
+                held_state = None;
+            }
         }
     }
+    drop(held_state);
     (calls, closed)
 }
 
@@ -1054,5 +2488,222 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn abandoned_upload_ops_reclaim_arena_slots() {
+        let mut block = Upload::new(64 << 10).expect("upload block");
+        let addr = block.start() as usize;
+        let words = [UPLOAD | (1u64 << 16), Box::into_raw(Box::new(block)) as u64];
+        drop_untranslated_uploads(&words);
+        let mut reused = Upload::new(64 << 10).expect("reused upload block");
+        assert_eq!(
+            reused.start() as usize,
+            addr,
+            "dropped untranslated UPLOAD op should return its slot to upload::ARENAS"
+        );
+    }
+
+    #[test]
+    fn put_with_zeroes_only_partial_tail_and_put_targets_encodes_directly() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        // Odd-sized blob (5 bytes) must zero trailing 3 padding bytes in the final u64.
+        let odd = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        f.put_with(VIEWPORTS, &[7], &[&odd]);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!((s[0] & 0xffff, s[0] >> 16, s[1]), (VIEWPORTS, 2, 7));
+        assert_eq!(s[2], 0x0000_0055_4433_2211u64);
+
+        // Direct `put_targets` encoding must match `TARGETS` decoder layout.
+        let rtv0 = [0x5256_5476u64, 11, 22, 33, 44, 55, 66, 77, 88, 99, 100, 101, 102, 103, 104, 105];
+        let dsv = [0x4453_5676u64, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215];
+        let handles = [rtv0.as_ptr() as u64, 0u64];
+        f.put_targets(2, handles.as_ptr(), 0, dsv.as_ptr() as u64);
+        let t = std::mem::take(&mut f.words);
+        assert_eq!(t[0] & 0xffff, TARGETS);
+        assert_eq!(t[0] >> 16, (3 + 3 * RECORD) as u64);
+        assert_eq!((t[1], t[2], t[3]), (2, 0b01, 1));
+        assert_eq!(t[4], rtv0[0]);
+        assert_eq!(t[4 + 1], rtv0[1]);
+        // Null RTV slot 1 must be zeroed.
+        assert!(t[4 + RECORD..4 + 2 * RECORD].iter().all(|&w| w == 0));
+        // Depth record at slot 2.
+        assert_eq!(t[4 + 2 * RECORD], dsv[0]);
+        assert_eq!(t[4 + 2 * RECORD + 1], dsv[1]);
+    }
+
+    #[test]
+    fn tls_words_and_inline_uploads_reuse_without_box_churn() {
+        // Word chunk buffer returned via `give_back_one` is reused directly from TLS.
+        TLS_WORDS.with(|c| c.borrow_mut().clear());
+        let mut buf = Vec::with_capacity(chunk_size() + 256);
+        buf.push(0xdead_beef);
+        let ptr = buf.as_ptr() as usize;
+        give_back_one(buf);
+        let reused = take_words();
+        assert_eq!(reused.as_ptr() as usize, ptr, "take_words should reuse TLS word buffer");
+        assert!(reused.is_empty());
+
+        // Inline `Front::uploads` reclaims arena slots on `leave()` with zero Box allocation.
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        let mut block = Upload::new(64 << 10).expect("inline upload block");
+        let addr = block.start() as usize;
+        f.uploads.push(block);
+        f.leave();
+        let mut again = Upload::new(64 << 10).expect("reused inline upload block");
+        assert_eq!(
+            again.start() as usize,
+            addr,
+            "Front::leave() must reclaim inline Upload slots immediately"
+        );
+    }
+
+    #[test]
+    fn head_only_steal_prefers_final_chunk_and_never_steals_unrelated() {
+        let mut ready = ReadyQueue::new();
+
+        // Unrelated submitted recording (ready, final chunk) NOT in `targets`.
+        let unrelated = Arc::new(Recording::new(0));
+        unrelated.has_close.store(true, Release);
+        unrelated.pending_chunks.store(1, Release);
+        ready.push_submitted_back(unrelated.clone());
+
+        // Blocking target with 2 pending chunks (multi-chunk head).
+        let multi_chunk = Arc::new(Recording::new(0));
+        multi_chunk.has_close.store(true, Release);
+        multi_chunk.pending_chunks.store(2, Release);
+        ready.push_submitted_back(multi_chunk.clone());
+
+        // Blocking target with 1 pending chunk + CLOSE (final chunk).
+        let final_chunk = Arc::new(Recording::new(0));
+        final_chunk.has_close.store(true, Release);
+        final_chunk.pending_chunks.store(1, Release);
+        ready.push_submitted_back(final_chunk.clone());
+
+        // Empty targets -> steals nothing even though `ready.submitted` is non-empty!
+        assert!(select_steal_target(&mut ready, &[]).is_none());
+        assert_eq!(ready.submitted.len(), 3);
+
+        // Targets `[multi_chunk, final_chunk]` -> Pass 1 prefers `final_chunk` first!
+        let picked = select_steal_target(&mut ready, &[multi_chunk.clone(), final_chunk.clone()])
+            .expect("final chunk target should be preferred first");
+        assert!(Arc::ptr_eq(&picked, &final_chunk));
+        assert_eq!(ready.submitted.len(), 2);
+
+        // Pass 2 steals 1 bounded chunk from remaining multi-chunk blocking head target.
+        let picked2 = select_steal_target(&mut ready, &[multi_chunk.clone(), final_chunk.clone()])
+            .expect("multi-chunk blocking target should be stolen in Pass 2");
+        assert!(Arc::ptr_eq(&picked2, &multi_chunk));
+        assert_eq!(ready.submitted.len(), 1);
+        assert!(Arc::ptr_eq(&ready.submitted[0], &unrelated));
+
+        // When all blocking targets are already in-flight (not in `ready`), NEVER steal unrelated!
+        assert!(select_steal_target(&mut ready, &[multi_chunk, final_chunk]).is_none());
+        assert_eq!(ready.submitted.len(), 1);
+        assert!(Arc::ptr_eq(&ready.submitted[0], &unrelated));
+    }
+
+    #[test]
+    fn rtas_thin_opcodes_encode_decode_roundtrip() {
+        use crate::rtas::{EncodedRtasBuildHeader, RawGeometryDesc, dxgi_fmt};
+
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+
+        // 1. BUILD_RTAS (BLAS with 2 custom Rockstar geometries).
+        let g0 = RawGeometryDesc::triangles(
+            1,
+            0x10_0000_0040,
+            dxgi_fmt::R16_TYPELESS_MESHLET,
+            dxgi_fmt::R32G32_FLOAT_ROCKSTAR_QUANTIZED,
+            30,
+            12,
+            0x10_1000_0000,
+            0x10_2000_0020,
+            0x8000 | 8,
+        );
+        let g1 = RawGeometryDesc::aabbs(2, 4, 0x10_3000_0000, 24);
+        let blas_hdr = EncodedRtasBuildHeader {
+            dest_va: 0x10_4000_0000,
+            src_va: 0,
+            scratch_va: 0x10_5000_0000,
+            instance_descs_va: 0,
+            kind: 1,
+            flags: 0x05,
+            num_descs: 2,
+            geom_count: 2,
+        };
+        f.put_rtas_build(BUILD_RTAS, &blas_hdr, &[g0, g1]);
+
+        // 2. REHYDRATE_RTAS (BLAS with 1 geometry).
+        let rehyd_hdr = EncodedRtasBuildHeader {
+            dest_va: 0x10_6000_0000,
+            src_va: 0x10_6000_0000,
+            scratch_va: 0x10_7000_0000,
+            instance_descs_va: 0,
+            kind: 1,
+            flags: 0x04,
+            num_descs: 1,
+            geom_count: 1,
+        };
+        f.put_rtas_build(REHYDRATE_RTAS, &rehyd_hdr, &[g0]);
+
+        // 3. BUILD_RTAS (TLAS with 128 instances, 0 geometries).
+        let tlas_hdr = EncodedRtasBuildHeader {
+            dest_va: 0x20_8000_0000,
+            src_va: 0,
+            scratch_va: 0x20_9000_0000,
+            instance_descs_va: 0x20_A000_0000,
+            kind: 0,
+            flags: 0x08,
+            num_descs: 128,
+            geom_count: 0,
+        };
+        f.put_rtas_build(BUILD_RTAS, &tlas_hdr, &[]);
+
+        // 4. COPY_RTAS (COMPACT mode == 1).
+        f.put_rtas_copy(0x10_B000_0000, 0x10_4000_0000, 1);
+
+        let stream = std::mem::take(&mut f.words);
+        let mut i = 0usize;
+
+        // Decode op 1: BUILD_RTAS (BLAS).
+        let (op1, len1) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        assert_eq!(op1, BUILD_RTAS);
+        let (dec_hdr1, dec_geoms1) =
+            decode_rtas_build(&stream[i + 1..i + 1 + len1]).expect("decode BUILD_RTAS BLAS");
+        assert_eq!(dec_hdr1, blas_hdr);
+        assert_eq!(dec_geoms1, &[g0, g1]);
+        i += 1 + len1;
+
+        // Decode op 2: REHYDRATE_RTAS.
+        let (op2, len2) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        assert_eq!(op2, REHYDRATE_RTAS);
+        let (dec_hdr2, dec_geoms2) =
+            decode_rtas_build(&stream[i + 1..i + 1 + len2]).expect("decode REHYDRATE_RTAS");
+        assert_eq!(dec_hdr2, rehyd_hdr);
+        assert_eq!(dec_geoms2, &[g0]);
+        i += 1 + len2;
+
+        // Decode op 3: BUILD_RTAS (TLAS).
+        let (op3, len3) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        assert_eq!(op3, BUILD_RTAS);
+        let (dec_hdr3, dec_geoms3) =
+            decode_rtas_build(&stream[i + 1..i + 1 + len3]).expect("decode BUILD_RTAS TLAS");
+        assert_eq!(dec_hdr3, tlas_hdr);
+        assert!(dec_geoms3.is_empty());
+        i += 1 + len3;
+
+        // Decode op 4: COPY_RTAS.
+        let (op4, len4) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        assert_eq!(op4, COPY_RTAS);
+        assert_eq!(len4, 3);
+        let w4 = &stream[i + 1..i + 1 + len4];
+        assert_eq!((w4[0], w4[1], w4[2]), (0x10_B000_0000, 0x10_4000_0000, 1));
+        i += 1 + len4;
+
+        assert_eq!(i, stream.len());
     }
 }

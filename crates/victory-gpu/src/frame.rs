@@ -26,6 +26,9 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The frame-flip event (`D3D12XBOX_FRAME_PIPELINE_EVENT_FLIP`): waits for a
+/// specific frame token to finish flipping.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -62,6 +65,16 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Highest frame token that has actually completed host presentation.
+static LAST_FLIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Called after host presentation completes for `frame`.
+#[cfg(windows)]
+pub(crate) fn note_flipped(frame: u64) {
+    if frame != 0 {
+        LAST_FLIPPED.fetch_max(frame, Ordering::Release);
+    }
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -183,6 +196,16 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // If the title waits for a FLIP event on a frame token that has already
+    // completed presentation on the host, return S_OK immediately instead of
+    // sleeping up to a full 33.33 ms tick.
+    if kind == FLIP && !token.is_null() {
+        // SAFETY: checked non-null; the title passes the frame token it waits on.
+        let asked_token = unsafe { token.read() };
+        if asked_token != 0 && asked_token <= LAST_FLIPPED.load(Ordering::Acquire) {
+            return S_OK;
+        }
+    }
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait

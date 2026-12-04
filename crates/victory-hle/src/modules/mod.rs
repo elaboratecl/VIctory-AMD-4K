@@ -17,6 +17,7 @@ pub mod dsp;
 pub(crate) mod dsp_convolve;
 #[cfg(windows)]
 pub mod dstorage;
+pub mod dxr_bvh;
 #[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
@@ -78,6 +79,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
+    }
+    if dxr_bvh::serving() {
+        all.push(dxr_bvh::module());
     }
     all
 }

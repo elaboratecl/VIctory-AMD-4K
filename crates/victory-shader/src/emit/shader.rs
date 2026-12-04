@@ -65,6 +65,25 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// Root SRV `t<SLOT_RT_GEOM_TABLE>` (`t252`) in [`ROOT_CBV_SPACE`] (`space1`):
+/// raw `ByteAddressBuffer` holding the resident RT geometry metadata table for
+/// post-hit triangle vertex fetch (`CS_RaytraceVBuffer_*`, `0x43312210`).
+///
+/// Binary layout:
+/// - `0x0000..0x10000` ([`RT_GEOM_RECORDS_OFFSET`]): `blas_geom_base[CommittedInstanceIndex]`
+///   as `u32[16384]` (never clobbering `InstanceContributionToHitGroupIndex`).
+/// - `0x10000 + (blas_geom_base[inst] + CommittedGeometryIndex) * 32`
+///   ([`RT_GEOM_RECORD_BYTES`]): 32-byte `RtGeomRecord`:
+///   `+0 vb_slot`, `+4 vb_off`, `+8 ib_slot` (0 = non-indexed), `+12 ib_off`,
+///   `+16 stride_flags` (`lo15 = stride`, `bit15 = winding_swap`),
+///   `+20 formats` (`lo16 = orig_vfmt`, `hi16 = orig_ifmt`),
+///   `+24 vertex_count`, `+28 index_count`.
+pub const SLOT_RT_GEOM_TABLE: u8 = 252;
+/// Byte offset in [`SLOT_RT_GEOM_TABLE`] where 32-byte `RtGeomRecord` entries begin
+/// (preceded by 64 KiB of `u32[16384]` `blas_geom_base[CommittedInstanceIndex]`).
+pub const RT_GEOM_RECORDS_OFFSET: u32 = 65536;
+/// Byte stride of one resident `RtGeomRecord` in [`SLOT_RT_GEOM_TABLE`].
+pub const RT_GEOM_RECORD_BYTES: u32 = 32;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -103,6 +122,12 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes for DXR 1.1
+/// HWRT shaders (`VICTORY_RT_MODE=hw`): the PC `HostHeap` slot (inside the
+/// permanent 64-slot RTAS bank) holding the native `ViewDimension == 11`
+/// `RaytracingAccelerationStructure` SRV for the TLAS descriptor at `(slot, dword)`
+/// of the title's table (`0` = null RTAS).
+pub const USER_RTAS_SLOT: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -116,10 +141,38 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// DXR 1.1 inline ray tracing (`RayQuery`), maps to `SFI0` bit 20 (`0x0010_0000`).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+}
+
+/// DXR 1.1 `RAY_FLAG_*` bit definitions passed to `allocateRayQuery` / `rayQuery_TraceRayInline`.
+#[allow(dead_code)]
+pub(crate) mod ray_flags {
+    pub const NONE: u32 = 0x00;
+    pub const FORCE_OPAQUE: u32 = 0x01;
+    pub const FORCE_NON_OPAQUE: u32 = 0x02;
+    pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
+    pub const SKIP_CLOSEST_HIT_SHADER: u32 = 0x08;
+    pub const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
+    pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+    pub const CULL_OPAQUE: u32 = 0x40;
+    pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_TRIANGLES: u32 = 0x100;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+}
+
+/// DXR 1.1 `RayQuery` committed/candidate status constants.
+#[allow(dead_code)]
+pub(crate) mod ray_query_status {
+    pub const COMMITTED_NOTHING: u32 = 0;
+    pub const COMMITTED_TRIANGLE_HIT: u32 = 1;
+    pub const COMMITTED_PROCEDURAL_PRIMITIVE_HIT: u32 = 2;
+    pub const CANDIDATE_NON_OPAQUE_TRIANGLE: u32 = 0;
+    pub const CANDIDATE_PROCEDURAL_PRIMITIVE: u32 = 1;
 }
 
 pub(crate) struct Types {
@@ -157,6 +210,15 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`view_heap_limit`].
+    pub(crate) static VIEW_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Post-opt census of the last module finished on this thread.
+    pub(crate) static LAST_CENSUS: std::cell::RefCell<super::bitcode::census::Census> =
+        std::cell::RefCell::new(super::bitcode::census::Census::default());
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -164,6 +226,10 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = VIEW_LIMIT_HERE.get() {
+        return limit;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -510,8 +576,9 @@ impl Shader {
         bounded: bool,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        // (the raw twins of buffer views lie past it, and host-bounded static table slots
+        // are clamped at bind time: such an index comes bounded)
+        let limit = if bounded { 0 } else { view_heap_limit() };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
@@ -549,6 +616,271 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    // ---- DXIL 1.6 RayQuery (DXR 1.1) helpers ----
+
+    /// Bindless `RaytracingAccelerationStructure` handle from `ResourceDescriptorHeap[slot]`:
+    /// `createHandleFromHeap(218, slot, false, nonuniform)` + `annotateHandle(216, h, {16, 0})`.
+    pub fn rtas_heap_handle(&mut self, block: usize, slot: V, nonuniform: bool) -> V {
+        self.heap_handle(block, slot, false, nonuniform, (container::DXIL_KIND_RTAS, 0))
+    }
+
+    /// `dx.op.allocateRayQuery(178, const_ray_flags) -> i32`.
+    pub fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let flags = self.m.i32(const_ray_flags);
+        let i32t = self.t.i32;
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags])
+    }
+
+    /// `dx.op.rayQuery_TraceRayInline(179, rq, tlas, ray_flags, instance_mask, ox, oy, oz, tmin, dx, dy, dz, tmax)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ray_query_trace_ray_inline(
+        &mut self,
+        block: usize,
+        rq: V,
+        tlas: V,
+        ray_flags: V,
+        instance_mask: V,
+        origin: [V; 3],
+        t_min: V,
+        direction: [V; 3],
+        t_max: V,
+    ) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[
+                rq,
+                tlas,
+                ray_flags,
+                instance_mask,
+                origin[0],
+                origin[1],
+                origin[2],
+                t_min,
+                direction[0],
+                direction[1],
+                direction[2],
+                t_max,
+            ],
+        );
+    }
+
+    /// `dx.op.rayQuery_Proceed.i1(180, rq) -> i1`.
+    pub fn ray_query_proceed(&mut self, block: usize, rq: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq])
+    }
+
+    /// `dx.op.rayQuery_Abort(181, rq)`.
+    #[allow(dead_code)]
+    pub fn ray_query_abort(&mut self, block: usize, rq: V) {
+        let void = self.t.void;
+        self.op(block, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+    }
+
+    /// `dx.op.rayQuery_CommitNonOpaqueTriangleHit(182, rq)`.
+    pub fn ray_query_commit_non_opaque_triangle_hit(&mut self, block: usize, rq: V) {
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_CommitNonOpaqueTriangleHit",
+            Attr::NoUnwind,
+            void,
+            182,
+            &[rq],
+        );
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(184, rq) -> i32` (`CommittedStatus`).
+    pub fn ray_query_committed_status(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(185, rq) -> i32` (`CandidateType`).
+    pub fn ray_query_candidate_type(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 185, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateMatrix.f32(188, rq, row: i32, col: i8) -> f32` (`CommittedObjectToWorld3x4`).
+    pub fn ray_query_committed_object_to_world_3x4(
+        &mut self,
+        block: usize,
+        rq: V,
+        row: u32,
+        col: u8,
+    ) -> V {
+        let r = self.m.i32(row);
+        let c = self.m.i8(col);
+        let f32t = self.t.f32;
+        self.op(
+            block,
+            "rayQuery_StateMatrix.f32",
+            Attr::ReadOnly,
+            f32t,
+            188,
+            &[rq, r, c],
+        )
+    }
+
+    /// `dx.op.rayQuery_StateMatrix.f32(189, rq, row: i32, col: i8) -> f32` (`CommittedWorldToObject3x4`).
+    pub fn ray_query_committed_world_to_object_3x4(
+        &mut self,
+        block: usize,
+        rq: V,
+        row: u32,
+        col: u8,
+    ) -> V {
+        let r = self.m.i32(row);
+        let c = self.m.i8(col);
+        let f32t = self.t.f32;
+        self.op(
+            block,
+            "rayQuery_StateMatrix.f32",
+            Attr::ReadOnly,
+            f32t,
+            189,
+            &[rq, r, c],
+        )
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i1(191, rq) -> i1` (`CandidateTriangleFrontFace`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_triangle_front_face(&mut self, block: usize, rq: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i1(192, rq) -> i1` (`CommittedTriangleFrontFace`).
+    pub fn ray_query_committed_triangle_front_face(&mut self, block: usize, rq: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateVector.f32(193, rq, comp: i8) -> f32` (`CandidateTriangleBarycentrics`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_triangle_barycentric(
+        &mut self,
+        block: usize,
+        rq: V,
+        component: u8,
+    ) -> V {
+        let comp = self.m.i8(component);
+        let f32t = self.t.f32;
+        self.op(
+            block,
+            "rayQuery_StateVector.f32",
+            Attr::ReadOnly,
+            f32t,
+            193,
+            &[rq, comp],
+        )
+    }
+
+    /// `dx.op.rayQuery_StateVector.f32(194, rq, comp: i8) -> f32` (`CommittedTriangleBarycentrics`).
+    pub fn ray_query_committed_triangle_barycentric(
+        &mut self,
+        block: usize,
+        rq: V,
+        component: u8,
+    ) -> V {
+        let comp = self.m.i8(component);
+        let f32t = self.t.f32;
+        self.op(
+            block,
+            "rayQuery_StateVector.f32",
+            Attr::ReadOnly,
+            f32t,
+            194,
+            &[rq, comp],
+        )
+    }
+
+    /// `dx.op.rayQuery_StateScalar.f32(199, rq) -> f32` (`CandidateTriangleRayT`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_triangle_ray_t(&mut self, block: usize, rq: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.f32(200, rq) -> f32` (`CommittedRayT`).
+    pub fn ray_query_committed_ray_t(&mut self, block: usize, rq: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(201, rq) -> i32` (`CandidateInstanceIndex`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_instance_index(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 201, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(202, rq) -> i32` (`CandidateInstanceID`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_instance_id(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 202, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(203, rq) -> i32` (`CandidateGeometryIndex`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_geometry_index(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(204, rq) -> i32` (`CandidatePrimitiveIndex`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_primitive_index(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(207, rq) -> i32` (`CommittedInstanceIndex`).
+    pub fn ray_query_committed_instance_index(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 207, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(208, rq) -> i32` (`CommittedInstanceID`).
+    pub fn ray_query_committed_instance_id(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 208, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(209, rq) -> i32` (`CommittedGeometryIndex`).
+    pub fn ray_query_committed_geometry_index(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(210, rq) -> i32` (`CommittedPrimitiveIndex`).
+    pub fn ray_query_committed_primitive_index(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(214, rq) -> i32` (`CandidateInstanceContributionToHitGroupIndex`).
+    #[allow(dead_code)]
+    pub fn ray_query_candidate_instance_contribution(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 214, &[rq])
+    }
+
+    /// `dx.op.rayQuery_StateScalar.i32(215, rq) -> i32` (`CommittedInstanceContributionToHitGroupIndex`).
+    pub fn ray_query_committed_instance_contribution(&mut self, block: usize, rq: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 215, &[rq])
     }
 
     /// The finished container.
@@ -909,6 +1241,8 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         let bitcode = self.m.write();
+        #[cfg(test)]
+        LAST_CENSUS.with(|c| *c.borrow_mut() = self.m.census());
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -943,6 +1277,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= container::SFI0_RAYTRACING_TIER_1_1;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

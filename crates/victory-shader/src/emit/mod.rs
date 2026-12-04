@@ -80,7 +80,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
-mod bitcode;
+pub(crate) mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
@@ -96,7 +96,7 @@ mod own_bits;
 mod permlane_tests;
 mod rect;
 mod sampler;
-mod shader;
+pub(crate) mod shader;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -123,9 +123,12 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, RT_GEOM_RECORD_BYTES,
+    RT_GEOM_RECORDS_OFFSET, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_RT_GEOM_TABLE,
+    SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
+    USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_RTAS_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constants_raw, raw_views,
+    set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -261,7 +264,106 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
-    pub const ALL: u32 = 15;
+    /// `v_cvt_pkrtz_f16_f32`: the host's `legacyF32ToF16` already rounds toward
+    /// zero on RDNA, avoiding the round-trip step-back.
+    pub const PKRTZ: u32 = 16;
+    pub const ALL: u32 = 31;
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ELIDE_T255: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_ELIDE_TABLE_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_FMAD_NORM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_UNIFORM_MEM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HWRT_SHADERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether DXR 1.1 HWRT `RayQuery` shader lifting (`crate::bvh_lift`) is enabled.
+///
+/// Active ONLY when `VICTORY_RT_MODE=hw` or `VICTORY_HWRT_SHADERS=1`.
+/// When unset or `VICTORY_RT_MODE=off` (default), returns `false` so every RT-OFF
+/// shader emits byte-exact identical DXIL and keeps `TRANSLATOR_VERSION == 5` warm caches intact.
+pub fn hwrt_shaders_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HWRT_SHADERS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_RT_MODE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("hw"))
+            || std::env::var("VICTORY_HWRT_SHADERS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    })
+}
+
+/// Runs `f` on this thread with HWRT `RayQuery` lifting explicitly enabled or disabled.
+#[cfg(test)]
+pub fn with_hwrt_shaders<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_HWRT_SHADERS.replace(Some(on));
+    let out = f();
+    TEST_HWRT_SHADERS.set(prev);
+    out
+}
+
+/// Whether `smem` (`kind == None`) and non-`idxen` `ResourceHeap` buffer loads
+/// short-circuit past `SLOT_STRIDES` (`t255`) when `constants_raw() && raw_views() != 0`
+/// (and drop the redundant `0x3fffff` clamp after `0x1fffff` on `idxen` loads).
+/// Default ON unless `VICTORY_SHADER_ELIDE_T255=0`.
+pub fn elide_t255() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ELIDE_T255.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_ELIDE_T255").is_none_or(|v| v != "0"))
+}
+
+/// Whether static `RootType::Table` loads (`a.dynamic.is_none()`) elide the
+/// shader-side `VIEW_LIMIT` (`0x3fffff`) clamp (host clamps table range at bind time).
+/// Default ON unless `VICTORY_ELIDE_TABLE_CLAMP=0`.
+pub fn elide_table_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ELIDE_TABLE_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ELIDE_TABLE_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// Whether RDNA hosts lower `tbuffer_load_format_*` UNORM/SNORM via bit-exact
+/// 3-op `FMad(46)` normalization. Default ON unless `VICTORY_SHADER_FMAD_NORM=0`.
+pub fn fmad_norm() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FMAD_NORM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FMAD_NORM").is_none_or(|v| v != "0"))
+}
+
+/// Whether `memory()` emits `nonuniform=false` when address provenance is
+/// statically proven scalar/uniform. Default ON unless `VICTORY_SHADER_UNIFORM_MEM=0`.
+pub fn uniform_memory() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNIFORM_MEM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_UNIFORM_MEM").is_none_or(|v| v != "0"))
+}
+
+/// Whether RDNA `PKRTZ` fast-path and exact f16 lowering cleanups are enabled.
+/// Default ON unless `VICTORY_SHADER_NATIVE_F16=0`.
+pub fn native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_F16.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_NATIVE_F16").is_none_or(|v| v != "0"))
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -356,6 +458,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Whether the shader accesses buffer views picked from the view heap
+    /// (`RootType::ResourceHeap`), even when `SLOT_STRIDES` (`t255`) is elided.
+    pub uses_heap_buffers: bool,
 }
 
 impl HostShader {
@@ -1026,6 +1131,7 @@ fn emit_program_pruned(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        uses_heap_buffers: l.uses_heap_buffers,
     };
     Ok((shader, wave_size))
 }
@@ -1896,6 +2002,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            uses_heap_buffers: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1908,6 +2015,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                uses_heap_buffers: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2517,6 +2625,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            uses_heap_buffers: l.uses_heap_buffers,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2652,6 +2761,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                uses_heap_buffers: l.uses_heap_buffers,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2799,6 +2909,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                uses_heap_buffers: l.uses_heap_buffers,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3215,6 +3326,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            uses_heap_buffers: false,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -3400,5 +3512,540 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+
+    fn lower_cs_for_w28(
+        words: &[u32],
+        layout: Vec<crate::RootParam>,
+        used: Vec<crate::UsedResource>,
+        vgprs: u16,
+        sgpr_user_data: u32,
+    ) -> (super::lower::Lowered, super::bitcode::census::Census) {
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs,
+            layout,
+            used,
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                // User SGPRs + 512 bytes of LDS for `ds_write_b32` sinks.
+                rsrc2: (1 << 15) | (sgpr_user_data.max(2) << 1),
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let l = super::lower::lower(&super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        let census = super::shader::LAST_CENSUS.with(|c| c.borrow().clone());
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = l.dxil.clone();
+            v.validate(&mut copy).unwrap();
+        }
+        (l, census)
+    }
+
+    /// Wave 28 #1: `smem` (`kind == None`) on a `ResourceHeap` buffer with
+    /// `constants_raw() && raw_views() != 0` eliminates `SLOT_STRIDES` (`t255`)
+    /// and its dual branch while setting `uses_heap_buffers = true`.
+    #[test]
+    fn w28_elide_t255_removes_slot_strides_and_sets_uses_heap_buffers() {
+        let words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (ResourceHeap buffer)
+            0xF428_0404,
+            0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+            0x7E02_0210, // v_mov_b32 v1, s16
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let layout = vec![
+            crate::RootParam {
+                root: crate::RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            crate::RootParam {
+                root: crate::RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ];
+        let run = |elide: bool| {
+            super::TEST_ELIDE_T255.set(Some(elide));
+            super::shader::CONSTANTS_RAW_HERE.set(Some(true));
+            super::shader::RAW_VIEWS_HERE.set(Some(1 << 22));
+            super::shader::VIEW_LIMIT_HERE.set(Some((1 << 22) - 1));
+            let res = lower_cs_for_w28(&words, layout.clone(), Vec::new(), 4, 5);
+            super::TEST_ELIDE_T255.set(None);
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            super::shader::VIEW_LIMIT_HERE.set(None);
+            res
+        };
+        let (off, off_census) = run(false);
+        let (on, on_census) = run(true);
+        assert!(off.root_srvs.contains(&super::SLOT_STRIDES));
+        assert!(off.uses_heap_buffers);
+        assert!(
+            !on.root_srvs.contains(&super::SLOT_STRIDES),
+            "t255 should be elided on raw-twin smem ResourceHeap loads"
+        );
+        assert!(
+            on.uses_heap_buffers,
+            "uses_heap_buffers must stay true so draw.rs readies heap buffers"
+        );
+        // Dual-branch removed: fewer basic blocks and fewer total instructions.
+        assert!(
+            on_census.counts[25] < off_census.counts[25],
+            "expected fewer blocks ({} vs {})",
+            on_census.counts[25],
+            off_census.counts[25]
+        );
+        assert!(on_census.counts[0] < off_census.counts[0]);
+    }
+
+    /// Wave 28 #1b: remaining `idxen` `ResourceHeap` buffer loads keep `t255`
+    /// for stride lookup and drop the redundant `0x3fffff` clamp after `0x1fffff`.
+    #[test]
+    fn w28_idxen_keeps_t255_and_drops_redundant_view_limit_clamp() {
+        // Use runtime byte offset `s6 = s0 << 5` so `heap_index = (s0 << 5) >> 5`
+        // is non-constant and the two clamps (`0x1fffff` and `0x3fffff`) stay live.
+        let words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x8F06_8500, // s_lshl_b32 s6, s0, 5
+            0xF408_0202,
+            0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6 (ResourceHeap)
+            0x7E04_0201, // v_mov_b32 v2, s1 (live non-zero idxen index)
+            0xE030_2000,
+            0x8002_0102, // buffer_load_dword v1, v2, s[8:11], 0 idxen
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let layout = vec![
+            crate::RootParam {
+                root: crate::RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            crate::RootParam {
+                root: crate::RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ];
+        let run = |elide: bool| {
+            super::TEST_ELIDE_T255.set(Some(elide));
+            super::shader::CONSTANTS_RAW_HERE.set(Some(true));
+            super::shader::RAW_VIEWS_HERE.set(Some(1 << 22));
+            super::shader::VIEW_LIMIT_HERE.set(Some((1 << 22) - 1));
+            let res = lower_cs_for_w28(&words, layout.clone(), Vec::new(), 4, 5);
+            super::TEST_ELIDE_T255.set(None);
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            super::shader::VIEW_LIMIT_HERE.set(None);
+            res
+        };
+        let (off, off_census) = run(false);
+        let (on, on_census) = run(true);
+        assert!(off.root_srvs.contains(&super::SLOT_STRIDES));
+        assert!(on.root_srvs.contains(&super::SLOT_STRIDES));
+        assert!(on.uses_heap_buffers);
+        // `math_call` (index 2 in `bitcode::census::KINDS`) counts `dx.op.binary.i32`
+        // UMin clamps (the shader has no other math calls).
+        assert_eq!(
+            (off_census.counts[2], on_census.counts[2]),
+            (2, 1),
+            "expected redundant 0x3fffff clamp dropped after 0x1fffff (off={:?} on={:?})",
+            off_census.counts,
+            on_census.counts
+        );
+        assert_ne!(on.dxil, off.dxil);
+    }
+
+    /// Wave 28 #2: `VIEW_LIMIT` clamp is elided for host-bounded static
+    /// `RootType::Table` slots (`a.dynamic.is_none()`), and preserved for
+    /// dynamic table slots (`a.dynamic.is_some()`), `ResourceHeap`, samplers,
+    /// and when `VICTORY_ELIDE_TABLE_CLAMP=0`.
+    #[test]
+    fn w28_table_clamp_elision_respects_all_safety_boundaries() {
+        let static_table_words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xF428_0404,
+            0xFA00_0000, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x0
+            0x7E02_0210, // v_mov_b32 v1, s16
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        // Dynamic table load: `soffset = s6 = s0 << 5` (`a.dynamic.is_some()`).
+        let dynamic_table_words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x8F06_8500, // s_lshl_b32 s6, s0, 5
+            0xF408_0202,
+            0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6
+            0xF428_0404,
+            0xFA00_0000, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x0
+            0x7E02_0210, // v_mov_b32 v1, s16
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let table_layout = vec![
+            crate::RootParam {
+                root: crate::RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            crate::RootParam {
+                root: crate::RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ];
+        let table_used = vec![crate::UsedResource {
+            kind: crate::ResourceType::Srv,
+            root: crate::RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }];
+        let run = |words: &[u32], layout: Vec<crate::RootParam>, used: Vec<crate::UsedResource>, elide: bool| {
+            super::TEST_ELIDE_TABLE_CLAMP.set(Some(elide));
+            super::shader::CONSTANTS_RAW_HERE.set(Some(true));
+            super::shader::RAW_VIEWS_HERE.set(Some(1 << 22));
+            super::shader::VIEW_LIMIT_HERE.set(Some((1 << 22) - 1));
+            let res = lower_cs_for_w28(words, layout, used, 4, 5);
+            super::TEST_ELIDE_TABLE_CLAMP.set(None);
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            super::shader::VIEW_LIMIT_HERE.set(None);
+            res
+        };
+        // Static Table: clamp (`math_call` index 2 = `dx.op.binary.i32` UMin)
+        // elided when ON (0), kept when OFF (1).
+        let (static_on_l, static_on) = run(&static_table_words, table_layout.clone(), table_used.clone(), true);
+        let (static_off_l, static_off) = run(&static_table_words, table_layout.clone(), table_used.clone(), false);
+        assert_ne!(static_on_l.dxil, static_off_l.dxil);
+        assert_eq!(static_on.counts[2], 0, "static table clamp should be elided");
+        assert_eq!(static_off.counts[2], 1, "rollback switch should restore static table clamp");
+
+        // Dynamic Table (`a.dynamic.is_some()`): clamp MUST be kept even when ON.
+        let (_, dyn_on) = run(&dynamic_table_words, table_layout.clone(), table_used.clone(), true);
+        assert_eq!(dyn_on.counts[2], 1, "dynamic table load must keep clamp");
+
+        // `ResourceHeap` (runtime index `s0 >> 5`): clamp MUST be kept even when ON.
+        let mut heap_layout = table_layout;
+        heap_layout[1].root = crate::RootType::ResourceHeap;
+        let (_, heap_on) = run(&dynamic_table_words, heap_layout, Vec::new(), true);
+        assert_eq!(heap_on.counts[2], 1, "ResourceHeap load must keep clamp");
+
+        // Sampler table: clamp (2047) MUST always be kept even for static table!
+        let sampler_words = [
+            0xBE84_0300, 0xBE85_0380, // s[4:5] = texture table
+            0xBE86_0301, 0xBE87_0380, // s[6:7] = sampler table
+            0xF40C_0302, 0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0
+            0xF408_0203, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0
+            0x7E04_0280, 0x7E06_0280, // v_mov_b32 v2, 0; v_mov_b32 v3, 0
+            0xF09C_0F08, 0x0043_0C02, // image_sample_lz v[12:15], ..., s[12:19], s[8:11]
+            0xD834_0000, 0x0000_0C00, // ds_write_b32 v0, v12
+            S_ENDPGM,
+        ];
+        let tex_sampler_layout = vec![
+            crate::RootParam {
+                root: crate::RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            crate::RootParam {
+                root: crate::RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 1,
+                slot: 1,
+            },
+        ];
+        let tex_sampler_used = vec![
+            crate::UsedResource {
+                kind: crate::ResourceType::Srv,
+                root: crate::RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+            crate::UsedResource {
+                kind: crate::ResourceType::Sampler,
+                root: crate::RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 1,
+                slot: 1,
+            },
+        ];
+        super::TEST_ELIDE_TABLE_CLAMP.set(Some(true));
+        super::shader::VIEW_LIMIT_HERE.set(Some((1 << 22) - 1));
+        let (samp_on_l, samp_on) = lower_cs_for_w28(&sampler_words, tex_sampler_layout.clone(), tex_sampler_used.clone(), 16, 2);
+        super::TEST_ELIDE_TABLE_CLAMP.set(Some(false));
+        let (samp_off_l, samp_off) = lower_cs_for_w28(&sampler_words, tex_sampler_layout, tex_sampler_used, 16, 2);
+        super::TEST_ELIDE_TABLE_CLAMP.set(None);
+        super::shader::VIEW_LIMIT_HERE.set(None);
+        assert_ne!(samp_on_l.dxil, samp_off_l.dxil);
+        // Texture clamp elided (2 -> 1), sampler clamp (2047) strictly preserved (= 1).
+        assert_eq!(samp_on.counts[2], 1, "sampler clamp must be preserved while static texture clamp elides");
+        assert_eq!(samp_off.counts[2], 2);
+    }
+
+    /// Wave 28 #3: Exhaustive `0..=65535` 0-ULP proof of RDNA2 3-op `FMad(46)`
+    /// vertex normalization for all UNORM (`w=2..=16`) and SNORM (`w=2..=17`)
+    /// widths, plus DXIL codegen/rollback/validation checks.
+    #[test]
+    fn w28_fmad_norm_exhaustive_zero_ulp_and_dxil() {
+        // 1. Exhaustive 0-ULP bit-exact check over every UNORM (w=2..=16) and SNORM (w=2..=17) code.
+        let mut checked = 0usize;
+        for w in 2..=16u32 {
+            let d = (1u32 << w) - 1;
+            let (hi_bits, lo_bits) = super::lower::fmad_norm_recip(w);
+            let (inv_hi, inv_lo) = (f32::from_bits(hi_bits), f32::from_bits(lo_bits));
+            for a in 0..=d {
+                checked += 1;
+                let f = a as f32;
+                let got = f.mul_add(inv_hi, f * inv_lo);
+                // Both `a` and `d` are exact in f32 (<= 65535 < 2^24), so IEEE-754
+                // division computes the exact nearest-even f32 of `a / d`.
+                let want = (a as f32) / (d as f32);
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "UNORM w={w} a={a}: FMad={:#010x} want={:#010x}",
+                    got.to_bits(),
+                    want.to_bits()
+                );
+            }
+        }
+        for w in 2..=17u32 {
+            let top = (1i32 << (w - 1)) - 1;
+            let (hi_bits, lo_bits) = super::lower::fmad_norm_recip(w - 1);
+            let (inv_hi, inv_lo) = (f32::from_bits(hi_bits), f32::from_bits(lo_bits));
+            for s in -(top + 1)..=top {
+                checked += 1;
+                let clamped = s.max(-top);
+                let f = clamped as f32;
+                let got = if w <= 2 { f } else { f.mul_add(inv_hi, f * inv_lo) };
+                let want = (clamped as f32) / (top as f32);
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "SNORM w={w} s={s}: FMad={:#010x} want={:#010x}",
+                    got.to_bits(),
+                    want.to_bits()
+                );
+            }
+        }
+        assert!(checked > 260_000);
+
+        // 2. DXIL lowering + validator check on 8_UNORM (1), 16_UNORM (7), 16_SNORM (8), 2_10_10_10_UNORM (50).
+        let layout = vec![crate::RootParam {
+            root: crate::RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let used = vec![crate::UsedResource {
+            kind: crate::ResourceType::Srv,
+            root: crate::RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        for fmt in [1u32, 7, 8, 50] {
+            let words = [
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0x3A << 26 | (fmt << 19),
+                0x80 << 24 | (8 >> 2) << 16 | (1 << 8), // tbuffer_load_format_x v1, off, s[8:11], 0 format:<fmt>
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                S_ENDPGM,
+            ];
+            let run = |rdna: u32, fmad_on: bool| {
+                super::lower::TEST_RDNA.set(Some(rdna));
+                super::TEST_FMAD_NORM.set(Some(fmad_on));
+                let res = lower_cs_for_w28(&words, layout.clone(), used.clone(), 4, 1);
+                super::lower::TEST_RDNA.set(None);
+                super::TEST_FMAD_NORM.set(None);
+                res
+            };
+            let (rdna_on, c_rdna_on) = run(super::rdna::ALL, true);
+            let (rdna_off, c_rdna_off) = run(super::rdna::ALL, false);
+            let (non_rdna_on, _) = run(0, true);
+            let (non_rdna_off, _) = run(0, false);
+            assert_eq!(non_rdna_on.dxil, non_rdna_off.dxil, "non-RDNA must never emit FMad norm");
+            assert_ne!(rdna_on.dxil, rdna_off.dxil, "RDNA FMad norm must change DXIL for format {fmt}");
+            assert!(
+                c_rdna_on.counts[0] + 10 < c_rdna_off.counts[0],
+                "format {fmt}: expected major instruction cut ({} vs {})",
+                c_rdna_on.counts[0],
+                c_rdna_off.counts[0]
+            );
+        }
+    }
+
+    /// Wave 28 #4a: Uniform `memory()` emits `nonuniform=false` on scalar
+    /// `memory_smem` loads, keeps `nonuniform=true` on VGPR `memory_flat`,
+    /// and obeys `VICTORY_SHADER_UNIFORM_MEM=0`.
+    #[test]
+    fn w28_uniform_memory_distinguishes_smem_from_flat() {
+        // Scalar load from 64-bit address in root constants s[0:1] (`MEMORY`).
+        let smem_words = [
+            0xF400_0400,
+            0xFA00_0000, // s_load_dword s16, s[0:1], 0
+            0x7E02_0210, // v_mov_b32 v1, s16
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        // Per-lane global load from VGPR address v[2:3] (`MEMORY`).
+        let flat_words = [
+            0x7E04_0200, // v_mov_b32 v2, s0
+            0x7E06_0201, // v_mov_b32 v3, s1
+            0xDC30_8000,
+            0x007D_0002, // global_load_dword v0, v[2:3], off
+            0xD834_0000,
+            0x0000_0000, // ds_write_b32 v0, v0
+            S_ENDPGM,
+        ];
+        let layout = vec![crate::RootParam {
+            root: crate::RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let run = |words: &[u32], uniform_on: bool| {
+            super::TEST_UNIFORM_MEM.set(Some(uniform_on));
+            let res = lower_cs_for_w28(words, layout.clone(), Vec::new(), 4, 2);
+            super::TEST_UNIFORM_MEM.set(None);
+            res
+        };
+        let (smem_on, _) = run(&smem_words, true);
+        let (smem_off, _) = run(&smem_words, false);
+        let (flat_on, _) = run(&flat_words, true);
+        assert!(smem_on.root_srvs.contains(&super::SLOT_MEMORY));
+        assert_eq!(smem_on.nonuniform_handles, 0, "scalar memory_smem must emit nonuniform=false");
+        assert_eq!(smem_off.nonuniform_handles, 1, "VICTORY_SHADER_UNIFORM_MEM=0 must restore nonuniform=true");
+        assert_eq!(flat_on.nonuniform_handles, 1, "VGPR memory_flat must keep nonuniform=true");
+    }
+
+    /// Wave 28 #4b + #5: `rdna::PKRTZ` bypasses the 7-op `f16_toward_zero`
+    /// round-trip on RDNA (`v_cvt_pkrtz_f16_f32`), validates cleanly, and all
+    /// Wave 28 Slice 1 switches are auto-registered in `VICTORY_SHADER_SWITCHES`.
+    #[test]
+    fn w28_rdna_pkrtz_and_switches_registered() {
+        let words = [
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0x5E04_0300, // v_cvt_pkrtz_f16_f32 v2, v0, v1
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        let layout = vec![crate::RootParam {
+            root: crate::RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let run = |rdna: u32, native_f16: bool| {
+            super::lower::TEST_RDNA.set(Some(rdna));
+            super::TEST_NATIVE_F16.set(Some(native_f16));
+            let res = lower_cs_for_w28(&words, layout.clone(), Vec::new(), 4, 1);
+            super::lower::TEST_RDNA.set(None);
+            super::TEST_NATIVE_F16.set(None);
+            res
+        };
+        let (pkrtz_on, c_on) = run(super::rdna::ALL, true);
+        let (pkrtz_off, c_off) = run(super::rdna::ALL, false);
+        let (non_rdna, _) = run(0, true);
+        assert_eq!(pkrtz_off.dxil, non_rdna.dxil, "non-RDNA and VICTORY_SHADER_NATIVE_F16=0 must match");
+        assert_ne!(pkrtz_on.dxil, pkrtz_off.dxil);
+        assert!(
+            c_on.counts[0] + 8 <= c_off.counts[0],
+            "rdna::PKRTZ should remove >=8 instructions on v_cvt_pkrtz_f16_f32 ({} vs {})",
+            c_on.counts[0],
+            c_off.counts[0]
+        );
+        let switches: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+        for expected in [
+            "VICTORY_SHADER_ELIDE_T255",
+            "VICTORY_ELIDE_TABLE_CLAMP",
+            "VICTORY_SHADER_FMAD_NORM",
+            "VICTORY_SHADER_UNIFORM_MEM",
+            "VICTORY_SHADER_NATIVE_F16",
+        ] {
+            assert!(
+                switches.contains(&expected),
+                "{expected} missing from VICTORY_SHADER_SWITCHES: {switches:?}"
+            );
+        }
     }
 }

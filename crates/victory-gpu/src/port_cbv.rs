@@ -170,6 +170,25 @@ pub(crate) fn copied(aligned: bool) {
     bump(if aligned { 2 } else { 3 }, 1, None);
 }
 
+/// Diagnostic probe #3: cause breakdown of `not on 16 bytes` CBV fallbacks:
+/// `[offset_oob, unaligned_4b, unaligned_16b_only, zero_bytes]`.
+static FALLBACK_CAUSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn note_fallback_cause(offset: u64, width: u64, size: u32) {
+    let idx = if offset >= width {
+        0
+    } else if !offset.is_multiple_of(4) {
+        1
+    } else if !offset.is_multiple_of(16) {
+        2
+    } else if size == 0 || ((width - offset) & !3) == 0 {
+        3
+    } else {
+        2
+    };
+    FALLBACK_CAUSES[idx].fetch_add(1, Relaxed);
+}
+
 /// A title slot's constant buffer view got a raw twin.
 pub(crate) fn twinned() {
     bump(4, 1, None);
@@ -187,15 +206,21 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
+    let fc = [0, 1, 2, 3].map(|i| FALLBACK_CAUSES[i].swap(0, Relaxed) as f64 / frames.max(1e-9));
     tracing::info!(
         "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} in place ({:.1} KB) + {:.0} direct shadow ({:.1} KB not copied, \
-         no fill step); copied as before: {:.0} not in place/carded, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+         no fill step); copied as before: {:.0} not in place/carded, {:.0} not on 16 bytes \
+         [oob {:.1}, !4B {:.1}, !16B {:.1}, zero {:.1}]; {:.0} title slots' constant buffers with a raw twin",
         s[0],
         s[1] / 1024.0,
         s[5],
         s[6] / 1024.0,
         s[2],
         s[3],
+        fc[0],
+        fc[1],
+        fc[2],
+        fc[3],
         s[4],
     );
 }

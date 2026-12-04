@@ -394,6 +394,14 @@ pub(crate) fn bounded_root_srvs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
 }
 
+/// Whether all mesh pipelines (including those under D3D12's 32 KiB output
+/// limit) run through disk-cached `translate_linked` to prune unread MS outputs
+/// and cut LDS footprint (`VICTORY_LINKED_MESH=0` restores >32 KiB-only linking).
+fn linked_mesh_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LINKED_MESH").is_none_or(|v| v != "0"))
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -410,6 +418,16 @@ pub(crate) struct Stage {
     biased_slots: u64,
     /// True if any `USER_VIEW_BIAS` entry exists for `slot >= 64`.
     biased_hi: bool,
+    /// True if `translated().host.root_srvs` contains `SLOT_MEMORY`,
+    /// precomputed once at pipeline creation.
+    pub(crate) has_memory_srv: bool,
+    /// True if `translated().host.uses_heap_buffers` is set (or `SLOT_STRIDES`
+    /// is bound in `root_srvs`), so `draw::State::bind` readies heap buffers
+    /// even when `t255` (`SLOT_STRIDES`) has been elided.
+    pub(crate) uses_heap_buffers: bool,
+    /// True if `shader.ambient.is_some() || shader.probe.is_some()`,
+    /// precomputed once at pipeline creation.
+    pub(crate) has_ambient_or_probe: bool,
 }
 
 impl Stage {
@@ -444,6 +462,9 @@ pub(crate) struct HostPipeline {
     pub(crate) requires_depth_target: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Interned root-signature ID (strictly non-zero): PSOs with identical
+    /// host root signatures share the same `root_id` and `ID3D12RootSignature`.
+    pub(crate) root_id: u64,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -540,22 +561,32 @@ impl HostPipeline {
                 s.translated()?;
             }
         }
-        // Mesh shaders whose standalone output footprint exceeds D3D12's 32 KiB
-        // limit are re-translated together with their paired pixel shader,
-        // pruning outputs the pixel shader never reads (PR #138 / #125).
-        let linked = match mesh.and_then(|ms| {
-            let bytes = victory_shader::emit::mesh_output_bytes(&ms.translated()?.host.dxil)?;
-            (bytes > victory_shader::emit::MESH_OUTPUT_LIMIT).then_some(ms)
-        }) {
-            Some(ms) => match super::translate_linked(ms, find("pixel").map(Arc::as_ref)) {
-                Some(pair) => Some(pair),
-                None => {
-                    return refuse(
-                        "mesh outputs over 32 KiB and no valid linked translation",
-                        shaders,
-                    );
+        // Re-translate mesh shaders together with their paired pixel shader
+        // (or `None` for depth-only draws) via disk-cached `translate_linked`,
+        // pruning outputs the pixel shader never reads to cut MS LDS footprint
+        // and keep >32 KiB shaders within D3D12's limit (`VICTORY_LINKED_MESH=0`
+        // restricts linking to >32 KiB shaders only).
+        let linked = match mesh {
+            Some(ms) => {
+                let over_limit = ms
+                    .dxil()
+                    .and_then(|d| victory_shader::emit::mesh_output_bytes(&d))
+                    .is_some_and(|bytes| bytes > victory_shader::emit::MESH_OUTPUT_LIMIT);
+                if over_limit || linked_mesh_all() {
+                    match super::translate_linked(ms, find("pixel").map(Arc::as_ref)) {
+                        Some(pair) => Some(pair),
+                        None if over_limit => {
+                            return refuse(
+                                "mesh outputs over 32 KiB and no valid linked translation",
+                                shaders,
+                            );
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
                 }
-            },
+            }
             None => None,
         };
         let stages: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY)> = match &linked {
@@ -600,6 +631,10 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 biased_slots,
                 biased_hi,
+                has_memory_srv: t.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY),
+                uses_heap_buffers: t.uses_heap_buffers
+                    || t.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES),
+                has_ambient_or_probe: shader.ambient.is_some() || shader.probe.is_some(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -643,6 +678,7 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_RT_GEOM_TABLE
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -709,22 +745,43 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        if root_sig_bucket_on() {
+            let mut const_indices = Vec::new();
+            let mut stage_dwords = Vec::new();
+            let mut non_const_dwords = 0u32;
+            for (i, p) in params.iter().enumerate() {
+                match p.ParameterType {
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                        const_indices.push(i);
+                        // SAFETY: `Constants` is the active union field for `32BIT_CONSTANTS`.
+                        stage_dwords.push(unsafe { p.Anonymous.Constants.Num32BitValues });
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => non_const_dwords += 1,
+                    _ => non_const_dwords += 2,
+                }
+            }
+            let bucketed = bucket_user_data_dwords(&stage_dwords, non_const_dwords);
+            for (i, dwords) in const_indices.into_iter().zip(bucketed) {
+                params[i].Anonymous.Constants.Num32BitValues = dwords;
+            }
+        }
         // Its static samplers have their places in the driver's table first
         // (`sampler_order`): the same in every run.
         super::sampler_order::before(&host.device, &samplers);
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, root_id, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
                 return None;
             }
         };
+        let stage_dxil: Vec<Arc<[u8]>> = stages.iter().map(|(s, _)| s.dxil()).collect::<Option<Vec<_>>>()?;
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            stage_dxil.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |b| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
                 },
             )
         };
@@ -771,6 +828,7 @@ impl HostPipeline {
                 requires_depth_target: false,
                 pso,
                 root,
+                root_id,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -827,6 +885,7 @@ impl HostPipeline {
                 requires_depth_target: g.requires_depth_target(),
                 pso,
                 root,
+                root_id,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -842,9 +901,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs: &[u8] = &stage_dxil[0];
+            let ps: Option<&[u8]> = stage_dxil.get(1).map(|b| &b[..]);
+            match victory_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -957,6 +1016,7 @@ impl HostPipeline {
             requires_depth_target: g.requires_depth_target(),
             pso,
             root,
+            root_id,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -1211,12 +1271,130 @@ pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<Strin
     }
 }
 
+/// D3D12 root signature maximum size in 32-bit dwords.
+const MAX_ROOT_SIG_DWORDS: u32 = 64;
+
+/// Whether identical serialized host root signatures are interned to share one
+/// `ID3D12RootSignature` and `root_id` across PSOs (`VICTORY_ROOT_SIG_INTERN`,
+/// on by default unless `"0"`).
+fn root_sig_intern_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SIG_INTERN").is_none_or(|v| v != "0"))
+}
+
+/// Optional user-data root-constant count bucketing (`1..=8 -> 8`,
+/// `9..=16 -> 16`, `VICTORY_ROOT_SIG_BUCKET=1`; off by default so existing
+/// `host-pipelines.bin` library keys stay warm).
+fn root_sig_bucket_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SIG_BUCKET").is_some_and(|v| v == "1"))
+}
+
+/// Quantizes per-stage user-data `Num32BitValues` (`1..=8 -> 8`,
+/// `9..=16 -> 16`) without ever exceeding D3D12's 64-dword root-signature cap.
+fn bucket_user_data_dwords(stage_dwords: &[u32], non_const_dwords: u32) -> Vec<u32> {
+    let mut out = stage_dwords.to_vec();
+    let mut total = non_const_dwords.saturating_add(out.iter().copied().sum::<u32>());
+    if total > MAX_ROOT_SIG_DWORDS {
+        return out;
+    }
+    for d in &mut out {
+        let target = match *d {
+            0 => 0,
+            1..=8 => 8,
+            9..=16 => 16,
+            n => n,
+        };
+        let extra = target.saturating_sub(*d);
+        if extra > 0 && total.saturating_add(extra) <= MAX_ROOT_SIG_DWORDS {
+            *d = target;
+            total += extra;
+        }
+    }
+    out
+}
+
+struct InternedRoot<T> {
+    device: usize,
+    blob: Box<[u8]>,
+    id: u64,
+    root: T,
+}
+
+struct RootSigInterner<T> {
+    next_id: u64,
+    buckets: std::collections::HashMap<u64, Vec<InternedRoot<T>>>,
+}
+
+impl<T: Clone> RootSigInterner<T> {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            buckets: std::collections::HashMap::new(),
+        }
+    }
+
+    fn hash_key(device: usize, blob: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in device.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &b in blob {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn lookup(&self, device: usize, blob: &[u8]) -> Option<(T, u64)> {
+        let h = Self::hash_key(device, blob);
+        let entries = self.buckets.get(&h)?;
+        entries
+            .iter()
+            .find(|e| e.device == device && e.blob.as_ref() == blob)
+            .map(|e| (e.root.clone(), e.id))
+    }
+
+    fn insert_or_get(&mut self, device: usize, blob: &[u8], root: T) -> (T, u64) {
+        let h = Self::hash_key(device, blob);
+        let entries = self.buckets.entry(h).or_default();
+        if let Some(existing) = entries
+            .iter()
+            .find(|e| e.device == device && e.blob.as_ref() == blob)
+        {
+            return (existing.root.clone(), existing.id);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).expect("root signature ID overflow");
+        entries.push(InternedRoot {
+            device,
+            blob: blob.into(),
+            id,
+            root: root.clone(),
+        });
+        (root, id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets.values().map(Vec::len).sum()
+    }
+}
+
+static ROOT_SIG_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<RootSigInterner<ID3D12RootSignature>>,
+> = std::sync::OnceLock::new();
+static UNINTERNED_ROOT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1u64 << 63);
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, u64, Vec<u8>)> {
+    use windows::core::Interface;
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1248,7 +1426,27 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let device_key = device.as_raw() as usize;
+        if root_sig_intern_on() {
+            let cache =
+                ROOT_SIG_CACHE.get_or_init(|| std::sync::RwLock::new(RootSigInterner::new()));
+            if let Some((root, id)) = cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup(device_key, bytes)
+            {
+                return Ok((root, id, bytes.to_vec()));
+            }
+            let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let (root, id) = cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert_or_get(device_key, bytes, created);
+            return Ok((root, id, bytes.to_vec()));
+        }
+        let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let id = UNINTERNED_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((created, id, bytes.to_vec()))
     }
 }
 
@@ -1322,7 +1520,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, _, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
         let mut g = GraphicsState::default();
         // This pipeline has only a color target, with no depth buffer.
         g.depth.DepthEnable = false.into();
@@ -1460,7 +1658,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, _, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
         // WARP can ignore depth bounds with DepthEnable off even when it
@@ -1757,5 +1955,93 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn root_sig_interner_hits_identical_and_separates_distinct_blobs_and_devices() {
+        let mut interner = RootSigInterner::<u32>::new();
+        assert!(interner.lookup(1, b"blob-a").is_none());
+
+        let (r1, id1) = interner.insert_or_get(1, b"blob-a", 100);
+        assert_eq!(r1, 100);
+        assert!(id1 > 0);
+        assert_eq!(interner.len(), 1);
+
+        // Identical (device, blob): lookup hits and insert_or_get returns the existing canonical entry.
+        assert_eq!(interner.lookup(1, b"blob-a"), Some((100, id1)));
+        let (r1_dup, id1_dup) = interner.insert_or_get(1, b"blob-a", 999);
+        assert_eq!((r1_dup, id1_dup), (100, id1));
+        assert_eq!(interner.len(), 1);
+
+        // Distinct blob on same device misses and allocates a fresh non-zero ID.
+        let (r2, id2) = interner.insert_or_get(1, b"blob-b", 200);
+        assert_eq!(r2, 200);
+        assert!(id2 > 0 && id2 != id1);
+        assert_eq!(interner.len(), 2);
+
+        // Same blob on a different device must NOT alias across devices.
+        let (r3, id3) = interner.insert_or_get(2, b"blob-a", 300);
+        assert_eq!(r3, 300);
+        assert!(id3 > 0 && id3 != id1 && id3 != id2);
+        assert_eq!(interner.len(), 3);
+    }
+
+    #[test]
+    fn root_sig_dwords_bucketing_respects_64_dword_cap() {
+        assert_eq!(bucket_user_data_dwords(&[3, 5], 4), vec![8, 8]);
+        assert_eq!(bucket_user_data_dwords(&[9, 4], 10), vec![16, 8]);
+        assert_eq!(bucket_user_data_dwords(&[0, 1], 0), vec![0, 8]);
+        // 50 + 6 + 6 = 62 -> first buckets 6->8 (64), second stays 6 so cap <= 64 holds.
+        assert_eq!(bucket_user_data_dwords(&[6, 6], 50), vec![8, 6]);
+        // Already above cap -> untouched.
+        assert_eq!(bucket_user_data_dwords(&[20, 4], 42), vec![20, 4]);
+    }
+
+    #[test]
+    fn root_signature_interns_identical_specs_on_device() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return;
+        };
+        if runtime_refuses(
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | DIRECTLY_INDEXED,
+        )
+        .is_some()
+        {
+            return;
+        }
+        let param_4 = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: USER_DATA_SPACE,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        };
+        let param_8 = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: USER_DATA_SPACE,
+                    Num32BitValues: 8,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        };
+        let Ok((r1, id1, _)) = root_signature(&host.device, &[param_4], &[], false) else {
+            return;
+        };
+        let (r2, id2, _) = root_signature(&host.device, &[param_4], &[], false).unwrap();
+        let (r3, id3, _) = root_signature(&host.device, &[param_8], &[], false).unwrap();
+        let (_r4, id4, _) = root_signature(&host.device, &[], &[], true).unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(r1.as_raw(), r2.as_raw());
+        assert_ne!(id1, id3);
+        assert_ne!(r1.as_raw(), r3.as_raw());
+        assert_ne!(id1, id4);
     }
 }

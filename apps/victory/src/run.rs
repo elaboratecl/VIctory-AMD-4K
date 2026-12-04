@@ -336,37 +336,62 @@ pub fn run(
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
-    // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
-    // clock ticks at that interval (victory-gpu), and the title is given
-    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
-    // overrides it; `off` leaves the title alone).
+    // The frame rate (VICTORY_FRAME_INTERVAL_MS and/or opt-in VICTORY_TITLE_FPS):
+    // our frame clock ticks at the resolved interval (victory-gpu), and the title
+    // is given the matching rate in place of its setting's 30 (`off` leaves the
+    // title alone). When both are unset, default 30 Hz behavior is untouched.
     #[cfg(windows)]
-    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
-        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-        match title_rate(ms, asked.as_deref()) {
-            Some(rate) => {
-                let size = image.info().size_of_image as usize;
-                // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
+    if execute {
+        use victory_loader::frame_rate::{
+            Patched, SITES, apply, asked_interval_ms, format_interval_ms, parse_title_fps,
+            resolve_plan, title_interval_us,
+        };
+        let asked_ms = asked_interval_ms();
+        let asked_fps = std::env::var("VICTORY_TITLE_FPS").ok();
+        if let Some(ref spec) = asked_fps
+            && parse_title_fps(spec).is_none()
+        {
+            eprintln!(
+                "VIctory: VICTORY_TITLE_FPS={spec}: expected `off`, `0` (uncapped), or a rate from 1 to 1000"
+            );
+        }
+        if let Some(plan) = resolve_plan(asked_ms, asked_fps.as_deref()) {
+            if plan.update_clock_env {
+                let interval = format_interval_ms(plan.clock_ms);
+                // SAFETY: Windows supports setting the environment across threads.
+                // No title code has run or initialized victory-gpu's frame clock yet.
+                unsafe { std::env::set_var("VICTORY_FRAME_INTERVAL_MS", &interval) };
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            let ms = plan.clock_ms;
+            match plan.title_rate {
+                Some(rate) => {
+                    let size = image.info().size_of_image as usize;
+                    // SAFETY: the image stays mapped and nothing of it has run yet.
+                    let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                    let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                    println!(
+                        "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                        SITES.len(),
+                        title_interval_us(rate, false)
+                    );
+                }
+                None => println!(
+                    "frame rate: our clock {ms} ms; the title's own rate (30) left as it is"
+                ),
+            }
         }
     }
-    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // Always-on title fixes plus opt-in pass-reduction knobs (VICTORY_SHADOW_ZCM,
+    // VICTORY_CSM_CASCADES; each off by default) applied unconditionally whether
+    // FSR/FG is enabled or not.
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_always(image.base(), size) };
     }
+    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
+    // VICTORY_UPSCALER; each off without it; skipped when PC FSR 4K owns output).
     #[cfg(windows)]
     if execute && fsr.is_none() {
         let size = image.info().size_of_image as usize;

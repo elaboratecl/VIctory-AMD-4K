@@ -100,7 +100,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     run_batches(
         &all,
         jobs,
-        start_worker,
+        |these| start_worker(these, &fingerprint),
         |n, ms, there| {
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -187,18 +187,38 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn start_worker(these: &[usize]) -> Result<Child> {
+/// Deterministic shard filename for one isolated `victory warm` batch.
+/// Includes `fingerprint`, the first pipeline index, and a hash of the batch
+/// indices so concurrent workers and post-crash retry slices never collide.
+fn warm_shard_file(fingerprint: &str, these: &[usize]) -> String {
+    let mut h = blake3::Hasher::new();
+    for &n in these {
+        h.update(&(n as u64).to_le_bytes());
+    }
+    let first = these.first().copied().unwrap_or(0);
+    let tag = &h.finalize().to_hex()[..8];
+    format!("warm-{fingerprint}-{first:06}-{tag}.plib")
+}
+
+fn warm_shard_enabled() -> bool {
+    std::env::var_os("VICTORY_WARM_SHARD").is_none_or(|v| v != "0")
+}
+
+fn start_worker(these: &[usize], fingerprint: &str) -> Result<Child> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    Command::new(&exe)
-        .args(["warm", "--these", &list.join(",")])
+    let mut cmd = Command::new(&exe);
+    cmd.args(["warm", "--these", &list.join(",")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(IDLE_PRIORITY_CLASS)
-        .spawn()
+        .creation_flags(IDLE_PRIORITY_CLASS);
+    if warm_shard_enabled() && !these.is_empty() {
+        cmd.env("VICTORY_WARM_SHARD", warm_shard_file(fingerprint, these));
+    }
+    cmd.spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
 
@@ -254,7 +274,14 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
 fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
-    victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    let write_shard = std::env::var_os("VICTORY_WARM_SHARD")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    if write_shard {
+        victory_hle::modules::d3d12x::use_shader_cache(shaders_dir.clone());
+    } else {
+        victory_hle::known_pipelines::use_translations(shaders_dir.clone());
+    }
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
@@ -266,7 +293,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
-    // Without what a run's end does (nothing to save, the host's threads).
+    if write_shard {
+        // Flush the standalone per-chunk `.plib` shard before process exit.
+        victory_hle::modules::d3d12x::use_shader_cache(shaders_dir);
+    }
+    // Without what a run's end does (the host's threads).
     let _ = out.flush();
     std::process::exit(0)
 }
@@ -412,5 +443,16 @@ mod tests {
             select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None),
             vec![1, 4, 2, 3]
         );
+    }
+
+    #[test]
+    fn warm_shard_file_is_unique_per_fingerprint_and_slice() {
+        let a = warm_shard_file("0123456789abcdef", &[0, 1, 2]);
+        let b = warm_shard_file("0123456789abcdef", &[1, 2]);
+        let c = warm_shard_file("fedcba9876543210", &[0, 1, 2]);
+        assert!(a.starts_with("warm-0123456789abcdef-000000-") && a.ends_with(".plib"));
+        assert_eq!(a, warm_shard_file("0123456789abcdef", &[0, 1, 2]));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 }
