@@ -99,6 +99,15 @@ impl Shard {
             None => WHOLE,
         }
     }
+
+    /// Whether any 4 KiB sub-page in `lo..hi` of `page` was written after `taken`.
+    #[inline]
+    fn any_part_since(&self, page: usize, taken: u64, lo: usize, hi: usize) -> bool {
+        match self.parts.get(&page) {
+            Some(all) => all[lo..hi].iter().any(|&at| at > taken),
+            None => true,
+        }
+    }
 }
 
 /// The pages of a part of the journal ([`Notes`]): pieces of
@@ -555,6 +564,14 @@ impl Ahead {
         Ahead { ranges: Vec::new(), most: Vec::new() }
     }
 
+    /// Builds a sorted `Ahead` outside `JOURNAL`'s exclusive lock so publishing
+    /// it inside `journal_mut()` is a constant-time pointer swap.
+    fn from_ranges(ranges: Vec<(usize, usize)>) -> Ahead {
+        let mut ahead = Ahead::new();
+        ahead.set(ranges);
+        ahead
+    }
+
     fn set(&mut self, mut ranges: Vec<(usize, usize)>) {
         ranges.sort_unstable();
         self.most.clear();
@@ -1009,21 +1026,29 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     note_hot(&written);
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
-        // the number and the ranges, alone (no shared holder with a lower
-        // number is left by then).
+        // build `Ahead` outside the exclusive lock and swap under `journal_mut`.
         let now = note_shared(&written);
-        let mut j = journal_mut();
-        j.ahead_asked = now;
-        j.ahead.set(asked);
+        let new_ahead = Ahead::from_ranges(asked);
+        let old_ahead = {
+            let mut j = journal_mut();
+            j.ahead_asked = now;
+            std::mem::replace(&mut j.ahead, new_ahead)
+        };
+        drop(old_ahead);
         return;
     }
-    let mut j = journal_mut();
-    j.ahead_asked = next_asking();
-    j.ahead.set(asked);
-    let now = j.ahead_asked;
-    for (page, parts) in written {
-        j.notes.note(page, parts, now);
-    }
+    let new_ahead = Ahead::from_ranges(asked);
+    let old_ahead = {
+        let mut j = journal_mut();
+        j.ahead_asked = next_asking();
+        let old = std::mem::replace(&mut j.ahead, new_ahead);
+        let now = j.ahead_asked;
+        for (page, parts) in written {
+            j.notes.note(page, parts, now);
+        }
+        old
+    };
+    drop(old_ahead);
 }
 
 /// Renderer port #7: notes `written` (pages and their parts) as found by an
@@ -1352,23 +1377,33 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     note_hot(&written);
     if port_journal() {
         let now = note_shared(&written);
-        let mut j = journal_mut();
-        j.ahead_asked = now;
-        j.kept = !asked.is_empty();
-        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-        j.ahead.set(asked);
+        let kept = !asked.is_empty();
+        let new_ahead = Ahead::from_ranges(asked);
+        let old_ahead = {
+            let mut j = journal_mut();
+            j.ahead_asked = now;
+            j.kept = kept;
+            KEPT.store(kept, std::sync::atomic::Ordering::Release);
+            std::mem::replace(&mut j.ahead, new_ahead)
+        };
+        drop(old_ahead);
         spent.end();
         return;
     }
-    let mut j = journal_mut();
-    let now = next_asking();
-    j.ahead_asked = now;
-    for (page, parts) in written {
-        j.notes.note(page, parts, now);
-    }
-    j.kept = !asked.is_empty();
-    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead.set(asked);
+    let kept = !asked.is_empty();
+    let new_ahead = Ahead::from_ranges(asked);
+    let old_ahead = {
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = now;
+        for (page, parts) in written {
+            j.notes.note(page, parts, now);
+        }
+        j.kept = kept;
+        KEPT.store(kept, std::sync::atomic::Ordering::Release);
+        std::mem::replace(&mut j.ahead, new_ahead)
+    };
+    drop(old_ahead);
     spent.end();
 }
 
@@ -1622,12 +1657,17 @@ pub(crate) fn ask_once_end() {
         }
         return;
     }
-    let mut j = journal_mut();
-    if j.kept {
-        j.kept = false;
-        KEPT.store(false, std::sync::atomic::Ordering::Release);
-        j.ahead.clear();
-    }
+    let old_ahead = {
+        let mut j = journal_mut();
+        if j.kept {
+            j.kept = false;
+            KEPT.store(false, std::sync::atomic::Ordering::Release);
+            Some(std::mem::replace(&mut j.ahead, Ahead::new()))
+        } else {
+            None
+        }
+    };
+    drop(old_ahead);
 }
 
 /// We wrote title memory `[at, at + len)` while a submission's one asking
@@ -1640,6 +1680,28 @@ pub(crate) fn wrote(at: usize, len: usize) {
         }
         return;
     }
+    // Resolve physical-page aliases outside `journal_mut()` so `JOURNAL.write()`
+    // is never held across `crate::inplace::shown_elsewhere` or shard updates.
+    let aliases = elsewhere(at, len);
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    if port_journal() {
+        let mut pages: Vec<(usize, u16)> = Vec::with_capacity((last - first) + aliases.len());
+        for page in first..last {
+            pages.push((page, WHOLE));
+        }
+        for (_, others) in aliases {
+            for other in others {
+                pages.push((other / PAGE, WHOLE));
+            }
+        }
+        let now = note_shared(&pages);
+        let mut j = journal_mut();
+        if j.kept {
+            j.ahead_asked = j.ahead_asked.max(now);
+        }
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
@@ -1649,10 +1711,10 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+    for page in first..last {
         j.notes.note(page, WHOLE, now);
     }
-    for (_, others) in elsewhere(at, len) {
+    for (_, others) in aliases {
         for other in others {
             j.notes.note(other / PAGE, WHOLE, now);
         }
@@ -1980,8 +2042,7 @@ fn nothing_new_inner(
         }
         let lo = start.saturating_sub(page_start) / KERNEL_PAGE;
         let hi = (end.min(page_end) - page_start).div_ceil(KERNEL_PAGE);
-        let need_mask = ((1u32 << hi) - (1u32 << lo)) as u16;
-        (shard.parts_since(page, copy_at) & need_mask) == 0
+        !shard.any_part_since(page, copy_at, lo, hi)
     })
 }
 
@@ -2139,11 +2200,12 @@ thread_local! {
 /// ([`Claims`]).
 static BUSY: Bits = Bits::new();
 
-/// Claims of blocks ([`BUSY`]), let go when dropped. Uses an inline slot for
-/// single-block claims so faults, `publish`, and 1-block guards avoid heap
-/// allocations without ever re-assigning `self` (which would trigger `Drop`).
+/// Claims of blocks ([`BUSY`]), let go when dropped. Uses 4 inline slots so
+/// single-block faults, `publish`, 1..=4-view aliased faults, and small guards
+/// avoid heap allocations completely.
 struct Claims {
-    first: Option<usize>,
+    inline: [usize; 4],
+    inline_len: u8,
     rest: Vec<usize>,
 }
 
@@ -2165,7 +2227,7 @@ impl Claims {
         if spun != 0 {
             port6_count(P6_CLAIM_SPINS, spun);
         }
-        Claims { first: Some(block), rest: Vec::new() }
+        Claims { inline: [block, 0, 0, 0], inline_len: 1, rest: Vec::new() }
     }
 
     /// The claims of `blocks` (in order, each once), waited for one after
@@ -2192,15 +2254,23 @@ impl Claims {
         if spun != 0 {
             port6_count(P6_CLAIM_SPINS, spun);
         }
-        Claims { first: None, rest: blocks.to_vec() }
+        if blocks.len() <= 4 {
+            let mut inline = [0usize; 4];
+            inline[..blocks.len()].copy_from_slice(blocks);
+            Claims { inline, inline_len: blocks.len() as u8, rest: Vec::new() }
+        } else {
+            Claims { inline: [0; 4], inline_len: 0, rest: blocks.to_vec() }
+        }
     }
 
     /// The claim of `block` if it is free; nothing waited for.
     fn try_one(&mut self, block: usize) -> bool {
         let got = BUSY.try_set(block);
         if got {
-            if self.first.is_none() && self.rest.is_empty() {
-                self.first = Some(block);
+            let n = usize::from(self.inline_len);
+            if n < self.inline.len() && self.rest.is_empty() {
+                self.inline[n] = block;
+                self.inline_len = (n + 1) as u8;
             } else {
                 self.rest.push(block);
             }
@@ -2211,17 +2281,17 @@ impl Claims {
     }
 
     fn none() -> Claims {
-        Claims { first: None, rest: Vec::new() }
+        Claims { inline: [0; 4], inline_len: 0, rest: Vec::new() }
     }
 
     fn holds(&self, block: usize) -> bool {
-        self.first == Some(block) || self.rest.contains(&block)
+        self.inline[..usize::from(self.inline_len)].contains(&block) || self.rest.contains(&block)
     }
 }
 
 impl Drop for Claims {
     fn drop(&mut self) {
-        if let Some(block) = self.first {
+        for &block in &self.inline[..usize::from(self.inline_len)] {
             BUSY.clear(block);
         }
         for &block in &self.rest {
@@ -2686,9 +2756,13 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 fn publish_iter(pages: impl IntoIterator<Item = usize>) {
     if port_guard() {
         // A block's claim while its bit is set: a fault opening it meanwhile
-        // clears the bit after this sets it, never before.
+        // clears the bit after this sets it, never before. Pre-check `clean`/`held`
+        // under `Asking::hold` so unguarded/rested blocks skip atomic claim churn.
         let g = guards_shared();
         for page in pages {
+            if !g.clean.contains(page) && !g.held.contains(page) {
+                continue;
+            }
             let _claim = Claims::wait_one(page);
             if g.clean.contains(page) || g.held.contains(page) {
                 PUBLISHED.set(page);
@@ -3949,6 +4023,21 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
     if first >= last {
         return 0;
     }
+    // Zero-allocation fast path for the hot single-block non-aliased page fault.
+    if first + 1 == last && !g.aliased.contains(first) {
+        let here = if g.protected.contains(first) {
+            unguard(g, &[first]);
+            1
+        } else {
+            0
+        };
+        if NO_GUARD_CLEAN.any(first, last) {
+            NO_GUARD_CLEAN.clear(first);
+            g.clean.remove(first);
+            PUBLISHED.clear(first);
+        }
+        return here;
+    }
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
@@ -3956,11 +4045,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
         let one = open_one_view();
         for block in aliased {
             g.aliased.remove(block);
-            let others: Vec<usize> = match given {
-                Some(given) => given.to_vec(),
-                None => crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect(),
-            };
-            for other in others {
+            let mut handle_other = |other: usize| {
                 // A write through this view also updates any placed texture viewing the
                 // same physical 64 KiB page at an aliased virtual address.
                 crate::descriptor::host::remapped(other * BLOCK, BLOCK);
@@ -3968,11 +4053,23 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                     // Before the first can be written.
                     g.clean.remove(other);
                     PUBLISHED.clear(other);
-                    continue;
+                    return;
                 }
                 g.aliased.remove(other);
                 if !(first..last).contains(&other) && g.protected.contains(other) {
                     blocks.push(other);
+                }
+            };
+            match given {
+                Some(given) => {
+                    for &other in given {
+                        handle_other(other);
+                    }
+                }
+                None => {
+                    for p in crate::inplace::pages_of(block * BLOCK) {
+                        handle_other(p / BLOCK);
+                    }
                 }
             }
         }
@@ -7240,6 +7337,76 @@ mod rearm_tests {
             "subsequent write to part 2 must be visible"
         );
         ask_once_end();
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn shard_any_part_since_and_ahead_from_ranges_and_inline_claims() {
+        // 1. `Shard::any_part_since` matches `parts_since` on partial and whole pages.
+        let mut shard = Shard::new();
+        shard.note(42, 0b0000_0100, 10); // part 2 written at asking 10
+        assert!(!shard.any_part_since(42, 10, 0, PARTS));
+        assert!(!shard.any_part_since(42, 5, 0, 2));
+        assert!(shard.any_part_since(42, 5, 2, 3));
+        assert!(!shard.any_part_since(42, 5, 3, PARTS));
+        shard.note(43, WHOLE, 12);
+        assert!(shard.any_part_since(43, 11, 0, 1));
+
+        // 2. `Ahead::from_ranges` builds the same sorted prefix-max table as `Ahead::set`.
+        let a = Ahead::from_ranges(vec![(30, 40), (10, 25), (15, 20)]);
+        assert!(a.holds(10, 25));
+        assert!(a.holds(15, 20));
+        assert!(a.holds(32, 38));
+        assert!(!a.holds(24, 31));
+
+        // 3. `Claims` holds up to 4 blocks inline (zero Vec) and overflows cleanly past 4.
+        {
+            let c4 = Claims::wait_for(&[900_001, 900_002, 900_003, 900_004]);
+            assert_eq!(c4.inline_len, 4);
+            assert!(c4.rest.is_empty());
+            assert!(c4.holds(900_001) && c4.holds(900_004));
+            assert!(!c4.holds(900_005));
+        }
+        {
+            let mut c_try = Claims::none();
+            assert!(c_try.try_one(900_001));
+            assert!(c_try.try_one(900_002));
+            assert!(c_try.try_one(900_003));
+            assert!(c_try.try_one(900_004));
+            assert!(c_try.try_one(900_005));
+            assert_eq!(c_try.inline_len, 4);
+            assert_eq!(c_try.rest, [900_005]);
+            assert!(c_try.holds(900_005));
+        }
+        // Dropped claims must clear `BUSY` so re-claiming succeeds immediately.
+        let _re = Claims::wait_for(&[900_001, 900_005]);
+    }
+
+    #[test]
+    fn wrote_under_port_journal_updates_notes_and_ahead_asked() {
+        let _turn = ASK_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: fresh 64 KiB write-watched page owned by this test.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        // Clear any stale VIEWS/PUBLISHED bits left if Windows reused a VA from an earlier test.
+        title_memory_freed(p, PAGE);
+        let prev = PORT_JOURNAL_IN_TEST.replace(true);
+        ask_once(&[(p, p + PAGE)]);
+        assert!(is_kept(), "ask_once must mark freshly allocated write-watched page as kept");
+        let before = journal().ahead_asked;
+        wrote(p, PAGE);
+        let after = journal().ahead_asked;
+        assert!(after > before, "wrote() under port_journal must advance ahead_asked");
+        let (ans, notes) = writes(p, p + PAGE, false).expect("writes under standing ask_once");
+        assert!(ans >= after);
+        assert!(notes.iter().any(|&(pg, at)| pg == p / PAGE && at >= after));
+        ask_once_end();
+        PORT_JOURNAL_IN_TEST.set(prev);
+        title_memory_freed(p, PAGE);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }

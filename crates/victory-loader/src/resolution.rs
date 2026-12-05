@@ -165,6 +165,40 @@ pub fn parse_rt_tier(spec: &str) -> Option<u8> {
     spec.trim().parse::<u8>().ok().filter(|t| *t <= 2)
 }
 
+/// Computes the effective RT quality tier patch to apply to the title image from
+/// `(VICTORY_RT_MODE, VICTORY_RT_PRESET, VICTORY_RT_TIER)`:
+/// - Strictly `None` when `VICTORY_RT_MODE` is unset or `off` (RT-OFF untouched).
+/// - Explicit `VICTORY_RT_TIER=0|1|2` wins in any active RT mode (`sw|shadow|hw`).
+/// - Under `VICTORY_RT_MODE=hw` with default `VICTORY_RT_PRESET=rt30` (anything other than `full`),
+///   automatically selects Tier 0 (`RTGI spp 4->2`, `5->3` probe cascades, `250 MiB` BVH) for 30+ FPS.
+pub fn effective_rt_tier(
+    rt_mode: Option<&str>,
+    rt_preset: Option<&str>,
+    rt_tier: Option<&str>,
+) -> Option<u8> {
+    let mode = rt_mode.map(str::trim)?;
+    if !parse_rt_mode_active(mode) {
+        return None;
+    }
+    if let Some(explicit) = rt_tier.and_then(parse_rt_tier) {
+        return Some(explicit);
+    }
+    if mode.eq_ignore_ascii_case("hw")
+        && !rt_preset.is_some_and(|p| p.trim().eq_ignore_ascii_case("full"))
+    {
+        return Some(0);
+    }
+    None
+}
+
+/// Environment-backed [`effective_rt_tier`].
+pub fn effective_rt_tier_env() -> Option<u8> {
+    let mode = std::env::var("VICTORY_RT_MODE").ok();
+    let preset = std::env::var("VICTORY_RT_PRESET").ok();
+    let tier = asked_rt_tier().map(|t| t.to_string());
+    effective_rt_tier(mode.as_deref(), preset.as_deref(), tier.as_deref())
+}
+
 /// A place to change: its offset in the image and the bytes there
 /// (compared first; the replacement is at most as long).
 pub struct Site {
@@ -501,9 +535,16 @@ pub unsafe fn apply_always(base: usize, size: usize) {
     {
         knobs.push((&CSM_CASCADES, csm_cascades_code(cascades), format!("{cascades}")));
     }
-    if rt_mode_active_env() && asked_rt_tier() == Some(0) {
-        knobs.push((&RT_PRESET_GETTER, rt_preset_getter_code(0), "tier 0 (RT-30)".into()));
-        knobs.push((&RT_BVH_TIER, rt_bvh_tier0_code(), "tier 0 (250 MiB BVH)".into()));
+    if let Some(tier) = effective_rt_tier_env() {
+        let label = if tier == 0 {
+            "tier 0 (RT-30)".to_owned()
+        } else {
+            format!("tier {tier}")
+        };
+        knobs.push((&RT_PRESET_GETTER, rt_preset_getter_code(tier), label));
+        if tier == 0 {
+            knobs.push((&RT_BVH_TIER, rt_bvh_tier0_code(), "tier 0 (250 MiB BVH)".into()));
+        }
     }
     for (site, patch, value) in knobs {
         // SAFETY: the caller's promise.
@@ -774,6 +815,17 @@ mod tests {
         assert_eq!(&bvh0[..4], &RT_BVH_TIER.bytes[..4]);
         assert_eq!(&bvh0[4..6], &[0x31, 0xc9]);
         assert!(bvh0[6..].iter().all(|&b| b == 0x90));
+
+        // Verify effective_rt_tier: strictly None in RT-OFF, auto Tier 0 for hw+rt30, respects overrides.
+        assert_eq!(effective_rt_tier(None, None, None), None);
+        assert_eq!(effective_rt_tier(Some("off"), None, Some("0")), None);
+        assert_eq!(effective_rt_tier(Some("hw"), None, None), Some(0));
+        assert_eq!(effective_rt_tier(Some("hw"), Some("rt30"), None), Some(0));
+        assert_eq!(effective_rt_tier(Some("hw"), Some("full"), None), None);
+        assert_eq!(effective_rt_tier(Some("hw"), Some("rt30"), Some("1")), Some(1));
+        assert_eq!(effective_rt_tier(Some("hw"), Some("full"), Some("0")), Some(0));
+        assert_eq!(effective_rt_tier(Some("sw"), None, None), None);
+        assert_eq!(effective_rt_tier(Some("sw"), None, Some("0")), Some(0));
     }
 
     #[cfg(windows)]

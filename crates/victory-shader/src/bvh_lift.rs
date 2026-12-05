@@ -185,6 +185,49 @@ pub fn with_shader_hash<R>(hash_hex: &str, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Pure parser for `VICTORY_RT_MAX_DIST`: returns `Some(dist)` for a strictly positive
+/// finite `f32`, and `None` when unset, empty, `"0"`, negative, non-finite (`NaN`/`inf`),
+/// or unparseable (default disabled).
+pub fn parse_rt_max_dist(value: Option<&str>) -> Option<f32> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dist = trimmed.parse::<f32>().ok()?;
+    (dist.is_finite() && dist > 0.0).then_some(dist)
+}
+
+/// Canonical cache-key tag for an active `VICTORY_RT_MAX_DIST` (IEEE-754 hex bits so
+/// `"120"` and `"120.0"` share one cache entry; returns `None` when disabled so default
+/// HWRT and RT-OFF shader caches stay byte-identical).
+pub fn rt_max_dist_cache_tag(value: Option<&str>) -> Option<String> {
+    parse_rt_max_dist(value).map(|d| format!("{:08x}", d.to_bits()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RT_MAX_DIST: std::cell::Cell<Option<Option<f32>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Active `VICTORY_RT_MAX_DIST` ray traversal distance cap in world units (`None` = disabled).
+pub fn rt_max_dist() -> Option<f32> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_RT_MAX_DIST.get() {
+        return ov;
+    }
+    static CAP: OnceLock<Option<f32>> = OnceLock::new();
+    *CAP.get_or_init(|| parse_rt_max_dist(std::env::var("VICTORY_RT_MAX_DIST").ok().as_deref()))
+}
+
+/// Runs `f` on this thread with `VICTORY_RT_MAX_DIST` explicitly overridden.
+#[cfg(test)]
+pub fn with_rt_max_dist<R>(cap: Option<f32>, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_RT_MAX_DIST.replace(Some(cap));
+    let out = f();
+    TEST_RT_MAX_DIST.set(prev);
+    out
+}
+
 /// Returns `true` if `VICTORY_RT_LIFT=0` or `VICTORY_RT_LIFT_SKIP` suppresses HWRT lifting for
 /// this RT shader (falling back cleanly to the SW BVH path).
 pub fn should_skip_lift(native: &NativeProgram) -> bool {
@@ -382,6 +425,11 @@ pub struct TraceRegion {
     pub needs_geom_table: bool,
     /// Whether `Proceed()` loop should commit non-opaque triangle hits (`CandidateType == 0`).
     pub commit_non_opaque: bool,
+    /// Proven visibility/shadow-only region: consumes ONLY binary hit/miss (`CommittedStatus`)
+    /// with zero closest-hit attributes (`t_hit`, barycentrics, front-face, instance/geometry/
+    /// primitive IDs, transforms, or `t252` vertex fetches), enabling RDNA2
+    /// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x04`).
+    pub visibility_only: bool,
 }
 
 /// Complete lifting plan produced by [`analyze`] for one compute program.
@@ -1934,6 +1982,7 @@ pub fn analyze(
             passthroughs,
             needs_geom_table: false,
             commit_non_opaque,
+            visibility_only: false,
         });
     }
 
@@ -2182,6 +2231,23 @@ pub fn analyze(
         }
     }
 
+    // Phase D: RDNA2 visibility / shadow-only fast path (`RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`).
+    // Now that all live-outs, cross-region `post_hit_rewrites`, and `needs_geom_table` flags are
+    // finalized, any region proven to consume ONLY binary hit/miss visibility (`CommittedStatus` /
+    // `ConstZero`) sets `ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x04`) in both `dynamic_ray_flags`
+    // and `const_ray_flags` (`0x201 | 0x04 = 0x205`).
+    let num_regions = plan.regions.len();
+    for ri in 0..num_regions {
+        if is_visibility_only_region(&plan, ri) {
+            let r = &mut plan.regions[ri];
+            r.visibility_only = true;
+            r.ray.dynamic_ray_flags |= crate::emit::shader::ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+            r.ray.const_ray_flags |= crate::emit::shader::ray_flags::FORCE_OPAQUE
+                | crate::emit::shader::ray_flags::SKIP_PROCEDURAL_PRIMITIVES
+                | crate::emit::shader::ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
+    }
+
     // Fail-closed check: every `BvhNodes::Memory` site must be covered by a lifted region.
     let all_covered = res
         .bvh
@@ -2193,6 +2259,34 @@ pub fn analyze(
     }
 
     Ok(plan)
+}
+
+/// Returns `true` iff `plan.regions[region_idx]` consumes ONLY binary hit/miss visibility
+/// (`CommittedField::Status` / `CommittedField::ConstZero`), with zero closest-hit attributes
+/// (`RayT`, `Barycentric`, `FrontFace*`, `Instance*`, `Geometry*`, `Primitive*`, `ObjectToWorld`,
+/// `WorldToObject`, or `TriangleVertex`) and `!needs_geom_table`.
+pub fn is_visibility_only_region(plan: &LiftPlan, region_idx: usize) -> bool {
+    let region = &plan.regions[region_idx];
+    if region.needs_geom_table {
+        return false;
+    }
+    let is_vis_field = |f: CommittedField| {
+        matches!(f, CommittedField::Status | CommittedField::ConstZero)
+    };
+    if !region.live_outs.values().copied().all(is_vis_field) {
+        return false;
+    }
+    for rw in plan.post_hit_rewrites.values() {
+        let touches = rw.region_idx == region_idx
+            || rw
+                .pred_regions
+                .iter()
+                .any(|&(_, r)| r == Some(region_idx));
+        if touches && !rw.fields.iter().copied().all(is_vis_field) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -4359,5 +4453,212 @@ mod tests {
         }
         assert!(checked >= 64, "expected >=64 cached GTA VI RT shaders, got {checked}");
         assert!(checked_6d7fe774, "expected 6d7fe7745ab9c6d8 in known-shaders.bin");
+    }
+
+    #[test]
+    fn bvh_lift_visibility_only_accept_first_hit_and_rt_max_dist() {
+        // 1. Verify `VICTORY_RT_MAX_DIST` parser & canonical cache tag.
+        assert_eq!(parse_rt_max_dist(None), None);
+        assert_eq!(parse_rt_max_dist(Some("")), None);
+        assert_eq!(parse_rt_max_dist(Some("   ")), None);
+        assert_eq!(parse_rt_max_dist(Some("0")), None);
+        assert_eq!(parse_rt_max_dist(Some("0.0")), None);
+        assert_eq!(parse_rt_max_dist(Some("-5.0")), None);
+        assert_eq!(parse_rt_max_dist(Some("NaN")), None);
+        assert_eq!(parse_rt_max_dist(Some("inf")), None);
+        assert_eq!(parse_rt_max_dist(Some("garbage")), None);
+        assert_eq!(parse_rt_max_dist(Some("120")), Some(120.0));
+        assert_eq!(parse_rt_max_dist(Some(" 120.0 ")), Some(120.0));
+        assert_eq!(rt_max_dist_cache_tag(Some("0")), None);
+        assert_eq!(
+            rt_max_dist_cache_tag(Some("120")),
+            rt_max_dist_cache_tag(Some("120.0"))
+        );
+        assert_ne!(
+            rt_max_dist_cache_tag(Some("120.0")),
+            rt_max_dist_cache_tag(Some("60.0"))
+        );
+
+        // 2. Verify synthetic visibility-only region (`mode == 2`, zero post-loop closest-hit reads)
+        //    vs closest-hit region (`mode == 0`, reads `RayT` via `v3`).
+        let vis_native = synthetic_multi_or_zero_exit_rt_program(2);
+        let vis_p = ir::build(&vis_native.code, vis_native.wave64, vis_native.vgprs).unwrap();
+        let vis_st = structure::structure(&vis_p).unwrap();
+        let vis_res = resource::track(&vis_p, &vis_native.layout, vis_native.stage, Some(&vis_st)).unwrap();
+        let vis_plan = analyze(&vis_p, &vis_st, &vis_res, &vis_native).unwrap();
+        assert_eq!(vis_plan.regions.len(), 1);
+        assert!(
+            vis_plan.regions[0].visibility_only,
+            "zero-attribute synthetic region must be marked visibility_only"
+        );
+        let vis_flags = ray_flags::FORCE_OPAQUE
+            | ray_flags::SKIP_PROCEDURAL_PRIMITIVES
+            | ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        assert_eq!(vis_flags, 0x205);
+        assert_eq!(vis_plan.regions[0].ray.dynamic_ray_flags & vis_flags, vis_flags);
+        assert_eq!(vis_plan.regions[0].ray.const_ray_flags & vis_flags, vis_flags);
+
+        let hit_native = synthetic_multi_or_zero_exit_rt_program(0);
+        let hit_p = ir::build(&hit_native.code, hit_native.wave64, hit_native.vgprs).unwrap();
+        let hit_st = structure::structure(&hit_p).unwrap();
+        let hit_res = resource::track(&hit_p, &hit_native.layout, hit_native.stage, Some(&hit_st)).unwrap();
+        let hit_plan = analyze(&hit_p, &hit_st, &hit_res, &hit_native).unwrap();
+        assert_eq!(hit_plan.regions.len(), 1);
+        assert!(
+            !hit_plan.regions[0].visibility_only,
+            "closest-hit region consuming RayT must NOT be marked visibility_only"
+        );
+        assert_eq!(
+            hit_plan.regions[0].ray.const_ray_flags & ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            0
+        );
+
+        // 3. Verify `VICTORY_RT_MAX_DIST` DXIL emission: `None` is byte-identical to default;
+        //    `Some(120.0)` emits valid DXIL with `fmin` clamp and 0 SLOT_MEMORY refs.
+        let base_hw = with_hwrt_shaders(true, || with_rt_max_dist(None, || lower_synthetic(&hit_native)));
+        let def_hw = with_hwrt_shaders(true, || lower_synthetic(&hit_native));
+        assert_eq!(base_hw.dxil, def_hw.dxil, "RT_MAX_DIST=None must stay byte-identical");
+        let mut capped_hw =
+            with_hwrt_shaders(true, || with_rt_max_dist(Some(120.0), || lower_synthetic(&hit_native)));
+        assert_ne!(capped_hw.dxil, base_hw.dxil, "RT_MAX_DIST=120.0 must emit t_max clamp");
+        assert!(
+            !capped_hw.root_srvs.contains(&SLOT_MEMORY) && !capped_hw.root_uavs.contains(&SLOT_FAULTS)
+        );
+        #[cfg(windows)]
+        if let Ok(mut validator) = Validator::load(Validator::default_path().as_deref()) {
+            validator
+                .validate(&mut capped_hw.dxil)
+                .expect("RT_MAX_DIST=120.0 DXIL must pass dxil.dll validation");
+        }
+
+        // 4. Audit all 64 real GTA VI RT shaders in `known-shaders.bin` for visibility-only
+        //    `ACCEPT_FIRST_HIT_AND_END_SEARCH` qualification & soundness invariants.
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let mut pos = 0usize;
+        let mut total_shaders = 0usize;
+        let mut shaders_with_vis = 0usize;
+        let mut shaders_all_vis = 0usize;
+        let mut total_regions = 0usize;
+        let mut vis_regions = 0usize;
+        let mut newly_vis_regions = 0usize;
+        let mut already_afh_regions = 0usize;
+        let mut reason_geom = 0usize;
+        let mut reason_post_hit = 0usize;
+        let mut reason_ray_t_only = 0usize;
+        let mut reason_bary_or_ff = 0usize;
+        let mut dynamic_tlas_shaders = 0usize;
+        let mut dynamic_tlas_regions = 0usize;
+        let mut dynamic_tlas_vis = 0usize;
+        while pos + 37 <= data.len() {
+            let stage = data[pos];
+            let hash_hex: String = data[pos + 1..pos + 9]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            if stage != 5 {
+                continue;
+            }
+            let Ok(c) = Container::parse(blob) else { continue };
+            let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+                continue;
+            };
+            let Ok(progs) = crate::native_programs(dxil.data) else {
+                continue;
+            };
+            let Some(nat) = progs.into_iter().find(|p| p.stage == HwStage::Cs) else {
+                continue;
+            };
+            let maybe_bvh = nat.code.chunks_exact(4).any(|b| {
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (w >> 26) == 0x3C && matches!(((w >> 18) & 0x7F) | ((w & 1) << 7), 0xE6 | 0xE7)
+            });
+            if !maybe_bvh {
+                continue;
+            }
+            let Ok(p) = crate::spill::build(&nat) else { continue };
+            let Ok(st) = structure::structure(&p) else { continue };
+            let Ok(res) = resource::track(&p, &nat.layout, nat.stage, Some(&st)) else {
+                continue;
+            };
+            if res.bvh.is_empty() {
+                continue;
+            }
+            let plan = analyze(&p, &st, &res, &nat)
+                .unwrap_or_else(|e| panic!("shader {hash_hex}: analyze failed: {e}"));
+            let az = Analyzer::new(&p, &st, &res, &nat);
+            total_shaders += 1;
+            let mut shader_vis_count = 0usize;
+            let mut has_dyn_tlas = false;
+            for (ri, r) in plan.regions.iter().enumerate() {
+                total_regions += 1;
+                if r.tlas.is_dynamic() {
+                    has_dyn_tlas = true;
+                    dynamic_tlas_regions += 1;
+                }
+                let (_, orig_dyn, _, _) = az.inspect_loop_flags(&r.loop_blocks);
+                let had_afh = (orig_dyn & ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0;
+                if had_afh {
+                    already_afh_regions += 1;
+                }
+                let proven_vis = is_visibility_only_region(&plan, ri);
+                assert_eq!(r.visibility_only, proven_vis, "shader {hash_hex} r{ri}");
+                if r.visibility_only {
+                    shader_vis_count += 1;
+                    vis_regions += 1;
+                    if r.tlas.is_dynamic() {
+                        dynamic_tlas_vis += 1;
+                    }
+                    assert!(!r.needs_geom_table, "shader {hash_hex} r{ri}");
+                    assert_eq!(r.ray.dynamic_ray_flags & vis_flags, vis_flags, "shader {hash_hex} r{ri}");
+                    assert_eq!(r.ray.const_ray_flags & vis_flags, vis_flags, "shader {hash_hex} r{ri}");
+                    if !had_afh {
+                        newly_vis_regions += 1;
+                    }
+                } else {
+                    let touches_post = plan.post_hit_rewrites.values().any(|rw| {
+                        let t = rw.region_idx == ri
+                            || rw.pred_regions.iter().any(|&(_, x)| x == Some(ri));
+                        t && rw.fields.iter().any(|f| !matches!(f, CommittedField::Status | CommittedField::ConstZero))
+                    });
+                    let has_bary_ff = r.live_outs.values().any(|f| {
+                        matches!(f, CommittedField::Barycentric(_) | CommittedField::FrontFaceByte | CommittedField::FrontFaceBool)
+                    });
+                    if r.needs_geom_table {
+                        reason_geom += 1;
+                    } else if touches_post {
+                        reason_post_hit += 1;
+                    } else if has_bary_ff {
+                        reason_bary_or_ff += 1;
+                    } else {
+                        reason_ray_t_only += 1;
+                    }
+                }
+            }
+            if has_dyn_tlas {
+                dynamic_tlas_shaders += 1;
+            }
+            if shader_vis_count > 0 {
+                shaders_with_vis += 1;
+            }
+            if shader_vis_count == plan.regions.len() && !plan.regions.is_empty() {
+                shaders_all_vis += 1;
+            }
+        }
+        eprintln!(
+            "GTA VI visibility-only audit: shaders={total_shaders}, shaders_with_vis={shaders_with_vis}, shaders_all_vis={shaders_all_vis}, regions={total_regions}, vis_regions={vis_regions}, newly_promoted_vis={newly_vis_regions}, already_afh={already_afh_regions}, non_vis(geom={reason_geom}, post_hit={reason_post_hit}, bary_ff={reason_bary_or_ff}, ray_t_only={reason_ray_t_only}), dyn_tlas(shaders={dynamic_tlas_shaders}, regions={dynamic_tlas_regions}, vis={dynamic_tlas_vis})"
+        );
+        assert!(total_shaders >= 64, "expected >=64 GTA VI RT shaders, got {total_shaders}");
     }
 }

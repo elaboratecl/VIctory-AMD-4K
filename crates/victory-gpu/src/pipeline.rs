@@ -1280,4 +1280,32 @@ mod tests {
         assert!(host_pipeline(std::ptr::null()).is_none());
         assert!(!is_skipped(p));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn plib_hwrt_key_isolation_preserves_rt_off_and_never_collides() {
+        // Non-BVH shader reuses byte-identical RT-OFF DXIL + root signature -> identical `.plib` name
+        // (guaranteed hit in pre-warmed `warm-*.plib` shards with `MADE=0`).
+        let root_off = b"root-sig-off-t253";
+        let dxil_non_bvh = b"dxil-non-bvh-shared";
+        let name_non_bvh_off = library::name("compute", root_off, &[dxil_non_bvh], "");
+        let name_non_bvh_hw = library::name("compute", root_off, &[dxil_non_bvh], "");
+        assert_eq!(name_non_bvh_off, name_non_bvh_hw);
+
+        // Lifted HWRT BVH shader has distinct DXIL (`RayQuery`) and distinct root signature
+        // (`USER_RTAS_SLOT`/`t252` instead of `SLOT_MEMORY` `t253`) -> strictly distinct `.plib` name
+        // (zero collision with RT-OFF entries in `warm-*.plib`, deterministic reload from `delta-0000.plib`).
+        let root_hw = b"root-sig-hwrt-t252";
+        let dxil_bvh_off = b"dxil-bvh-sw-traversal";
+        let dxil_bvh_hw = b"dxil-bvh-hwrt-rayquery";
+        let name_bvh_off = library::name("compute", root_off, &[dxil_bvh_off], "");
+        let name_bvh_hw_run1 = library::name("compute", root_hw, &[dxil_bvh_hw], "");
+        let name_bvh_hw_run2 = library::name("compute", root_hw, &[dxil_bvh_hw], "");
+        assert_ne!(name_bvh_off, name_bvh_hw_run1);
+        assert_ne!(
+            library::name("compute", root_off, &[dxil_bvh_hw], ""),
+            name_bvh_hw_run1
+        );
+        assert_eq!(name_bvh_hw_run1, name_bvh_hw_run2);
+    }
 }

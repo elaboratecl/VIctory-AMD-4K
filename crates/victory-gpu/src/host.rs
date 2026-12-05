@@ -186,6 +186,30 @@ fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, 
     RETIRED[part].lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Tracks `Shadow` Arc pointers that received write-combined GPU writes (never copied back to CPU
+/// title memory), lazily allocated ONLY when DXR is active (`0` overhead in RT-OFF). Used by
+/// `rtas.rs` TLAS skip-on-unchanged so GPU-written instance buffers always rebuild cleanly.
+static WC_GPU_WRITTEN_SHADOWS: OnceLock<std::sync::RwLock<std::collections::HashSet<usize>>> = OnceLock::new();
+
+fn note_wc_gpu_written_shadow(shadow_ptr: usize) {
+    let set = WC_GPU_WRITTEN_SHADOWS.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+    if set.read().unwrap_or_else(|e| e.into_inner()).contains(&shadow_ptr) {
+        return;
+    }
+    let mut w = set.write().unwrap_or_else(|e| e.into_inner());
+    if w.len() > 8192 {
+        w.clear();
+    }
+    w.insert(shadow_ptr);
+}
+
+pub(crate) fn shadow_has_wc_gpu_write(shadow_ptr: usize) -> bool {
+    let Some(set) = WC_GPU_WRITTEN_SHADOWS.get() else {
+        return false;
+    };
+    set.read().unwrap_or_else(|e| e.into_inner()).contains(&shadow_ptr)
+}
+
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2256,6 +2280,7 @@ impl FlightPreludes {
         syncs: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)],
         uploads: &[(crate::texture::PreludeUpload, bool)],
         barriers: &[D3D12_RESOURCE_BARRIER],
+        discards: &[&ID3D12Resource],
     ) -> Option<ID3D12CommandList> {
         let h = host()?;
         if self.allocs.is_empty() {
@@ -2299,6 +2324,9 @@ impl FlightPreludes {
                     } else {
                         list.ResourceBarrier(barriers);
                     }
+                }
+                for tex in discards {
+                    list.DiscardResource(*tex, None);
                 }
                 let _p2_pc = crate::phase2_prof::span(crate::phase2_prof::t::PREL_CLOSE);
                 list.Close()?;
@@ -8323,8 +8351,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
+        // Where each run's lists start in `lists` (including its optional prelude) and where its body starts.
         let mut firsts = Vec::with_capacity(runs.len());
+        let mut run_bodies = Vec::with_capacity(runs.len());
         // Diagnostics: where each list of `lists` starts and what it is, for
         // a timing run to time each on its own (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -8520,6 +8549,7 @@ impl Host {
                     _ => crate::copystat::Timed::Title(run_idx),
                 },
             ));
+            run_bodies.push(lists.len());
             lists.push(list.list.cast().ok());
         }
         {
@@ -8602,6 +8632,7 @@ impl Host {
                 marks.insert(0, (0, crate::copystat::Timed::Other));
             }
             firsts.iter_mut().for_each(|first| *first += 1);
+            run_bodies.iter_mut().for_each(|body| *body += 1);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
@@ -8644,31 +8675,140 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Other));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
+            run_bodies.iter_mut().for_each(|body| *body += 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
-            *submitted += 1;
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
+                run_bodies.iter_mut().for_each(|body| *body += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut rtas_flights: Vec<(usize, crate::rtas::ListRtasFlight)> = if crate::rtas::rt_mode().uses_dxr() {
+                runs.iter()
+                    .enumerate()
+                    .filter_map(|(idx, l)| l.take_rtas_flight().map(|f| (idx, f)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let use_rtas_async_q = crate::rtas::rt_async_q_enabled()
+                && rtas_flights.iter().any(|(_, f)| f.has_q3_work() || f.needs_q3_wait());
             // SAFETY: closed lists; the fence is ours.
             let signalled = {
                 let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
                 let _ = flush_mapped(&self.device);
                 unsafe {
-                    let mut from = 0;
-                    for to in cuts.into_iter().chain([lists.len()]) {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
-                        self.queue.ExecuteCommandLists(&lists[from..to]);
-                        from = to;
+                    if use_rtas_async_q {
+                        let flush_q0 = |queue: &ID3D12CommandQueue, start: usize, end: usize| {
+                            if start >= end {
+                                return;
+                            }
+                            let mut cur = start;
+                            for &cut in &cuts {
+                                if cut > cur && cut < end {
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
+                                    queue.ExecuteCommandLists(&lists[cur..cut]);
+                                    cur = cut;
+                                }
+                            }
+                            if cur < end {
+                                crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
+                                queue.ExecuteCommandLists(&lists[cur..end]);
+                            }
+                        };
+                        let mut cursor = 0usize;
+                        let mut latest_q3_val = 0u64;
+                        let mut k = 0usize;
+                        let mut pre_sig_err: Option<windows::core::Error> = None;
+                        while k < rtas_flights.len() {
+                            let (run_idx, ref flight) = rtas_flights[k];
+                            if flight.has_q3_work()
+                                && (flight.has_same_list_tlas_dep() || flight.needs_q3_wait())
+                            {
+                                // Same HostList recorded Q[3] work AND requires Q[3] completion before
+                                // its Q[0] body runs (same-list TLAS or COPY_RTAS): run earlier lists
+                                // + this list's prelude on Q[0] -> Q[3] -> GPU-side q0.Wait -> Q[0] body.
+                                let body_idx = run_bodies[run_idx];
+                                flush_q0(&self.queue, cursor, body_idx);
+                                let wait_q0 = if body_idx > 0 {
+                                    *submitted += 1;
+                                    if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
+                                        pre_sig_err = Some(e);
+                                        break;
+                                    }
+                                    Some((&self.fence, *submitted))
+                                } else {
+                                    None
+                                };
+                                let q3_val = crate::rtas::submit_q3_flights(&mut rtas_flights[k..=k], wait_q0);
+                                latest_q3_val = latest_q3_val.max(q3_val);
+                                let need = latest_q3_val.max(rtas_flights[k].1.wait_q3_fence());
+                                crate::rtas::wait_q3_on_queue(&self.queue, need);
+                                cursor = cursor.max(body_idx);
+                                k += 1;
+                            } else if flight.has_q3_work() {
+                                // Coalesce consecutive Q[3] BLAS/compaction lists that do not require
+                                // an immediate same-list Q[0] wait so Q[3] overlaps subsequent Q[0] raster!
+                                let mut end_k = k + 1;
+                                while end_k < rtas_flights.len() {
+                                    let f = &rtas_flights[end_k].1;
+                                    if f.has_q3_work() && !f.has_same_list_tlas_dep() && !f.needs_q3_wait() {
+                                        end_k += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let last_run_idx = rtas_flights[end_k - 1].0;
+                                let after_idx = run_bodies[last_run_idx] + 1;
+                                flush_q0(&self.queue, cursor, after_idx);
+                                *submitted += 1;
+                                if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
+                                    pre_sig_err = Some(e);
+                                    break;
+                                }
+                                let q3_val = crate::rtas::submit_q3_flights(
+                                    &mut rtas_flights[k..end_k],
+                                    Some((&self.fence, *submitted)),
+                                );
+                                latest_q3_val = latest_q3_val.max(q3_val);
+                                cursor = cursor.max(after_idx);
+                                k = end_k;
+                            } else if flight.needs_q3_wait() {
+                                // Flush everything before this TLAS/COPY_RTAS list, then GPU-side wait on Q[3].
+                                let wait_before = firsts[run_idx];
+                                flush_q0(&self.queue, cursor, wait_before);
+                                let need = latest_q3_val.max(flight.wait_q3_fence());
+                                crate::rtas::wait_q3_on_queue(&self.queue, need);
+                                cursor = cursor.max(wait_before);
+                                k += 1;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        if let Some(e) = pre_sig_err {
+                            Err(e)
+                        } else {
+                            flush_q0(&self.queue, cursor, lists.len());
+                            drop(sync_order.take());
+                            *submitted += 1;
+                            self.queue.Signal(&self.fence, *submitted)
+                        }
+                    } else {
+                        *submitted += 1;
+                        let mut from = 0;
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
+                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                        drop(sync_order.take());
+                        self.queue.Signal(&self.fence, *submitted)
                     }
-                    drop(sync_order.take());
-                    self.queue.Signal(&self.fence, *submitted)
                 }
             };
             awake::sent(&self.device);
@@ -8680,9 +8820,9 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             crate::gpudetile::commit_flight(*submitted);
-            if crate::rtas::rt_mode().uses_dxr() {
-                let rtas_flights: Vec<_> = runs.iter().filter_map(|l| l.take_rtas_flight()).collect();
-                crate::rtas::commit_flights(rtas_flights, *submitted);
+            if !rtas_flights.is_empty() {
+                let flights_only: Vec<_> = rtas_flights.into_iter().map(|(_, f)| f).collect();
+                crate::rtas::commit_flights(flights_only, *submitted);
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
@@ -8729,6 +8869,28 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [(&lists[..], ())];
+        let mut sync_rtas_flights: Vec<(usize, crate::rtas::ListRtasFlight)> = if crate::rtas::rt_mode().uses_dxr() {
+            runs.iter()
+                .enumerate()
+                .filter_map(|(idx, l)| l.take_rtas_flight().map(|f| (idx, f)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if crate::rtas::rt_async_q_enabled()
+            && sync_rtas_flights.iter().any(|(_, f)| f.has_q3_work() || f.needs_q3_wait())
+        {
+            let q3_val = crate::rtas::submit_q3_flights(&mut sync_rtas_flights, None);
+            let need = sync_rtas_flights
+                .iter()
+                .map(|(_, f)| f.wait_q3_fence())
+                .max()
+                .unwrap_or(0)
+                .max(q3_val);
+            if need > 0 {
+                crate::rtas::wait_q3_on_queue(&self.queue, need);
+            }
+        }
         submitting(2, runs.len());
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
@@ -8791,11 +8953,11 @@ impl Host {
             let _ = (_i, started);
         }
         crate::gpudetile::reclaim_sync(*submitted);
-        if crate::rtas::rt_mode().uses_dxr() {
-            let rtas_flights: Vec<_> = runs.iter().filter_map(|l| l.take_rtas_flight()).collect();
-            crate::rtas::reclaim_sync(rtas_flights, *submitted);
+        if !sync_rtas_flights.is_empty() || crate::rtas::rt_mode().uses_dxr() {
+            let flights_only: Vec<_> = sync_rtas_flights.into_iter().map(|(_, f)| f).collect();
+            crate::rtas::reclaim_sync(flights_only, *submitted);
         }
-        let _ = &firsts;
+        let _ = (&firsts, &run_bodies);
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -9865,28 +10027,37 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), raw_wanted);
+        let mut pool2_acquire: Option<std::sync::Arc<crate::resource::HostTexture>> = None;
         let out = {
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-            match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert((wanted, wanted, copy));
-                    self.has_states.store(true, Ordering::Release);
-                    if wanted != 0 && (wanted & !READ_ONLY_STATES) == 0 {
-                        self.changed_read_only();
-                    } else {
-                        self.changed_something();
-                    }
-                    None
+            let key = std::sync::Arc::as_ptr(&copy) as usize;
+            if let Some(entry) = states.get_mut(&key) {
+                let before = std::mem::replace(&mut entry.1, wanted);
+                if before != wanted {
+                    self.changed_something();
                 }
-                std::collections::hash_map::Entry::Occupied(mut o) => {
-                    let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                    if before != wanted {
-                        self.changed_something();
-                    }
-                    (before != wanted).then_some((texture, before))
+                (before != wanted).then_some((texture, before))
+            } else {
+                if copy.pool2_aliased && states.values().any(|e| copy.pool2_overlaps(&e.2)) {
+                    pool2_acquire = Some(copy.clone());
                 }
+                states.insert(key, (wanted, wanted, copy));
+                self.has_states.store(true, Ordering::Release);
+                if wanted != 0 && (wanted & !READ_ONLY_STATES) == 0 {
+                    self.changed_read_only();
+                } else {
+                    self.changed_something();
+                }
+                None
             }
         };
+        if let Some(acq_copy) = pool2_acquire {
+            self.list.flush_barriers();
+            // SAFETY: open command list and live Pool-2 placed texture.
+            unsafe {
+                acq_copy.emit_pool2_acquire_on(self.list.raw(), wanted);
+            }
+        }
         let new_sg = self.state_gen.load(Ordering::Relaxed);
         TRANSITION_CACHE.with(|c| {
             c[cache_slot].set((list_ptr, new_sg, res, raw_wanted));
@@ -10210,8 +10381,22 @@ impl HostList {
                 crate::phase2_prof::inc(crate::phase2_prof::c::PREL_EMPTY_RET);
                 return None;
             }
+            let mut aliasing = Vec::new();
             let mut barriers = Vec::new();
+            let mut discards = Vec::new();
             for &(first, last, ref copy) in states.values() {
+                if copy.pool2_aliased {
+                    let act = copy.prepare_pool2_aliasing(first);
+                    if act.aliasing {
+                        // SAFETY: live Pool-2 placed texture.
+                        if let Some(b) = unsafe { copy.pool2_aliasing_barrier() } {
+                            aliasing.push(b);
+                        }
+                    }
+                    if act.discard {
+                        discards.push(&copy.texture);
+                    }
+                }
                 let real = copy.state.load(Ordering::Relaxed);
                 if real != last {
                     copy.state.store(last, Ordering::Relaxed);
@@ -10220,15 +10405,15 @@ impl HostList {
                     barriers.push(transition(&copy.texture, host_state(real), host_state(first)));
                 }
             }
-            if barriers.is_empty() {
+            if barriers.is_empty() && aliasing.is_empty() && discards.is_empty() {
                 crate::phase2_prof::inc(crate::phase2_prof::c::PREL_EMPTY_RET);
                 return None;
             }
             crate::phase2_prof::inc(crate::phase2_prof::c::PREL_RECORDED);
             return if let Some(fp) = flight_preludes {
-                fp.record(self, &[], &[], &[], &[], &barriers)
+                fp.record(self, &aliasing, &[], &[], &[], &barriers, &discards)
             } else {
-                self.record_host_prelude(&[], &[], &[], &[], &barriers)
+                self.record_host_prelude(&aliasing, &[], &[], &[], &barriers, &discards)
             };
         }
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -10334,7 +10519,20 @@ impl HostList {
                 map.insert(key, COPY_DEST);
             }
         }
+        let mut discards = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+            if copy.pool2_aliased {
+                let act = copy.prepare_pool2_aliasing(*first);
+                if act.aliasing {
+                    // SAFETY: live Pool-2 placed texture.
+                    if let Some(b) = unsafe { copy.pool2_aliasing_barrier() } {
+                        aliasing.push(b);
+                    }
+                }
+                if act.discard {
+                    discards.push(&copy.texture);
+                }
+            }
             let real = copy.state.load(Ordering::Relaxed);
             if real != *last {
                 copy.state.store(*last, Ordering::Relaxed);
@@ -10346,15 +10544,15 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && aliasing.is_empty() && discards.is_empty() {
             crate::phase2_prof::inc(crate::phase2_prof::c::PREL_EMPTY_RET);
             return None;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_RECORDED);
         if let Some(fp) = flight_preludes {
-            fp.record(self, &aliasing, &to_copy, &syncs, uploads, &barriers)
+            fp.record(self, &aliasing, &to_copy, &syncs, uploads, &barriers, &discards)
         } else {
-            self.record_host_prelude(&aliasing, &to_copy, &syncs, uploads, &barriers)
+            self.record_host_prelude(&aliasing, &to_copy, &syncs, uploads, &barriers, &discards)
         }
     }
 
@@ -10366,6 +10564,7 @@ impl HostList {
         syncs: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)],
         uploads: &[(crate::texture::PreludeUpload, bool)],
         barriers: &[D3D12_RESOURCE_BARRIER],
+        discards: &[&ID3D12Resource],
     ) -> Option<ID3D12CommandList> {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
@@ -10419,6 +10618,9 @@ impl HostList {
                     } else {
                         list.ResourceBarrier(barriers);
                     }
+                }
+                for tex in discards {
+                    list.DiscardResource(*tex, None);
                 }
                 let _p2_pc = crate::phase2_prof::span(crate::phase2_prof::t::PREL_CLOSE);
                 list.Close()
@@ -10809,6 +11011,9 @@ impl HostList {
                 }
             },
         );
+        if had_wc && crate::rtas::rt_mode().uses_dxr() {
+            note_wc_gpu_written_shadow(ptr);
+        }
         if had_wc && !checked_open {
             let mut deferred = self.deferred();
             if deferred.open_refresh.remove(&ptr).is_some() {
@@ -11210,6 +11415,16 @@ impl HostList {
             *slot = Some(Box::new(flight));
         }
         self.has_rtas_flight.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if this `HostList` already recorded a GPU write overlapping
+    /// `[va, va + len)` on `shadow_ptr` (used by `rtas.rs` TLAS skip-on-unchanged).
+    pub(crate) fn has_gpu_write_overlapping(&self, shadow_ptr: usize, va: usize, len: usize) -> bool {
+        let end = va.saturating_add(len);
+        self.deferred()
+            .gpu_written
+            .iter()
+            .any(|&(p, at, l)| p == shadow_ptr && at < end && at.saturating_add(l) > va)
     }
 
     /// Takes any uncommitted RTAS flight state owned by this `HostList` (O(1) lock-free no-op in RT-OFF).

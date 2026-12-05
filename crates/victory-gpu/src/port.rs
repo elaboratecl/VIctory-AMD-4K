@@ -50,7 +50,7 @@
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -97,8 +97,8 @@ pub(crate) fn on() -> bool {
 /// Named title `BUFFERS` (`window == false`, e.g. UAV-written `0x725800000` 4.7 MiB)
 /// stay on Port 1 so we never trigger 73+ GPU compare passes/f or `card_steps` settles.
 /// Dynamic CPU-written `LOOSE` windows that refresh across `>=6` distinct frames are
-/// promoted back to Port 1 via [`note_op2_hot`] (capped at [`MAX_OP2_HOT_SLABS`] =
-/// `<= 192 MiB` Shared L0). Default ON; `=0` rolls back.
+/// promoted back to Port 1 via [`note_op2_hot`] (LRU/clock-evicting cap at
+/// [`MAX_OP2_HOT_SLABS`] = `96`, `<= 192 MiB` Shared L0). Default ON; `=0` rolls back.
 #[inline]
 fn parse_no_op2(val: Option<&str>) -> bool {
     !val.is_some_and(|v| v.trim() == "0")
@@ -126,25 +126,62 @@ fn no_op2_min_bytes() -> u64 {
 /// Maximum number of `2 MiB`-aligned `0x5..0x8` VA slabs dynamically promoted back
 /// to Port 1 due to frequent CPU writes (`96 * 2 MiB = 192 MiB` hard Shared L0 cap).
 const MAX_OP2_HOT_SLABS: usize = 96;
+/// Minimum interval (ms) between `last_touch_ms` updates on read hits so hot slab
+/// lookups stay lock-free of exclusive writes and avoid cacheline ping-pong.
+const OP2_HOT_TOUCH_THROTTLE_MS: u64 = 1_000;
+/// Cold slab age (ms) preferred for eviction when `OP2_HOT_SLABS` is at capacity
+/// (`30 s` so only genuinely stale loading-screen slabs displace).
+const OP2_HOT_COLD_EVICT_MS: u64 = 30_000;
+/// Minimum LRU age (ms) required to displace an older slab when no `>= 30 s` cold
+/// slab exists (`15 s` anti-thrash floor so transient driving windows never churn
+/// `SLABS` past the `60 s` WDDM grace window).
+const OP2_HOT_LRU_MIN_AGE_MS: u64 = 15_000;
+
 static OP2_HOT_SLABS_COUNT: AtomicUsize = AtomicUsize::new(0);
-static OP2_HOT_SLABS: LazyLock<RwLock<HashSet<u64>>> = LazyLock::new(|| RwLock::new(HashSet::new()));
+static OP2_HOT_SLABS_EVICTED: AtomicU64 = AtomicU64::new(0);
+static OP2_HOT_SLABS: LazyLock<RwLock<HashMap<u64, AtomicU64>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
 #[inline]
 fn op2_slab_key(va: u64) -> u64 {
     va & !(SLAB_SIZE - 1)
 }
 
-fn insert_hot_slabs_bounded(set: &mut HashSet<u64>, start: u64, len: u64, cap: usize) -> bool {
-    if len == 0 {
+#[inline]
+fn touch_hot_slab(map: &HashMap<u64, AtomicU64>, key: u64, now_ms: u64) -> bool {
+    let Some(last_touch) = map.get(&key) else {
         return false;
+    };
+    let now = now_ms.max(1);
+    let prev = last_touch.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= OP2_HOT_TOUCH_THROTTLE_MS {
+        last_touch.store(now, Ordering::Relaxed);
     }
+    true
+}
+
+fn insert_hot_slabs_lru(
+    map: &mut HashMap<u64, AtomicU64>,
+    start: u64,
+    len: u64,
+    now_ms: u64,
+    cap: usize,
+    cold_ms: u64,
+    min_lru_ms: u64,
+) -> (bool, usize) {
+    if len == 0 || cap == 0 {
+        return (false, 0);
+    }
+    let now = now_ms.max(1);
     let first = op2_slab_key(start);
     let last = op2_slab_key(start.saturating_add(len - 1));
-    let mut needed = 0usize;
+    let mut missing = Vec::new();
     let mut k = first;
     loop {
-        if !set.contains(&k) {
-            needed += 1;
+        if !map.contains_key(&k) {
+            missing.push(k);
+            if missing.len() > cap {
+                return (false, 0);
+            }
         }
         if k == last {
             break;
@@ -154,12 +191,138 @@ fn insert_hot_slabs_bounded(set: &mut HashSet<u64>, start: u64, len: u64, cap: u
             None => break,
         }
     }
-    if set.len().saturating_add(needed) > cap {
-        return false;
+    if missing.is_empty() {
+        let mut k = first;
+        loop {
+            if let Some(ts) = map.get(&k) {
+                ts.store(now, Ordering::Relaxed);
+            }
+            if k == last {
+                break;
+            }
+            match k.checked_add(SLAB_SIZE) {
+                Some(next) => k = next,
+                None => break,
+            }
+        }
+        return (true, 0);
+    }
+    let excess = map.len().saturating_add(missing.len()).saturating_sub(cap);
+    let mut evicted = 0usize;
+    if excess > 0 {
+        let min_age = min_lru_ms.min(cold_ms);
+        let mut candidates: Vec<(u8, u64, u64)> = map
+            .iter()
+            .filter_map(|(&slab_key, ts)| {
+                if slab_key >= first && slab_key <= last {
+                    return None;
+                }
+                let last_touch = ts.load(Ordering::Relaxed);
+                let age = now.saturating_sub(last_touch);
+                if age < min_age {
+                    return None;
+                }
+                // Tier 0: cold slabs untouched >= `cold_ms` (30 s);
+                // Tier 1: LRU fallback slabs untouched >= `min_lru_ms` (15 s).
+                let tier = u8::from(age < cold_ms);
+                Some((tier, last_touch, slab_key))
+            })
+            .collect();
+        if candidates.len() < excess {
+            return (false, 0);
+        }
+        candidates.sort_unstable();
+        for &(_, _, victim) in &candidates[..excess] {
+            if map.remove(&victim).is_some() {
+                evicted += 1;
+            }
+        }
     }
     let mut k = first;
     loop {
-        set.insert(k);
+        if let Some(ts) = map.get(&k) {
+            ts.store(now, Ordering::Relaxed);
+        }
+        if k == last {
+            break;
+        }
+        match k.checked_add(SLAB_SIZE) {
+            Some(next) => k = next,
+            None => break,
+        }
+    }
+    for key in missing {
+        map.insert(key, AtomicU64::new(now));
+    }
+    (true, evicted)
+}
+
+/// Marks the `2 MiB` VA slab(s) covering `[start, start + len)` as dynamically
+/// CPU-hot so subsequent `loose_create` calls place them zero-copy on Port 1
+/// instead of incurring repeated VEH faults and `CardCpu::Direct` uploads.
+/// When at [`MAX_OP2_HOT_SLABS`], evicts the oldest cold (`>= 30 s`) or LRU
+/// (`>= 15 s`) slab(s) so active streaming/driving windows displace stale ones
+/// without thrashing `SLABS` across the `60 s` WDDM grace window.
+/// Returns `true` iff all covering slabs are tracked within [`MAX_OP2_HOT_SLABS`].
+pub(crate) fn note_op2_hot(start: u64, len: u64) -> bool {
+    if len == 0 || start < LOW {
+        return false;
+    }
+    let now = crate::host::coarse_ms().max(1);
+    let mut map = OP2_HOT_SLABS.write().unwrap_or_else(|e| e.into_inner());
+    let (ok, evicted) = insert_hot_slabs_lru(
+        &mut map,
+        start,
+        len,
+        now,
+        MAX_OP2_HOT_SLABS,
+        OP2_HOT_COLD_EVICT_MS,
+        OP2_HOT_LRU_MIN_AGE_MS,
+    );
+    OP2_HOT_SLABS_COUNT.store(map.len(), Ordering::Release);
+    if evicted > 0 {
+        OP2_HOT_SLABS_EVICTED.fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Refreshes `last_touch_ms` (throttled to 1 s) for any tracked `OP2_HOT_SLABS`
+/// covering `[start, start + len)` under a shared read lock (zero contention).
+pub(crate) fn touch_op2_hot_span(start: u64, len: u64) {
+    if len == 0 || start < LOW || OP2_HOT_SLABS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let now = crate::host::coarse_ms().max(1);
+    let first = op2_slab_key(start);
+    let last = op2_slab_key(start.saturating_add(len - 1));
+    let map = OP2_HOT_SLABS.read().unwrap_or_else(|e| e.into_inner());
+    let mut k = first;
+    loop {
+        touch_hot_slab(&map, k, now);
+        if k == last {
+            break;
+        }
+        match k.checked_add(SLAB_SIZE) {
+            Some(next) => k = next,
+            None => break,
+        }
+    }
+}
+
+/// Returns `true` iff every `2 MiB` slab covering `[start, start + len)` is
+/// currently tracked in `OP2_HOT_SLABS` (does not touch timestamps).
+pub(crate) fn is_op2_hot_span(start: u64, len: u64) -> bool {
+    if len == 0 || start < LOW || OP2_HOT_SLABS_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let first = op2_slab_key(start);
+    let last = op2_slab_key(start.saturating_add(len - 1));
+    let map = OP2_HOT_SLABS.read().unwrap_or_else(|e| e.into_inner());
+    let mut k = first;
+    loop {
+        if !map.contains_key(&k) {
+            return false;
+        }
         if k == last {
             break;
         }
@@ -171,29 +334,13 @@ fn insert_hot_slabs_bounded(set: &mut HashSet<u64>, start: u64, len: u64, cap: u
     true
 }
 
-/// Marks the `2 MiB` VA slab(s) covering `[start, start + len)` as dynamically
-/// CPU-hot so subsequent `loose_create` calls place them zero-copy on Port 1
-/// instead of incurring repeated VEH faults and `CardCpu::Direct` uploads.
-/// Returns `true` iff all covering slabs are tracked within [`MAX_OP2_HOT_SLABS`].
-pub(crate) fn note_op2_hot(start: u64, len: u64) -> bool {
-    if len == 0 || start < LOW {
-        return false;
-    }
-    let mut set = OP2_HOT_SLABS.write().unwrap_or_else(|e| e.into_inner());
-    let ok = insert_hot_slabs_bounded(&mut set, start, len, MAX_OP2_HOT_SLABS);
-    OP2_HOT_SLABS_COUNT.store(set.len(), Ordering::Release);
-    ok
-}
-
 #[inline]
 fn is_op2_hot(at: u64) -> bool {
     if OP2_HOT_SLABS_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    OP2_HOT_SLABS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&op2_slab_key(at))
+    let map = OP2_HOT_SLABS.read().unwrap_or_else(|e| e.into_inner());
+    touch_hot_slab(&map, op2_slab_key(at), crate::host::coarse_ms())
 }
 
 const SEGMENTS: usize = 8;
@@ -374,6 +521,7 @@ fn format_port1_census(
     view_bytes: &[u64; 3],
     op2_excl_views: &[u64; 3],
     op2_hot_slabs: usize,
+    op2_hot_evicted: u64,
 ) -> String {
     let mut segs = Vec::new();
     for i in 0..SEGMENTS {
@@ -387,7 +535,7 @@ fn format_port1_census(
         segs.join(", ")
     };
     format!(
-        "live_by_seg=[{seg_list}], live_views=[0:{}/{}MB, 1:{}/{}MB, 2+:{}/{}MB], op2_excl_views=[0:{}, 1:{}, 2+:{}], op2_hot_slabs={op2_hot_slabs}/{MAX_OP2_HOT_SLABS}",
+        "live_by_seg=[{seg_list}], live_views=[0:{}/{}MB, 1:{}/{}MB, 2+:{}/{}MB], op2_excl_views=[0:{}, 1:{}, 2+:{}], op2_hot_slabs={op2_hot_slabs}/{MAX_OP2_HOT_SLABS} (evicted={op2_hot_evicted})",
         view_regions[0],
         view_bytes[0] >> 20,
         view_regions[1],
@@ -491,6 +639,9 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         })
     };
     if let Some((owner, heap_off)) = existing {
+        if at >= LOW {
+            touch_op2_hot_span(start, len);
+        }
         return place_in_owner(device, owner, heap_off, req_len, start - at);
     }
 
@@ -529,6 +680,9 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
             })
     };
     if let Some((owner, heap_off)) = existing_sec {
+        if at >= LOW {
+            touch_op2_hot_span(start, len);
+        }
         expand_bounds(at, end);
         return place_in_owner(device, owner, heap_off, req_len, start - at);
     }
@@ -602,6 +756,9 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
                     }
                 }
             };
+            if at >= LOW {
+                touch_op2_hot_span(start, len);
+            }
             expand_bounds(at, end);
             return place_in_owner(device, owner, req_off - slab_off, req_len, start - at);
         }
@@ -1089,6 +1246,7 @@ pub(crate) fn log(frames: f64) {
     let view_bytes = std::array::from_fn(|i| LIVE_VIEW_BYTES[i].load(Ordering::Relaxed));
     let op2_excl_views = std::array::from_fn(|i| EXCLUDED_OP2_VIEWS[i].load(Ordering::Relaxed));
     let op2_hot_slabs = OP2_HOT_SLABS_COUNT.load(Ordering::Relaxed);
+    let op2_hot_evicted = OP2_HOT_SLABS_EVICTED.load(Ordering::Relaxed);
     let census = format_port1_census(
         &seg_regions,
         &seg_bytes,
@@ -1096,6 +1254,7 @@ pub(crate) fn log(frames: f64) {
         &view_bytes,
         &op2_excl_views,
         op2_hot_slabs,
+        op2_hot_evicted,
     );
     tracing::info!(
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
@@ -1393,22 +1552,161 @@ mod tests {
 
     #[test]
     fn port1_hot_slab_promotion_is_strictly_bounded() {
-        let mut set = HashSet::new();
-        assert!(insert_hot_slabs_bounded(&mut set, 0x5_0010_0000, 512 << 10, 2));
-        assert_eq!(set.len(), 1);
-        // Re-inserting same slab succeeds without consuming extra cap.
-        assert!(insert_hot_slabs_bounded(&mut set, 0x5_0018_0000, 64 << 10, 2));
-        assert_eq!(set.len(), 1);
+        let mut map = HashMap::new();
+        assert_eq!(
+            insert_hot_slabs_lru(&mut map, 0x5_0010_0000, 512 << 10, 1_000, 2, 10_000, 3_000),
+            (true, 0)
+        );
+        assert_eq!(map.len(), 1);
+        // Re-inserting same slab succeeds without consuming extra cap and updates timestamp.
+        assert_eq!(
+            insert_hot_slabs_lru(&mut map, 0x5_0018_0000, 64 << 10, 1_500, 2, 10_000, 3_000),
+            (true, 0)
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&op2_slab_key(0x5_0010_0000)].load(Ordering::Relaxed), 1_500);
         // Second distinct 2 MiB slab fits inside cap=2.
-        assert!(insert_hot_slabs_bounded(&mut set, 0x5_0020_0000, 64 << 10, 2));
-        assert_eq!(set.len(), 2);
-        // Third distinct slab is refused without mutating the set.
-        assert!(!insert_hot_slabs_bounded(&mut set, 0x5_0040_0000, 64 << 10, 2));
-        assert_eq!(set.len(), 2);
+        assert_eq!(
+            insert_hot_slabs_lru(&mut map, 0x5_0020_0000, 64 << 10, 2_000, 2, 10_000, 3_000),
+            (true, 0)
+        );
+        assert_eq!(map.len(), 2);
+        // Third distinct slab while existing slabs are < 3s old is refused without mutating.
+        assert_eq!(
+            insert_hot_slabs_lru(&mut map, 0x5_0040_0000, 64 << 10, 2_500, 2, 10_000, 3_000),
+            (false, 0)
+        );
+        assert_eq!(map.len(), 2);
         // Cross-slab span that would exceed cap is rejected atomically.
-        let mut set2 = HashSet::new();
-        assert!(!insert_hot_slabs_bounded(&mut set2, 0x5_001f_0000, 128 << 10, 1));
-        assert!(set2.is_empty());
+        let mut map2 = HashMap::new();
+        assert_eq!(
+            insert_hot_slabs_lru(&mut map2, 0x5_001f_0000, 128 << 10, 1_000, 1, 10_000, 3_000),
+            (false, 0)
+        );
+        assert!(map2.is_empty());
+    }
+
+    #[test]
+    fn port1_hot_slab_lru_evicts_stale_loading_slabs_past_cap() {
+        assert_eq!(MAX_OP2_HOT_SLABS, 96);
+        assert_eq!(OP2_HOT_COLD_EVICT_MS, 30_000);
+        assert_eq!(OP2_HOT_LRU_MIN_AGE_MS, 15_000);
+        let mut map = HashMap::new();
+        let base = 0x5_0000_0000u64;
+
+        // Fill all 96 slots with early loading-screen slabs at t = 1_000..1_095 ms.
+        for i in 0..MAX_OP2_HOT_SLABS {
+            let va = base + (i as u64) * SLAB_SIZE;
+            let (ok, evicted) = insert_hot_slabs_lru(
+                &mut map,
+                va,
+                64 << 10,
+                1_000 + i as u64,
+                MAX_OP2_HOT_SLABS,
+                OP2_HOT_COLD_EVICT_MS,
+                OP2_HOT_LRU_MIN_AGE_MS,
+            );
+            assert!(ok);
+            assert_eq!(evicted, 0);
+        }
+        assert_eq!(map.len(), MAX_OP2_HOT_SLABS);
+
+        // At t = 10_000 ms (all slabs < 15s old), new transient slabs MUST NOT thrash/evict.
+        let transient = base + 400 * SLAB_SIZE;
+        assert_eq!(
+            insert_hot_slabs_lru(
+                &mut map,
+                transient,
+                64 << 10,
+                10_000,
+                MAX_OP2_HOT_SLABS,
+                OP2_HOT_COLD_EVICT_MS,
+                OP2_HOT_LRU_MIN_AGE_MS,
+            ),
+            (false, 0)
+        );
+        assert_eq!(map.len(), MAX_OP2_HOT_SLABS);
+
+        // Keep slabs 0..16 actively touched at t = 32_000 ms (throttled >= 1s updates timestamp).
+        for i in 0..16 {
+            let key = op2_slab_key(base + (i as u64) * SLAB_SIZE);
+            assert!(touch_hot_slab(&map, key, 32_000));
+            assert_eq!(map[&key].load(Ordering::Relaxed), 32_000);
+            // Sub-1s re-touch is throttled (no dirty atomic store).
+            assert!(touch_hot_slab(&map, key, 32_500));
+            assert_eq!(map[&key].load(Ordering::Relaxed), 32_000);
+        }
+
+        // At t = 32_500 ms, slabs 16..96 are >= 30s cold; admit 32 new driving/streaming slabs.
+        let mut total_evicted = 0usize;
+        for j in 0..32 {
+            let va = base + ((MAX_OP2_HOT_SLABS + j) as u64) * SLAB_SIZE;
+            let (ok, evicted) = insert_hot_slabs_lru(
+                &mut map,
+                va,
+                64 << 10,
+                32_500 + j as u64,
+                MAX_OP2_HOT_SLABS,
+                OP2_HOT_COLD_EVICT_MS,
+                OP2_HOT_LRU_MIN_AGE_MS,
+            );
+            assert!(ok, "fresh streaming slab {j} must displace stale loading slab");
+            assert_eq!(evicted, 1);
+            total_evicted += evicted;
+            assert!(map.len() <= MAX_OP2_HOT_SLABS);
+        }
+        assert_eq!(total_evicted, 32);
+        assert_eq!(map.len(), MAX_OP2_HOT_SLABS);
+
+        // Active touched slabs 0..16 and all 32 new driving slabs survived; oldest stale 16..48 evicted.
+        for i in 0..16 {
+            assert!(map.contains_key(&(base + (i as u64) * SLAB_SIZE)));
+        }
+        for i in 16..48 {
+            assert!(!map.contains_key(&(base + (i as u64) * SLAB_SIZE)));
+        }
+        for j in 0..32 {
+            assert!(map.contains_key(&(base + ((MAX_OP2_HOT_SLABS + j) as u64) * SLAB_SIZE)));
+        }
+
+        // LRU fallback (>= 15s, < 30s): touch all surviving slabs to t = 50_000 except slab 0 at t = 34_000,
+        // then admit a new slab at t = 50_100 (slab 0 age = 16_100 >= 15_000 -> evicted; others age = 100 -> kept).
+        for (&k, ts) in &map {
+            ts.store(if k == base { 34_000 } else { 50_000 }, Ordering::Relaxed);
+        }
+        let extra = base + 500 * SLAB_SIZE;
+        assert_eq!(
+            insert_hot_slabs_lru(
+                &mut map,
+                extra,
+                64 << 10,
+                50_100,
+                MAX_OP2_HOT_SLABS,
+                OP2_HOT_COLD_EVICT_MS,
+                OP2_HOT_LRU_MIN_AGE_MS,
+            ),
+            (true, 1)
+        );
+        assert!(!map.contains_key(&base), "oldest >=15s LRU slab evicted");
+        assert!(map.contains_key(&extra));
+        assert_eq!(map.len(), MAX_OP2_HOT_SLABS);
+
+        // When all 96 slabs are < 15s hot, admission refuses cleanly instead of thrashing.
+        let extra2 = base + 501 * SLAB_SIZE;
+        assert_eq!(
+            insert_hot_slabs_lru(
+                &mut map,
+                extra2,
+                64 << 10,
+                55_000,
+                MAX_OP2_HOT_SLABS,
+                OP2_HOT_COLD_EVICT_MS,
+                OP2_HOT_LRU_MIN_AGE_MS,
+            ),
+            (false, 0)
+        );
+        assert!(!map.contains_key(&extra2));
+        assert_eq!(map.len(), MAX_OP2_HOT_SLABS);
     }
 
     #[test]
@@ -1424,10 +1722,10 @@ mod tests {
         seg_b[segment_index(crate::wc::Segment::GpuReadOnly)] = 185 << 20;
         seg_r[segment_index(crate::wc::Segment::GpuArenaNoCpu)] = 2;
         seg_b[segment_index(crate::wc::Segment::GpuArenaNoCpu)] = 4 << 20;
-        let line = format_port1_census(&seg_r, &seg_b, &[0, 1, 2], &[0, 185 << 20, 4 << 20], &[0, 6, 5192], 12);
+        let line = format_port1_census(&seg_r, &seg_b, &[0, 1, 2], &[0, 185 << 20, 4 << 20], &[0, 6, 5192], 12, 7);
         assert_eq!(
             line,
-            "live_by_seg=[ro:1/185MB, gpu_arena:2/4MB], live_views=[0:0/0MB, 1:1/185MB, 2+:2/4MB], op2_excl_views=[0:0, 1:6, 2+:5192], op2_hot_slabs=12/96"
+            "live_by_seg=[ro:1/185MB, gpu_arena:2/4MB], live_views=[0:0/0MB, 1:1/185MB, 2+:2/4MB], op2_excl_views=[0:0, 1:6, 2+:5192], op2_hot_slabs=12/96 (evicted=7)"
         );
     }
 }

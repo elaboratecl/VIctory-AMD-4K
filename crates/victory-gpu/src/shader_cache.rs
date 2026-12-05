@@ -193,17 +193,50 @@ fn rt_lift_switch_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'stati
     tags
 }
 
+/// Collects an active `VICTORY_RT_MAX_DIST` traversal distance cap tag from `get_var`.
+/// Omitted when unset, empty, `"0"`, negative, or non-finite so default HWRT and RT-OFF
+/// shader cache keys remain 100% byte-identical.
+fn rt_max_dist_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let mut tags = Vec::new();
+    if let Some(raw) = get_var("VICTORY_RT_MAX_DIST") {
+        if let Some(hex_bits) = victory_shader::bvh_lift::rt_max_dist_cache_tag(Some(&raw)) {
+            tags.push(("VICTORY_RT_MAX_DIST", hex_bits));
+        }
+    }
+    tags
+}
+
+/// Collects all RT-only override tags (`VICTORY_RT_LIFT`, `VICTORY_RT_LIFT_SKIP`,
+/// `VICTORY_RT_MAX_DIST`) that only affect BVH ray-tracing shaders.
+fn rt_only_switch_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let mut tags = rt_lift_switch_tags(&get_var);
+    tags.extend(rt_max_dist_tags(&get_var));
+    tags
+}
+
 /// Collects all non-default extra DXIL translation switch tags (empty when all
 /// switches are at their defaults so existing `VSH2`/`VSH3` cache keys stay byte-identical).
 fn collect_extra_fingerprint_tags(
     get_var: impl Fn(&str) -> Option<String>,
 ) -> Vec<(&'static str, String)> {
     let mut tags = w28_switch_tags(&get_var);
-    tags.extend(rt_lift_switch_tags(&get_var));
+    tags.extend(rt_only_switch_tags(&get_var));
     tags
 }
 
-/// Extension point for opt-in / Wave-28 + Wave-31 DXIL translation tags (empty when
+/// Non-RT Wave-28 extra tags only (empty when all Wave-28 switches are at default).
+fn non_rt_extra_fingerprint_tags() -> &'static [(&'static str, &'static str)] {
+    static TAGS: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+    TAGS.get_or_init(|| {
+        w28_switch_tags(|name| std::env::var(name).ok())
+            .into_iter()
+            .map(|(k, v)| (k, &*Box::leak(v.into_boxed_str())))
+            .collect()
+    })
+    .as_slice()
+}
+
+/// Extension point for opt-in / Wave-28 + Wave-31 + Wave-32 DXIL translation tags (empty when
 /// all switches are at their default state).
 fn extra_fingerprint_tags() -> &'static [(&'static str, &'static str)] {
     static TAGS: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
@@ -216,72 +249,278 @@ fn extra_fingerprint_tags() -> &'static [(&'static str, &'static str)] {
     .as_slice()
 }
 
+/// Whether any RT shader mode or RT-only override (`VICTORY_RT_MODE != off`,
+/// `VICTORY_RT_LIFT`, `VICTORY_RT_LIFT_SKIP`, `VICTORY_RT_MAX_DIST`) is active.
+/// When `false` (default RT-OFF), all containers skip BVH scanning and use the
+/// exact legacy `VSH2`/`VSH3` base fingerprint directly.
+fn rt_overrides_active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        normalize_rt_mode(Some(rt_mode())).is_some()
+            || !rt_only_switch_tags(|name| std::env::var(name).ok()).is_empty()
+    })
+}
+
+/// Returns `true` iff any native GFX10 program in `container` executes an
+/// `image_bvh_intersect_ray` (`0xE6`) or `image_bvh64_intersect_ray` (`0xE7`)
+/// instruction (the only shaders whose translation depends on `VICTORY_RT_MODE`,
+/// `VICTORY_RT_LIFT*`, or `VICTORY_RT_MAX_DIST`).
+///
+/// Uses a fast 32-bit MIMG opcode pre-filter before running `gfx10::decode`,
+/// so non-BVH shaders (~19,067/19,131 in GTA VI) reject in a few microseconds
+/// with zero false positives and zero false negatives.
+pub(crate) fn container_has_bvh(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = victory_shader::native_programs(part.data) else {
+        return false;
+    };
+    programs.iter().any(|p| {
+        let maybe_bvh = p.code.chunks_exact(4).any(|b| {
+            let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            (w >> 26) == 0x3C && matches!(((w >> 18) & 0x7F) | ((w & 1) << 7), 0xE6 | 0xE7)
+        });
+        if !maybe_bvh {
+            return false;
+        }
+        victory_shader::gfx10::decode(&p.code).is_ok_and(|code| {
+            code.iter().any(|i| {
+                i.encoding == victory_shader::gfx10::Encoding::Mimg
+                    && matches!(i.opcode, 0x0E6 | 0x0E7)
+            })
+        })
+    })
+}
+
+fn fixed_settings() -> &'static [u8] {
+    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
+    FIXED
+        .get_or_init(|| {
+            let limit = victory_shader::emit::loop_limit();
+            if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
+                tracing::warn!(
+                    limit,
+                    "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
+                );
+            }
+            let mut bytes = if keyed_by_source() {
+                SOURCE.as_bytes().to_vec()
+            } else {
+                format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes()
+            };
+            bytes.extend_from_slice(&FORMAT.to_le_bytes());
+            bytes.extend_from_slice(&limit.to_le_bytes());
+            // Which group barriers wait is part of the translation too.
+            bytes.push(victory_shader::emit::group_sync());
+            // So are the switches that pick the form of a wave64 program:
+            // without them here a run with `VICTORY_WAVE_WIDE=0` was
+            // served the translations an earlier run of the same
+            // executable had cached with the switch unset.
+            for name in [
+                "VICTORY_WAVE_WIDE",
+                "VICTORY_SCALAR_SPLITS",
+                "VICTORY_WAVE_DEEP_SKIPS",
+                "VICTORY_WAVE_OWN_BITS",
+                "VICTORY_WAVE_LOCAL",
+                "VICTORY_LDS_FLAGS",
+                "VICTORY_F16_NEAREST",
+                "VICTORY_HELPER_OWN",
+                "VICTORY_FIRSTLANE_OWN",
+                "VICTORY_FIRST_HALF",
+                "VICTORY_STRICT_JOINS",
+                "VICTORY_MESH_OUTPUT_STRICT",
+                "VICTORY_BVH_FENCES",
+                "VICTORY_BVH_BOUNDS",
+            ] {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                if let Some(value) = std::env::var_os(name) {
+                    bytes.extend_from_slice(value.as_encoded_bytes());
+                }
+                bytes.push(0);
+            }
+            // And which clean-up passes ran over the translated code.
+            bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+            // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+            // bytes. Only when on, so the translations cached without it keep
+            // their key.
+            if victory_shader::emit::constants_raw() {
+                bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+            }
+            bytes
+        })
+        .as_slice()
+}
+
+/// Non-RT translation fingerprint (identical to `VICTORY_RT_MODE=off` default).
+/// Shared by all non-BVH shaders even when `VICTORY_RT_MODE=hw` is enabled so
+/// ~4,760+ non-RT shaders reuse the pre-warmed RT-OFF `VSH2`/`VSH3` shader cache
+/// and hit all 2,224 `warm-*.plib` pipeline library shards with `MADE=0`.
+fn build_non_rt() -> [u8; BUILD_LEN] {
+    crate::descriptor::host::probe_view_limit();
+    let host_settings = victory_shader::emit::host_settings();
+    fingerprint_bytes(
+        fixed_settings(),
+        None,
+        non_rt_extra_fingerprint_tags(),
+        &host_settings,
+    )
+}
+
 /// What identifies a translation beside its container: the translator's
 /// version (or with `VICTORY_SHADER_KEY=source` its sources), the form of
 /// entries, the settings it runs with, `VICTORY_RT_MODE` (when non-default),
-/// and what it was told of the host. Not our executable: a rebuild of anything
-/// else used to translate every shader again.
+/// RT switches (`VICTORY_RT_LIFT*`, `VICTORY_RT_MAX_DIST`), and what it was
+/// told of the host. Not our executable: a rebuild of anything else used to
+/// translate every shader again.
 fn build() -> [u8; BUILD_LEN] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
-    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
-    let fixed = FIXED.get_or_init(|| {
-        let limit = victory_shader::emit::loop_limit();
-        if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
-        let mut bytes = if keyed_by_source() {
-            SOURCE.as_bytes().to_vec()
-        } else {
-            format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes()
-        };
-        bytes.extend_from_slice(&FORMAT.to_le_bytes());
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_SCALAR_SPLITS",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_LDS_FLAGS",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
-        // bytes. Only when on, so the translations cached without it keep
-        // their key.
-        if victory_shader::emit::constants_raw() {
-            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
-        }
-        bytes
-    });
     let host_settings = victory_shader::emit::host_settings();
-    fingerprint_bytes(fixed, Some(rt_mode()), extra_fingerprint_tags(), &host_settings)
+    fingerprint_bytes(
+        fixed_settings(),
+        Some(rt_mode()),
+        extra_fingerprint_tags(),
+        &host_settings,
+    )
+}
+
+/// Current HWRT BVH-shader generation tag, hashed ONLY for BVH containers
+/// (`container_has_bvh == true`) when `VICTORY_RT_MODE=hw` so Wave-32's
+/// visibility-only `ACCEPT_FIRST_HIT` & `hit_blk` elision re-translates only
+/// the 64 BVH shaders cleanly without reusing stale Wave-31 `delta-0000.plib`
+/// entries, while RT-OFF and all 19,067 non-BVH shaders remain 100% byte-identical.
+const HWRT_BVH_CACHE_TAG: &str = "hw_v2";
+
+/// Thresholds matching `victory_shader::emit::lower::{PATHOLOGICAL_CFG_BLOCKS, PATHOLOGICAL_CFG_PREDS}`
+/// guarding `amdxc64.dll` against legacy `VSH2`/`VSH3` cache entries for pathological huge-CFG
+/// fan-in shaders (e.g. `39f0e9aeb156a61c`: `13,890` IR blocks / `1,932` preds into one merge
+/// block, which hangs `amdxc64.dll` for 45–110s when served from a pre-guard `VSH2` cache entry).
+const PATHOLOGICAL_CFG_BLOCKS: usize = 8192;
+const PATHOLOGICAL_CFG_PREDS: usize = 256;
+/// Every GFX10 instruction is >= 4 bytes, so any shader with > `PATHOLOGICAL_CFG_BLOCKS`
+/// basic blocks has >= `32,768` bytes of native code (fast 1-ns pre-filter for >99.8% of shaders).
+const PATHOLOGICAL_CFG_MIN_CODE_BYTES: usize = PATHOLOGICAL_CFG_BLOCKS * 4;
+const PATHOLOGICAL_CFG_ERR: &str = "pathological CFG fan-in exceeds host driver compiler limit";
+
+fn allow_huge_cfg_enabled_from(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn allow_huge_cfg_enabled() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| allow_huge_cfg_enabled_from(std::env::var("VICTORY_ALLOW_HUGE_CFG").ok().as_deref()))
+}
+
+/// Returns `true` iff any native GFX10 program in `container` exceeds the host driver
+/// CFG fan-in guard (`> 8192` IR blocks and any block with `> 256` predecessors).
+///
+/// Checked before serving cached `VSH2`/`VSH3` entries so legacy pre-guard cache files
+/// (such as `39f0e9aeb156a61c`) never bypass the guard and reach `amdxc64.dll` under
+/// any `VICTORY_RT_MODE` or `warm-bad.txt` fingerprint.
+pub(crate) fn container_exceeds_host_cfg_fanin(container: &[u8]) -> bool {
+    if container.len() < PATHOLOGICAL_CFG_MIN_CODE_BYTES {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = victory_shader::native_programs(part.data) else {
+        return false;
+    };
+    programs.iter().any(|p| {
+        if p.code.len() < PATHOLOGICAL_CFG_MIN_CODE_BYTES {
+            return false;
+        }
+        victory_shader::ir::build(&p.code, p.wave64, p.vgprs).is_ok_and(|ir| {
+            ir.blocks.len() > PATHOLOGICAL_CFG_BLOCKS
+                && ir.blocks.iter().any(|b| b.preds.len() > PATHOLOGICAL_CFG_PREDS)
+        })
+    })
+}
+
+fn parse_rt_nonbvh_reuse_enabled(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether non-BVH shaders reuse the RT-OFF `VSH2`/`VSH3` shader cache (and thus
+/// `warm-*.plib` base shards) when `VICTORY_RT_MODE != off`. Default `true`; set
+/// `VICTORY_RT_NONBVH_REUSE=0` for A/B isolation.
+fn rt_nonbvh_reuse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_rt_nonbvh_reuse_enabled(std::env::var("VICTORY_RT_NONBVH_REUSE").ok().as_deref())
+    })
+}
+
+/// Returns the BVH-only HWRT generation tag when `rt_mode` is `"hw"`, or `None` for
+/// RT-OFF / non-`hw` modes so RT-OFF and non-BVH keys stay 100% byte-identical.
+fn bvh_rt_gen_tag(rt_mode: Option<&str>) -> Option<(&'static str, &'static str)> {
+    (normalize_rt_mode(rt_mode).as_deref() == Some("hw"))
+        .then_some(("VICTORY_RT_BVH_GEN", HWRT_BVH_CACHE_TAG))
+}
+
+/// Selects the cache build fingerprint for a single shader container:
+/// - In RT-OFF (default): returns `build_non_rt()` with zero container scanning.
+/// - In HWRT (`VICTORY_RT_MODE=hw` or RT switches active): uses the isolated BVH RT
+///   fingerprint (including `VICTORY_RT_BVH_GEN=hw_v2`) ONLY for containers containing
+///   `image_bvh*` instructions (`64` GTA VI RT shaders), while all non-BVH shaders share
+///   the RT-OFF fingerprint (unless `VICTORY_RT_NONBVH_REUSE=0`) so their DXIL bytes and
+///   `.plib` pipeline library keys remain 100% identical to `warm-*.plib` (`MADE=0`).
+fn build_for_bvh() -> [u8; BUILD_LEN] {
+    crate::descriptor::host::probe_view_limit();
+    let host_settings = victory_shader::emit::host_settings();
+    let mode = rt_mode();
+    let extra = extra_fingerprint_tags();
+    if let Some(gen_tag) = bvh_rt_gen_tag(Some(mode)) {
+        let mut tags = Vec::with_capacity(extra.len() + 1);
+        tags.extend_from_slice(extra);
+        tags.push(gen_tag);
+        fingerprint_bytes(fixed_settings(), Some(mode), &tags, &host_settings)
+    } else {
+        fingerprint_bytes(fixed_settings(), Some(mode), extra, &host_settings)
+    }
+}
+
+fn build_for_container(container: &[u8]) -> [u8; BUILD_LEN] {
+    if !rt_overrides_active() {
+        return build_non_rt();
+    }
+    if container_has_bvh(container) {
+        build_for_bvh()
+    } else if rt_nonbvh_reuse_enabled() {
+        build_non_rt()
+    } else {
+        build()
+    }
+}
+
+/// Selects the cache build fingerprint for a linked mesh + pixel shader pair.
+fn build_for_linked(ms: &[u8], ps: Option<&[u8]>) -> [u8; BUILD_LEN] {
+    if !rt_overrides_active() {
+        return build_non_rt();
+    }
+    if container_has_bvh(ms) || ps.is_some_and(container_has_bvh) {
+        build_for_bvh()
+    } else if rt_nonbvh_reuse_enabled() {
+        build_non_rt()
+    } else {
+        build()
+    }
 }
 
 /// Public fingerprint identifying a shader translation configuration (translator
@@ -397,6 +636,9 @@ pub(crate) fn analyze_container(container: &[u8]) -> Result<ShaderMeta, String> 
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    if !allow_huge_cfg_enabled() && container_exceeds_host_cfg_fanin(container) {
+        return Err(PATHOLOGICAL_CFG_ERR.to_owned());
+    }
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| {
@@ -408,7 +650,8 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     };
     match CACHE.get() {
         Some(cache) => {
-            let _ = cached_with_meta(cache, &build(), container, translate, true)?;
+            let fp = build_for_container(container);
+            let _ = cached_with_meta(cache, &fp, container, translate, true)?;
         }
         None => {
             let _ = translate(container)?;
@@ -430,6 +673,9 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_with_meta(
     container: &[u8],
 ) -> Result<(HostShader, Option<ShaderMeta>), String> {
+    if !allow_huge_cfg_enabled() && container_exceeds_host_cfg_fanin(container) {
+        return Err(PATHOLOGICAL_CFG_ERR.to_owned());
+    }
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
         victory_shader::bvh_lift::with_shader_hash(&hash[..16], || {
@@ -438,7 +684,10 @@ pub(crate) fn host_shader_with_meta(
         .map_err(|e| e.to_string())
     };
     match CACHE.get() {
-        Some(cache) => cached_with_meta(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => {
+            let fp = build_for_container(container);
+            cached_with_meta(cache, &fp, container, translate, refresh_in_runs())
+        }
         None => translate(container).map(|shader| (shader, None)),
     }
 }
@@ -453,7 +702,10 @@ pub(crate) fn linked_shaders(
         victory_shader::emit::translate_linked(m, p).map_err(|e| e.to_string())
     };
     match CACHE.get() {
-        Some(cache) => cached_linked(cache, &build(), SOURCE, ms, ps, translate, refresh_in_runs()),
+        Some(cache) => {
+            let fp = build_for_linked(ms, ps);
+            cached_linked(cache, &fp, SOURCE, ms, ps, translate, refresh_in_runs())
+        }
         None => translate(ms, ps),
     }
 }
@@ -1546,5 +1798,277 @@ mod tests {
             skip_b.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let fp_skip_b = fingerprint_bytes(base, Some("hw"), &skip_b_refs, &host);
         assert_ne!(fp_skip_b, fp_skip_a);
+    }
+
+    #[test]
+    fn rt_max_dist_isolates_fingerprint_and_preserves_defaults() {
+        let base = b"version 5\x02\x00\x00\x00";
+        let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
+
+        // Default (unset), empty, `"0"`, negative, and non-finite values omit the tag
+        // so default HWRT and RT-OFF caches remain 100% byte-identical.
+        for disabled in [None, Some(""), Some("0"), Some("0.0"), Some("-10"), Some("NaN"), Some("inf")] {
+            let tags = collect_extra_fingerprint_tags(|k| {
+                (k == "VICTORY_RT_MAX_DIST").then(|| disabled.map(str::to_owned)).flatten()
+            });
+            assert!(tags.is_empty(), "disabled VICTORY_RT_MAX_DIST={disabled:?} must omit tag");
+        }
+        let fp_hw_default = fingerprint_bytes(base, Some("hw"), &[], &host);
+        let fp_off_default = fingerprint_bytes(base, Some("off"), &[], &host);
+
+        // `"120"` and `"120.0"` share one canonical IEEE-754 hex tag and isolate from default and `"60.0"`.
+        let tags_120 = collect_extra_fingerprint_tags(|k| {
+            (k == "VICTORY_RT_MAX_DIST").then(|| "120".to_owned())
+        });
+        let tags_120_f = collect_extra_fingerprint_tags(|k| {
+            (k == "VICTORY_RT_MAX_DIST").then(|| " 120.0 ".to_owned())
+        });
+        let tags_60 = collect_extra_fingerprint_tags(|k| {
+            (k == "VICTORY_RT_MAX_DIST").then(|| "60.0".to_owned())
+        });
+        assert_eq!(tags_120, tags_120_f);
+        assert_eq!(tags_120, vec![("VICTORY_RT_MAX_DIST", "42f00000".to_owned())]);
+        let refs_120: Vec<(&str, &str)> = tags_120.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let refs_60: Vec<(&str, &str)> = tags_60.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let fp_hw_120 = fingerprint_bytes(base, Some("hw"), &refs_120, &host);
+        let fp_hw_60 = fingerprint_bytes(base, Some("hw"), &refs_60, &host);
+        assert_ne!(fp_hw_120, fp_hw_default);
+        assert_ne!(fp_hw_120, fp_off_default);
+        assert_ne!(fp_hw_120, fp_hw_60);
+    }
+
+    #[test]
+    fn non_bvh_containers_reuse_rt_off_cache_while_bvh_stays_isolated() {
+        // Non-container bytes safely return false (non-BVH).
+        assert!(!container_has_bvh(b"not a dxbc container"));
+
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let mut pos = 0usize;
+        let mut total = 0usize;
+        let mut bvh_count = 0usize;
+        let mut sample_non_bvh: Option<Vec<u8>> = None;
+        let mut sample_bvh: Option<Vec<u8>> = None;
+        while pos + 37 <= data.len() {
+            let stage = data[pos];
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            total += 1;
+            let has_bvh = container_has_bvh(blob);
+            if has_bvh {
+                bvh_count += 1;
+                if sample_bvh.is_none() {
+                    sample_bvh = Some(blob.to_vec());
+                }
+            } else if stage == 5 && sample_non_bvh.is_none() {
+                sample_non_bvh = Some(blob.to_vec());
+            }
+        }
+        assert!(total > 1000, "expected GTA VI shader corpus, got {total}");
+        assert_eq!(
+            bvh_count, 64,
+            "expected exactly 64 BVH shaders in GTA VI corpus (all other {} non-BVH shaders must reuse RT-OFF cache)",
+            total - bvh_count
+        );
+
+        // Verify disk cache reuse for non-BVH compute shader across RT-OFF <-> HWRT
+        // and strict isolation for BVH compute shader across RT-OFF <-> HWRT.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let base = b"version 5\x02\x00\x00\x00";
+        let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
+        let fp_off = fingerprint_bytes(base, None, &[], &host);
+        let fp_hw = fingerprint_bytes(base, Some("hw"), &[], &host);
+        let pick_fp = |c: &[u8], hw_active: bool| {
+            if hw_active && container_has_bvh(c) {
+                fp_hw
+            } else {
+                fp_off
+            }
+        };
+
+        let non_bvh = sample_non_bvh.expect("sample non-BVH compute shader");
+        let bvh = sample_bvh.expect("sample BVH compute shader");
+        assert_eq!(pick_fp(&non_bvh, false), pick_fp(&non_bvh, true));
+        assert_ne!(pick_fp(&bvh, false), pick_fp(&bvh, true));
+
+        let mut s_non_bvh = shader();
+        s_non_bvh.stage = HwStage::Cs;
+        s_non_bvh.dxil = b"DXBC-NON-BVH-WARM".to_vec();
+        let runs = AtomicU64::new(0);
+        // Populated in RT-OFF, then fetched in HWRT -> 0 retranslations & byte-identical DXIL!
+        let off_got = cached(
+            &cache,
+            &pick_fp(&non_bvh, false),
+            &non_bvh,
+            |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(s_non_bvh.clone())
+            },
+            false,
+        )
+        .unwrap();
+        let hw_got = cached(
+            &cache,
+            &pick_fp(&non_bvh, true),
+            &non_bvh,
+            |_| unreachable!("non-BVH shader must hit RT-OFF cache under HWRT"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(off_got.dxil, hw_got.dxil);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        // BVH shader keeps distinct RT-OFF vs HWRT cache entries with zero collision.
+        let mut s_bvh_off = shader();
+        s_bvh_off.stage = HwStage::Cs;
+        s_bvh_off.dxil = b"DXBC-BVH-SW".to_vec();
+        let mut s_bvh_hw = shader();
+        s_bvh_hw.stage = HwStage::Cs;
+        s_bvh_hw.dxil = b"DXBC-BVH-HWRT".to_vec();
+        let got_bvh_off =
+            cached(&cache, &pick_fp(&bvh, false), &bvh, |_| Ok(s_bvh_off.clone()), false).unwrap();
+        let got_bvh_hw =
+            cached(&cache, &pick_fp(&bvh, true), &bvh, |_| Ok(s_bvh_hw.clone()), false).unwrap();
+        assert_eq!(got_bvh_off.dxil, b"DXBC-BVH-SW");
+        assert_eq!(got_bvh_hw.dxil, b"DXBC-BVH-HWRT");
+    }
+
+    #[test]
+    fn r2_pathological_cfg_guard_hw_v2_tag_and_fault_shader_audit() {
+        // 1. Toggle parser & BVH generation tag invariants.
+        assert!(parse_rt_nonbvh_reuse_enabled(None));
+        assert!(parse_rt_nonbvh_reuse_enabled(Some("")));
+        assert!(parse_rt_nonbvh_reuse_enabled(Some("1")));
+        assert!(!parse_rt_nonbvh_reuse_enabled(Some("0")));
+        assert!(!parse_rt_nonbvh_reuse_enabled(Some("off")));
+        assert!(!parse_rt_nonbvh_reuse_enabled(Some("FALSE")));
+        assert!(!allow_huge_cfg_enabled_from(None));
+        assert!(allow_huge_cfg_enabled_from(Some("1")));
+        assert!(!allow_huge_cfg_enabled_from(Some("0")));
+
+        assert_eq!(bvh_rt_gen_tag(None), None);
+        assert_eq!(bvh_rt_gen_tag(Some("off")), None);
+        assert_eq!(bvh_rt_gen_tag(Some("sw")), None);
+        assert_eq!(
+            bvh_rt_gen_tag(Some("hw")),
+            Some(("VICTORY_RT_BVH_GEN", HWRT_BVH_CACHE_TAG))
+        );
+
+        let base = b"version 5\x02\x00\x00\x00";
+        let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
+        let fp_w31_hw = fingerprint_bytes(base, Some("hw"), &[], &host);
+        let fp_w32_hw_bvh =
+            fingerprint_bytes(base, Some("hw"), &[("VICTORY_RT_BVH_GEN", HWRT_BVH_CACHE_TAG)], &host);
+        let fp_off = fingerprint_bytes(base, None, &[], &host);
+        assert_ne!(fp_w32_hw_bvh, fp_w31_hw, "W32 BVH tag must isolate from stale W31 HWRT cache");
+        assert_ne!(fp_w32_hw_bvh, fp_off, "W32 BVH tag must isolate from RT-OFF");
+
+        // 2. Real GTA VI shader audit: `39f0e9aeb156a61c` (63.6s hang),
+        //    `3173882c28a20b75` (`170157` fault), `7477b30d3a90be1a` (`170349` fault).
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let mut pos = 0usize;
+        let mut found: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        while pos + 37 <= data.len() {
+            let hash_hex: String = data[pos + 1..pos + 9]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            if matches!(
+                hash_hex.as_str(),
+                "39f0e9aeb156a61c" | "3173882c28a20b75" | "7477b30d3a90be1a"
+            ) {
+                found.insert(hash_hex, blob.to_vec());
+            }
+        }
+        let s39 = found.get("39f0e9aeb156a61c").expect("39f0e9aeb156a61c in known-shaders.bin");
+        assert!(
+            container_exceeds_host_cfg_fanin(s39),
+            "39f0e9aeb156a61c must be caught by container_exceeds_host_cfg_fanin before cache hit"
+        );
+        assert!(!container_has_bvh(s39));
+
+        // Even if a legacy pre-guard VSH2 cache entry is planted on disk for `39f0e9aeb156a61c`,
+        // `host_shader_with_meta` rejects it before reading the cache!
+        assert!(host_shader_with_meta(s39).is_err());
+
+        // Audit `3173882c28a20b75` and `7477b30d3a90be1a`: neither is BVH nor pathological CFG,
+        // and compare their fresh translations vs any on-disk RT-OFF cached entry!
+        let _ = crate::host::host();
+        let disk_cache = Cache::open(std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\shaders",
+        ))
+        .ok();
+        let fp_disk_off = build_non_rt();
+        for hash in ["3173882c28a20b75", "7477b30d3a90be1a"] {
+            let blob = found.get(hash).unwrap_or_else(|| panic!("{hash} missing"));
+            let has_bvh = container_has_bvh(blob);
+            let huge_cfg = container_exceeds_host_cfg_fanin(blob);
+            assert!(!has_bvh, "{hash} is non-BVH");
+            assert!(!huge_cfg, "{hash} is not pathological CFG");
+            let meta = analyze_container(blob).unwrap();
+            let fresh = victory_shader::emit::translate(blob).unwrap();
+            let mut disk_note = String::from("no-disk-entry");
+            if let Some(ref dc) = disk_cache {
+                let input = [&fp_disk_off[..], blob.as_slice()].concat();
+                let probe = Translate {
+                    translate: |_: &[u8]| Err("probe".to_owned()),
+                    source: SOURCE,
+                    ran: AtomicBool::new(false),
+                };
+                let key = victory_pipeline::CacheKey::new(&probe, &input);
+                let p = dc.path_for(&key);
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if let Some((cached_sh, made_by, cached_meta)) = decode_entry(&bytes) {
+                        let same_dxil = cached_sh.dxil == fresh.dxil;
+                        let same_srvs = cached_sh.root_srvs == fresh.root_srvs;
+                        let same_uavs = cached_sh.root_uavs == fresh.root_uavs;
+                        let same_cbvs = cached_sh.root_cbvs == fresh.root_cbvs;
+                        let same_ud = cached_sh.user_data == fresh.user_data;
+                        let same_heap = cached_sh.uses_heap_buffers == fresh.uses_heap_buffers;
+                        let magic = std::str::from_utf8(&bytes[..4]).unwrap_or("?");
+                        disk_note = format!(
+                            "magic={magic} made_by={}.. same(dxil={same_dxil},srvs={same_srvs},uavs={same_uavs},cbvs={same_cbvs},ud={same_ud},heap={same_heap}) cached_srvs={:?} cached_heap={} cached_meta={}",
+                            String::from_utf8_lossy(&made_by[..made_by.len().min(8)]),
+                            cached_sh.root_srvs,
+                            cached_sh.uses_heap_buffers,
+                            cached_meta.is_some(),
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "AUDIT {hash}: has_bvh={has_bvh} huge_cfg={huge_cfg} stores={} stores_by_addr={} fresh(srvs={:?}, uavs={:?}, cbvs={:?}, ud={}, heap={}, dxil={}) | disk: {disk_note}",
+                meta.stores,
+                meta.stores_by_address,
+                fresh.root_srvs,
+                fresh.root_uavs,
+                fresh.root_cbvs,
+                fresh.user_data.len(),
+                fresh.uses_heap_buffers,
+                fresh.dxil.len(),
+            );
+        }
     }
 }

@@ -379,12 +379,34 @@ impl<W: Work> Lane<W> {
                     }
                     if state.items.is_empty() {
                         if stole_tls_warm {
+                            let cur = crate::list::thin::tls_flush_epoch();
+                            if cur != seen_tls_epoch
+                                || crate::host::emergency_pressure()
+                                || crate::host::recording_concurrency_cap() != usize::MAX
+                            {
+                                self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+                                drop(state);
+                                seen_tls_epoch = cur;
+                                crate::list::thin::flush_steal_tls();
+                                stole_tls_warm = false;
+                                state = self.lock();
+                                continue;
+                            }
+                            let waited = Instant::now();
+                            let (back, out) = self
+                                .work
+                                .wait_timeout(state, Duration::from_secs(2))
+                                .unwrap_or_else(|e| e.into_inner());
+                            STATS[WAIT_EMPTY].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+                            state = back;
                             self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
-                            drop(state);
-                            seen_tls_epoch = crate::list::thin::tls_flush_epoch();
-                            crate::list::thin::flush_steal_tls();
-                            stole_tls_warm = false;
-                            state = self.lock();
+                            if out.timed_out() && state.items.is_empty() {
+                                drop(state);
+                                seen_tls_epoch = crate::list::thin::tls_flush_epoch();
+                                crate::list::thin::flush_steal_tls();
+                                stole_tls_warm = false;
+                                state = self.lock();
+                            }
                             continue;
                         }
                         let waited = Instant::now();
@@ -605,10 +627,10 @@ impl<W: Work> Lane<W> {
             let new_runs = parts.iter().filter(|p| p.runs()).count();
             if parts.len() == 1 && !parts[0].folded() && parts[0].ask().is_none() {
                 let what = parts.pop().unwrap();
-                let mut state = self.lock();
-                state.runs = state.runs - old_runs + new_runs;
-                floor = state.floor(queue);
-                drop(state);
+                if new_runs != old_runs {
+                    let mut state = self.lock();
+                    state.runs = state.runs - old_runs + new_runs;
+                }
                 entry = Entry { number, queue, what, mark };
             } else {
                 let notify = {
@@ -828,6 +850,57 @@ impl<W: Work> Lane<W> {
     }
 }
 
+/// Whether idle-card early-flush is enabled (`VICTORY_IDLE_FLUSH`, default ON
+/// unless `"0"`): when the GPU has zero flights in the air (`started <= finished`),
+/// caps join batch size so the first ready submission kicks GPU execution
+/// immediately instead of leaving the card idle behind mega-batch preparation.
+fn idle_flush_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_FLUSH").is_none_or(|v| v != "0"))
+}
+
+/// Join caps used only while the GPU has zero flights in flight:
+/// `(VICTORY_IDLE_FLUSH_PARTS, VICTORY_IDLE_FLUSH_LISTS)`, defaulting to `(2, 8)`.
+fn idle_flush_caps() -> (usize, usize) {
+    static CAPS: OnceLock<(usize, usize)> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let parts = number("VICTORY_IDLE_FLUSH_PARTS").unwrap_or(2).max(1);
+        let lists = number("VICTORY_IDLE_FLUSH_LISTS").unwrap_or(8).max(1);
+        (parts, lists)
+    })
+}
+
+/// Pure join cap selector: tightens `(most, most_lists)` when the GPU is idle
+/// (`in_flight == 0`) and `idle_flush` is enabled, otherwise returns full caps.
+#[inline]
+fn effective_join_caps(
+    most: usize,
+    most_lists: usize,
+    in_flight: u64,
+    idle_flush: bool,
+    idle_parts: usize,
+    idle_lists: usize,
+) -> (usize, usize) {
+    if most < 2 || !idle_flush || in_flight > 0 {
+        (most, most_lists)
+    } else {
+        (most.min(idle_parts.max(1)), most_lists.min(idle_lists.max(1)))
+    }
+}
+
+/// Current join limits for [`Job::can_take_along`] / [`Job::take_along`].
+#[inline]
+fn job_join_caps() -> (usize, usize) {
+    let (most, most_lists) = crate::host::joins();
+    if most < 2 || !idle_flush_on() {
+        return (most, most_lists);
+    }
+    let (started, finished) = crate::host::submissions();
+    let in_flight = started.saturating_sub(finished);
+    let (idle_parts, idle_lists) = idle_flush_caps();
+    effective_join_caps(most, most_lists, in_flight, true, idle_parts, idle_lists)
+}
+
 /// Whether cross-queue `take_along` joining is enabled (`VICTORY_CROSS_QUEUE_JOIN=1`,
 /// default OFF; also disabled when `VICTORY_MEGA_FLIGHT=0`).
 fn cross_queue_join() -> bool {
@@ -973,11 +1046,13 @@ impl Work for Job {
     }
 
     fn can_take_along(&self) -> bool {
-        let (most, most_lists) = crate::host::joins();
+        let (most, most_lists) = job_join_caps();
         most >= 2
             && match self {
-                Job::Run(_, _, order) => order.len() < most_lists,
-                Job::Joined(_, _, order, parts, _) => 1 + parts.len() < most && order.len() < most_lists,
+                Job::Run(_, _, order) => order.is_empty() || order.len() < most_lists,
+                Job::Joined(_, _, order, parts, _) => {
+                    order.is_empty() || (1 + parts.len() < most && order.len() < most_lists)
+                }
                 _ => false,
             }
     }
@@ -991,7 +1066,7 @@ impl Work for Job {
     }
 
     fn take_along(&mut self, next: Job, scratch: &mut crate::host::JoinScratch) -> Result<bool, Job> {
-        let (most, most_lists) = crate::host::joins();
+        let (most, most_lists) = job_join_caps();
         if most < 2 {
             return Err(next);
         }
@@ -1018,7 +1093,7 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
-                if count >= most || lists.1.len() + order.len() > most_lists {
+                if !lists.1.is_empty() && (count >= most || lists.1.len() + order.len() > most_lists) {
                     return Err(next);
                 }
                 let ok = if order.is_empty() {
@@ -1894,5 +1969,85 @@ mod tests {
         assert!(!ran_now, "push_behind must queue behind an in-flight cross-queue joined queue");
         assert_eq!(lane.lock().items.len(), 1);
         lane.lock().clear_running();
+    }
+
+    #[test]
+    fn idle_flush_tightens_join_caps_only_when_gpu_idle() {
+        // GPU idle (0 in flight) with idle_flush enabled: tightens to (2, 8).
+        assert_eq!(effective_join_caps(8, 96, 0, true, 2, 8), (2, 8));
+        // GPU busy (>=1 in flight): preserves full mega-flight caps.
+        assert_eq!(effective_join_caps(8, 96, 1, true, 2, 8), (8, 96));
+        assert_eq!(effective_join_caps(8, 96, 4, true, 2, 8), (8, 96));
+        // Feature disabled (`VICTORY_IDLE_FLUSH=0`): preserves full caps even when idle.
+        assert_eq!(effective_join_caps(8, 96, 0, false, 2, 8), (8, 96));
+        // Joining disabled (`VICTORY_JOIN_PARTS=1`): stays disabled.
+        assert_eq!(effective_join_caps(1, 96, 0, true, 2, 8), (1, 96));
+        // Never raises caps above user-configured `most` / `most_lists`.
+        assert_eq!(effective_join_caps(2, 4, 0, true, 4, 8), (2, 4));
+    }
+
+    #[test]
+    fn single_part_folded_unfold_preserves_runs_and_queue_floor() {
+        enum FoldJob {
+            Folded(&'static str, Log),
+            Run(&'static str, Log),
+            Wait(usize, u64),
+        }
+        impl Work for FoldJob {
+            type Ask = (usize, u64);
+            type StealTarget = ();
+            type JoinScratch = ();
+            fn ask(&self) -> Option<(usize, u64)> {
+                match self {
+                    &FoldJob::Wait(f, v) => Some((f, v)),
+                    _ => None,
+                }
+            }
+            fn met(ask: &(usize, u64)) -> bool {
+                crate::fence::completed(ask.0 as This) >= ask.1
+            }
+            fn met_fast(&self) -> Option<bool> {
+                match self {
+                    &FoldJob::Wait(f, v) => Some(crate::fence::completed(f as This) >= v),
+                    _ => Some(true),
+                }
+            }
+            fn shows(&self) -> bool { false }
+            fn runs(&self) -> bool { matches!(self, FoldJob::Folded(..) | FoldJob::Run(..)) }
+            fn folded(&self) -> bool { matches!(self, FoldJob::Folded(..)) }
+            fn unfold(self) -> Vec<Self> {
+                match self {
+                    FoldJob::Folded(name, log) => vec![FoldJob::Run(name, log)],
+                    other => vec![other],
+                }
+            }
+            fn go(self, _: bool) {
+                if let FoldJob::Run(name, log) = self {
+                    log.lock().unwrap().push(name.into());
+                }
+            }
+            fn mark_now() -> u64 { NOW.get() }
+            fn mark_later() -> u64 { LATER.get() }
+            fn marked(&mut self, mark: u64) {
+                if let FoldJob::Run(name, _) = self {
+                    MARKS.with(|m| m.borrow_mut().push(((*name).into(), mark)));
+                }
+            }
+        }
+
+        let lane: Lane<FoldJob> = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        crate::fence::set(f as This, 1);
+        LATER.set(77);
+        NOW.set(10);
+        MARKS.take();
+        lane.push(1, [FoldJob::Wait(f, 1), FoldJob::Folded("folded-one", log.clone())]);
+        let limit = lane.lock().next;
+        lane.look(limit);
+        assert_eq!(*log.lock().unwrap(), ["folded-one"]);
+        assert_eq!(MARKS.take(), [("folded-one".to_string(), 77)]);
+        let st = lane.lock();
+        assert_eq!((st.runs, st.items.len()), (0, 0));
     }
 }

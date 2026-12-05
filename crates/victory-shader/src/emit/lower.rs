@@ -14477,11 +14477,28 @@ impl<'a> Lower<'a> {
         let origin_f = [self.as_float(ox_i), self.as_float(oy_i), self.as_float(oz_i)];
         let dir_f = [self.as_float(dx_i), self.as_float(dy_i), self.as_float(dz_i)];
 
+        // Optional `VICTORY_RT_MAX_DIST` traversal distance cap (`fmin(t_max, max_dist)`).
+        // Applied before `tmax_gt_tmin` so rays with `t_min >= max_dist` cleanly skip
+        // `TraceRayInline(179)` (avoiding DXR UB), while original `t_max_i` remains the miss
+        // fallback for `CommittedField::RayT`.
+        let t_max_trace_f = if let Some(max_dist) = crate::bvh_lift::rt_max_dist() {
+            let cap_f = self.s.m.f32(max_dist.to_bits());
+            let f32t = self.s.t.f32;
+            self.s
+                .op(pre_blk, "binary.f32", Attr::ReadNone, f32t, 36, &[t_max_f, cap_f])
+        } else {
+            t_max_f
+        };
+
         // Always skip procedural AABBs in hardware traversal (we never commit procedural
         // candidates, so hardware skipping them avoids 256-iter `Proceed()` stalls on RX 6800).
-        let dyn_flags = self.s.m.i32(
-            region.ray.dynamic_ray_flags | super::shader::ray_flags::SKIP_PROCEDURAL_PRIMITIVES,
-        );
+        // For proven visibility-only regions, also enforce `ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x04`).
+        let mut raw_dyn_flags =
+            region.ray.dynamic_ray_flags | super::shader::ray_flags::SKIP_PROCEDURAL_PRIMITIVES;
+        if region.visibility_only {
+            raw_dyn_flags |= super::shader::ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
+        let dyn_flags = self.s.m.i32(raw_dyn_flags);
         let inst_mask = match region.ray.instance_mask {
             crate::bvh_lift::MaskSpec::Const(m) => self.s.m.i32(m),
             crate::bvh_lift::MaskSpec::Value(v) => {
@@ -14516,7 +14533,7 @@ impl<'a> Lower<'a> {
 
         let fzero = self.s.m.f32(0.0f32.to_bits());
         let tmin_ge_0 = self.s.m.cmp(pre_blk, pred::OGE, t_min_f, fzero);
-        let tmax_gt_tmin = self.s.m.cmp(pre_blk, pred::OGT, t_max_f, t_min_f);
+        let tmax_gt_tmin = self.s.m.cmp(pre_blk, pred::OGT, t_max_trace_f, t_min_f);
         let range_ok = self.s.m.bin(pre_blk, Bin::And, tmin_ge_0, tmax_gt_tmin);
         should_trace = self.s.m.bin(pre_blk, Bin::And, should_trace, range_ok);
 
@@ -14542,7 +14559,7 @@ impl<'a> Lower<'a> {
             origin_f,
             t_min_f,
             dir_f,
-            t_max_f,
+            t_max_trace_f,
         );
         self.s.m.terminate(trace_blk, Term::Br(proceed_blk));
 
@@ -14662,115 +14679,174 @@ impl<'a> Lower<'a> {
         // (and `t252` triangle vertex fetch) behind `status == COMMITTED_TRIANGLE_HIT`:
         // DXR 1.1 defines calling hit-only getters on miss as UB, and AMD RDNA2 GPURT faults
         // (`DXGI_ERROR_DEVICE_HUNG`) if CommittedObjectToWorld/Instance* dereference a null hit!
+        // For visibility-only regions (zero hit-only getters needed), branch directly to `merge_blk`.
         let status = self.s.ray_query_committed_status(done_blk, rq);
         let k_hit = self
             .s
             .m
             .i32(super::shader::ray_query_status::COMMITTED_TRIANGLE_HIT);
-        let is_hit = self.s.m.cmp(done_blk, pred::EQ, status, k_hit);
-        let hit_blk = self.s.m.new_block();
-        self.s
-            .m
-            .terminate(done_blk, Term::CondBr(is_hit, hit_blk, merge_blk));
-
-        // hit_blk: only executed when CommittedStatus == COMMITTED_TRIANGLE_HIT.
-        self.cur = hit_blk;
-        let ray_t = if need_ray_t {
-            let rt_f = self.s.ray_query_committed_ray_t(hit_blk, rq);
-            self.as_int(rt_f)
-        } else {
-            t_max_i
-        };
-        let bary_u = if need_bary_u {
-            let bu_f = self.s.ray_query_committed_triangle_barycentric(hit_blk, rq, 0);
-            self.as_int(bu_f)
-        } else {
-            zero
-        };
-        let bary_v = if need_bary_v {
-            let bv_f = self.s.ray_query_committed_triangle_barycentric(hit_blk, rq, 1);
-            self.as_int(bv_f)
-        } else {
-            zero
-        };
         let k_fe = self.s.m.i32(0xFE);
         let k_ff = self.s.m.i32(0xFF);
-        let (front_face_byte, front_face_bool) = if need_ff_byte || need_ff_bool {
-            let ff_b = self.s.ray_query_committed_triangle_front_face(hit_blk, rq);
-            let byte = if need_ff_byte {
-                self.s.m.select(hit_blk, ff_b, k_fe, k_ff)
-            } else {
-                k_ff
-            };
-            let flag = if need_ff_bool {
-                self.s.m.cast(hit_blk, Cast::ZExt, ff_b, i32t)
-            } else {
-                zero
-            };
-            (byte, flag)
-        } else {
-            (k_ff, zero)
-        };
-        let inst_idx = if need_inst_idx {
-            self.s.ray_query_committed_instance_index(hit_blk, rq)
-        } else {
-            zero
-        };
-        let inst_id = if need_inst_id {
-            self.s.ray_query_committed_instance_id(hit_blk, rq)
-        } else {
-            zero
-        };
-        let geom_idx = if need_geom_idx {
-            self.s.ray_query_committed_geometry_index(hit_blk, rq)
-        } else {
-            zero
-        };
-        let prim_idx = if need_prim_idx {
-            self.s.ray_query_committed_primitive_index(hit_blk, rq)
-        } else {
-            zero
-        };
-        let contrib = if need_contrib {
-            self.s.ray_query_committed_instance_contribution(hit_blk, rq)
-        } else {
-            zero
-        };
-        let mut o2w = [[zero; 4]; 3];
-        let mut w2o = [[zero; 4]; 3];
-        for r in 0..3u32 {
-            for col in 0..4u8 {
-                if need_o2w[r as usize][col as usize] {
-                    let m = self.s.ray_query_committed_object_to_world_3x4(hit_blk, rq, r, col);
-                    o2w[r as usize][col as usize] = self.as_int(m);
-                }
-                if need_w2o[r as usize][col as usize] {
-                    let w = self.s.ray_query_committed_world_to_object_3x4(hit_blk, rq, r, col);
-                    w2o[r as usize][col as usize] = self.as_int(w);
-                }
-            }
-        }
-        let tri_verts_done = if region.needs_geom_table {
-            Some(self.emit_rt_geom_triangle_vertices(inst_idx, geom_idx, prim_idx))
-        } else {
-            None
-        };
-        let hit_end = self.cur;
-        self.s.m.terminate(hit_end, Term::Br(merge_blk));
+        let one_f_bits = self.s.m.i32(1.0f32.to_bits());
+        let any_hit_field_needed = need_ray_t
+            || need_bary_u
+            || need_bary_v
+            || need_ff_byte
+            || need_ff_bool
+            || need_inst_idx
+            || need_inst_id
+            || need_geom_idx
+            || need_prim_idx
+            || need_contrib
+            || region.needs_geom_table
+            || need_o2w.iter().flatten().any(|&b| b)
+            || need_w2o.iter().flatten().any(|&b| b);
 
-        // merge_blk: merge hit results (`hit_end`) vs miss (`done_blk`) vs null-RTAS (`pre_blk`).
+        let (hit_end_opt, ray_t, bary_u, bary_v, front_face_byte, front_face_bool, inst_idx, inst_id, geom_idx, prim_idx, contrib, o2w, w2o, tri_verts_done) =
+            if any_hit_field_needed {
+                let is_hit = self.s.m.cmp(done_blk, pred::EQ, status, k_hit);
+                let hit_blk = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(done_blk, Term::CondBr(is_hit, hit_blk, merge_blk));
+
+                // hit_blk: only executed when CommittedStatus == COMMITTED_TRIANGLE_HIT.
+                self.cur = hit_blk;
+                let ray_t = if need_ray_t {
+                    let rt_f = self.s.ray_query_committed_ray_t(hit_blk, rq);
+                    self.as_int(rt_f)
+                } else {
+                    t_max_i
+                };
+                let bary_u = if need_bary_u {
+                    let bu_f = self.s.ray_query_committed_triangle_barycentric(hit_blk, rq, 0);
+                    self.as_int(bu_f)
+                } else {
+                    zero
+                };
+                let bary_v = if need_bary_v {
+                    let bv_f = self.s.ray_query_committed_triangle_barycentric(hit_blk, rq, 1);
+                    self.as_int(bv_f)
+                } else {
+                    zero
+                };
+                let (front_face_byte, front_face_bool) = if need_ff_byte || need_ff_bool {
+                    let ff_b = self.s.ray_query_committed_triangle_front_face(hit_blk, rq);
+                    let byte = if need_ff_byte {
+                        self.s.m.select(hit_blk, ff_b, k_fe, k_ff)
+                    } else {
+                        k_ff
+                    };
+                    let flag = if need_ff_bool {
+                        self.s.m.cast(hit_blk, Cast::ZExt, ff_b, i32t)
+                    } else {
+                        zero
+                    };
+                    (byte, flag)
+                } else {
+                    (k_ff, zero)
+                };
+                let inst_idx = if need_inst_idx {
+                    self.s.ray_query_committed_instance_index(hit_blk, rq)
+                } else {
+                    zero
+                };
+                let inst_id = if need_inst_id {
+                    self.s.ray_query_committed_instance_id(hit_blk, rq)
+                } else {
+                    zero
+                };
+                let geom_idx = if need_geom_idx {
+                    self.s.ray_query_committed_geometry_index(hit_blk, rq)
+                } else {
+                    zero
+                };
+                let prim_idx = if need_prim_idx {
+                    self.s.ray_query_committed_primitive_index(hit_blk, rq)
+                } else {
+                    zero
+                };
+                let contrib = if need_contrib {
+                    self.s.ray_query_committed_instance_contribution(hit_blk, rq)
+                } else {
+                    zero
+                };
+                let mut o2w = [[zero; 4]; 3];
+                let mut w2o = [[zero; 4]; 3];
+                for r in 0..3u32 {
+                    for col in 0..4u8 {
+                        if need_o2w[r as usize][col as usize] {
+                            let m = self.s.ray_query_committed_object_to_world_3x4(hit_blk, rq, r, col);
+                            o2w[r as usize][col as usize] = self.as_int(m);
+                        }
+                        if need_w2o[r as usize][col as usize] {
+                            let w = self.s.ray_query_committed_world_to_object_3x4(hit_blk, rq, r, col);
+                            w2o[r as usize][col as usize] = self.as_int(w);
+                        }
+                    }
+                }
+                let tri_verts_done = if region.needs_geom_table {
+                    Some(self.emit_rt_geom_triangle_vertices(inst_idx, geom_idx, prim_idx))
+                } else {
+                    None
+                };
+                let hit_end = self.cur;
+                self.s.m.terminate(hit_end, Term::Br(merge_blk));
+                (
+                    Some(hit_end),
+                    ray_t,
+                    bary_u,
+                    bary_v,
+                    front_face_byte,
+                    front_face_bool,
+                    inst_idx,
+                    inst_id,
+                    geom_idx,
+                    prim_idx,
+                    contrib,
+                    o2w,
+                    w2o,
+                    tri_verts_done,
+                )
+            } else {
+                self.s.m.terminate(done_blk, Term::Br(merge_blk));
+                (
+                    None,
+                    t_max_i,
+                    zero,
+                    zero,
+                    k_ff,
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                    [[zero; 4]; 3],
+                    [[zero; 4]; 3],
+                    None,
+                )
+            };
+
+        // merge_blk: merge hit results (`hit_end`, if emitted) vs miss (`done_blk`) vs null-RTAS (`pre_blk`).
         self.cur = merge_blk;
         let status_phi = self.s.m.phi(merge_blk, i32t);
-        self.s.m.set_phi(
-            status_phi,
-            vec![(status, hit_end), (status, done_blk), (zero, pre_blk)],
-        );
+        if let Some(hit_end) = hit_end_opt {
+            self.s.m.set_phi(
+                status_phi,
+                vec![(status, hit_end), (status, done_blk), (zero, pre_blk)],
+            );
+        } else {
+            self.s
+                .m
+                .set_phi(status_phi, vec![(status, done_blk), (zero, pre_blk)]);
+        }
         let merge_v = |l: &mut Self, hv: V, miss: V| -> V {
+            let hit_end = hit_end_opt.expect("hit_blk emitted whenever a hit field is needed");
             let p = l.s.m.phi(merge_blk, i32t);
             l.s.m.set_phi(p, vec![(hv, hit_end), (miss, done_blk), (miss, pre_blk)]);
             p
         };
-        let one_f_bits = self.s.m.i32(1.0f32.to_bits());
         let mut m_o2w = [[zero; 4]; 3];
         let mut m_w2o = [[zero; 4]; 3];
         for r in 0..3 {

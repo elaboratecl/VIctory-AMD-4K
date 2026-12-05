@@ -1,8 +1,8 @@
 {
-  "wave": 31,
+  "wave": 32,
   "channel": "main",
   "date": "2026-12-05",
   "runtime_exe": "victory.exe",
   "launcher_exe": "VIctory Launcher.cmd",
-  "notes": "Wave 31: 64/64 GTA VI RT shaders lifted to DXIL 1.6 RayQuery with 0 SLOT_MEMORY refs; live RX 6800 DXR 1.1 HWRT stable across consecutive 160s runs (ERROR=0, 0 DEVICE_HUNG, 0 PageFault, 0 subheap OOM, live 824-846 BLAS + 5 TLAS + two-stage compaction in GPU-only DxrSubHeap); 39f0e9aeb156a61c amdxc64 hang killed (3.98 ms guard); Retail DRED (at_op_K + PageFault Existing/RecentFreed + named lists); Port-1 Op-2 Pool-4 exclusion + bounded hot-slab promotion (-2.05 to -2.18 GiB shared_mb, pieces compared 1-2); Pool-2 release census; Slice 4 SoA AVX2 descriptor flush & StageTableUnion handoff (-15.4 ms VICTORY_THIN); opt-in VICTORY_NATIVE_CBV_256=1 (6 ring sites + 2 AllocRing thunks) & VICTORY_RT_TIER=0"
+  "notes": "Wave 32: Async Compute Q[3] HWRT BLAS/compaction overlap (async_q3_submits=1.0/f, 0 D3D12 errors); non-BVH shader RT-OFF cache reuse killing 486-PSO HWRT compile storm (MADE=0 in steady HWRT, amdxc64 16% -> 4.5%, HWRT real FPS +22-31% to 18.7-19.9 fps, p99 346 -> 91.5 ms, s100 47 -> 3); pre-cache 39f0e9aeb156a61c CFG fan-in guard; visibility-only ACCEPT_FIRST_HIT_AND_END_SEARCH (0x205) + opt-in VICTORY_RT_MAX_DIST; 4-way PLRU compact key-dir MRUs (placed_mru 70.7% -> 75.2%, VICTORY_THIN 155.7 ms) + VICTORY_IDLE_FLUSH=1 + watch.rs minimal JOURNAL locks; anti-thrash OP2_HOT_SLABS LRU (96 cap, 30s/15s, shared_mb 1.82-2.18 GiB); opt-in VICTORY_POOL2_ALIAS=1 live-verified (80 aliased textures, 3688 aliasing barriers, 0 errors)"
 }

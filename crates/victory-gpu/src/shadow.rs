@@ -520,6 +520,33 @@ fn record_op2_direct_refresh(
     count == OP2_HOT_REFRESH_FRAMES
 }
 
+/// Evaluates whether a `CardCpu::Direct` Pool-4 `LOOSE` window should promote to
+/// Port 1 on this CPU refresh. If the `OP2_HOT_SLABS` table is temporarily full
+/// of `< 15 s`-active slabs (`admit()` returns `false`), resets `frames_cell` to
+/// `0` so the window backs off and cleanly re-evaluates after another
+/// [`OP2_HOT_REFRESH_FRAMES`] distinct refresh frames instead of getting stuck.
+#[inline]
+fn try_promote_op2_direct(
+    moment_cell: &AtomicU64,
+    frames_cell: &std::sync::atomic::AtomicU32,
+    demote_cell: &std::sync::atomic::AtomicBool,
+    now_moment: u64,
+    admit: impl FnOnce() -> bool,
+) -> bool {
+    if demote_cell.load(Ordering::Relaxed)
+        || !record_op2_direct_refresh(moment_cell, frames_cell, now_moment)
+    {
+        return false;
+    }
+    if admit() {
+        demote_cell.store(true, Ordering::Release);
+        true
+    } else {
+        frames_cell.store(0, Ordering::Relaxed);
+        false
+    }
+}
+
 /// Whether `VICTORY_SEND_OWN` is active (default on): submissions copy dirty
 /// ranges into a transient upload buffer via `shadow.card_data()`, so a card
 /// copy's CPU side does not need to occupy WDDM `NON_LOCAL` Shared GPU memory.
@@ -4360,6 +4387,7 @@ pub(crate) fn let_go_idle() {
     }
     let mut to_unpin: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
         Default::default();
+    let mut hot_inplace_spans: Vec<(u64, u64)> = Vec::new();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -4386,6 +4414,13 @@ pub(crate) fn let_go_idle() {
                 // retire from `LOOSE` immediately so the next draw opens it in place.
                 gone_keys.push(key);
                 continue;
+            }
+            if s.place.is_some()
+                && s.start >= (1u64 << 32)
+                && s.start < (0x9u64 << 32)
+                && !crate::host::long_ago(s.used.load(Ordering::Relaxed), 5_000, 150)
+            {
+                hot_inplace_spans.push((s.start, s.len));
             }
             if Arc::strong_count(s) != 1 {
                 continue;
@@ -4465,7 +4500,13 @@ pub(crate) fn let_go_idle() {
                 if unmapped_now {
                     // Immediately evict unmapped in-place shadows (0 idle wait).
                     gone_keys.push(key);
-                } else if crate::host::long_ago(used, inplace_idle_ms, IDLE_FRAMES) {
+                } else if crate::host::long_ago(used, inplace_idle_ms, IDLE_FRAMES)
+                    || (s.start >= (1u64 << 32)
+                        && s.start < (0x9u64 << 32)
+                        && s.pending_count.load(Ordering::Acquire) == 0
+                        && crate::host::long_ago(used, 15_000, IDLE_FRAMES)
+                        && !crate::port::is_op2_hot_span(s.start, s.len))
+                {
                     eligible_inplace.push((used, key));
                 }
             } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
@@ -4502,6 +4543,9 @@ pub(crate) fn let_go_idle() {
         }
         gone_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
+    for (start, len) in hot_inplace_spans {
+        crate::port::touch_op2_hot_span(start, len);
+    }
     if !to_unpin.is_empty() {
         let unpinned = crate::descriptor::unpin_host_resources(&to_unpin);
         if unpinned > 0 {
@@ -6481,18 +6525,17 @@ impl Shadow {
                 }
             }
             if self.window
-                && !self.demote_to_port1.load(Ordering::Relaxed)
                 && self.start >= (1u64 << 32)
                 && self.start < (0x9u64 << 32)
                 && crate::port::no_op2()
-                && record_op2_direct_refresh(
+            {
+                try_promote_op2_direct(
                     &self.direct_refresh_moment,
                     &self.direct_refresh_frames,
+                    &self.demote_to_port1,
                     crate::host::moment(),
-                )
-                && crate::port::note_op2_hot(self.start, self.len)
-            {
-                self.demote_to_port1.store(true, Ordering::Release);
+                    || crate::port::note_op2_hot(self.start, self.len),
+                );
             }
             self.card_changed(from - start, to - start);
             return to - from;
@@ -9900,6 +9943,60 @@ mod window_tests {
         assert!(super::record_op2_direct_refresh(&m, &f, super::OP2_HOT_REFRESH_FRAMES as u64));
         assert!(!super::record_op2_direct_refresh(&m, &f, super::OP2_HOT_REFRESH_FRAMES as u64));
         assert!(!super::record_op2_direct_refresh(&m, &f, super::OP2_HOT_REFRESH_FRAMES as u64 + 1));
+    }
+
+    #[test]
+    fn op2_hot_direct_promotion_retries_cleanly_after_temporary_saturation_or_eviction() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+        let m = AtomicU64::new(0);
+        let f = AtomicU32::new(0);
+        let demote = AtomicBool::new(false);
+        let mut admit_calls = 0u32;
+
+        // First 6 distinct frames: table temporarily full of <3s active slabs -> admit() returns false.
+        for frame in 1..=super::OP2_HOT_REFRESH_FRAMES as u64 {
+            assert!(!super::try_promote_op2_direct(&m, &f, &demote, frame, || {
+                admit_calls += 1;
+                false
+            }));
+        }
+        assert_eq!(admit_calls, 1);
+        assert!(!demote.load(Ordering::Acquire));
+        assert_eq!(f.load(Ordering::Relaxed), 0, "counter resets instead of getting stuck at 6");
+
+        // Next 5 frames back off without calling admit(); frame 12 re-evaluates and succeeds.
+        for frame in (super::OP2_HOT_REFRESH_FRAMES as u64 + 1)..(super::OP2_HOT_REFRESH_FRAMES as u64 * 2) {
+            assert!(!super::try_promote_op2_direct(&m, &f, &demote, frame, || {
+                admit_calls += 1;
+                true
+            }));
+        }
+        assert_eq!(admit_calls, 1);
+        assert!(super::try_promote_op2_direct(
+            &m,
+            &f,
+            &demote,
+            super::OP2_HOT_REFRESH_FRAMES as u64 * 2,
+            || {
+                admit_calls += 1;
+                true
+            }
+        ));
+        assert_eq!(admit_calls, 2);
+        assert!(demote.load(Ordering::Acquire));
+
+        // Once demote_to_port1 is set, further copies are a fast no-op until let_go_idle retires it.
+        assert!(!super::try_promote_op2_direct(
+            &m,
+            &f,
+            &demote,
+            super::OP2_HOT_REFRESH_FRAMES as u64 * 2 + 1,
+            || {
+                admit_calls += 1;
+                true
+            }
+        ));
+        assert_eq!(admit_calls, 2);
     }
 }
 
