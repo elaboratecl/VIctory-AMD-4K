@@ -943,6 +943,16 @@ fn bind_cache_on() -> bool {
     *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
 }
 
+/// Experimental early-return in `State::bind` skipping `State::tables` when
+/// only `BIND_DIRTY_CONSTS` (or nothing) changed (`VICTORY_BIND_DIRTY_FAST=1`,
+/// default OFF: GTA VI mutates Zone-2 descriptors & skinned bone CBVs in-place
+/// between back-to-back draws sharing a PSO).
+#[inline]
+fn bind_dirty_fast_on() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| std::env::var("VICTORY_BIND_DIRTY_FAST").is_ok_and(|v| v == "1"))
+}
+
 #[inline]
 fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
     a.len() == b.len()
@@ -3707,6 +3717,7 @@ impl State {
             && self.last_bind_p == p_ptr
             && self.last_bind_compute == compute
             && bind_cache_on()
+            && bind_dirty_fast_on()
         {
             if list.take_plane_clobbered() {
                 self.restore_after_plane_pass(list);
@@ -3850,7 +3861,7 @@ impl State {
         // barriers join with RTV/DSV `ensure_state` barriers before execution.
         let l = list.list.raw();
         // Textures picked by index, before anything asks for them.
-        if !compute {
+        {
             let _p2_et = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_EARLY_TEX);
             self.early_textures(list, p, compute);
         }
