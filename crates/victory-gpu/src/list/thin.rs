@@ -1724,11 +1724,27 @@ pub(super) const BG_NEED_SYNCED: u64 = 2;
 /// (global barrier, unknown group type, null/unresolved `pResource`, invalid
 /// buffer slice, or inline key overflow). Disables disjoint-UAV elision.
 pub(super) const BG_RES_OPAQUE: u64 = 4;
+/// One or more Pool-2 aliased `UNDEFINED` acquire texture barriers were
+/// preserved and appended after `buf_va` in the `BARRIER_GROUPS` stream.
+pub(super) const BG_HAS_POOL2_ACQUIRE: u64 = 8;
 
 /// Inline capacity for capture-time resolved host texture pointers and title
 /// buffer VA intervals serialized per `+0x490` call.
 pub(super) const MAX_BG_TEX: usize = 8;
 pub(super) const MAX_BG_BUF: usize = 8;
+/// Inline capacity for preserved Pool-2 aliased `UNDEFINED` acquire barriers
+/// serialized per `+0x490` call when `VICTORY_POOL2_ALIAS=1`.
+pub(super) const MAX_BG_POOL2: usize = 16;
+
+/// One preserved Pool-2 aliased texture acquire barrier (`LayoutBefore == UNDEFINED`
+/// or `SyncBefore == NONE && AccessBefore == NO_ACCESS`) captured from `+0x490`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Pool2AcquireEntry {
+    /// Title `ID3D12Resource*` (`This`) — resolved to `Arc<HostTexture>` on translate.
+    pub(crate) resource: usize,
+    /// Target legacy `D3D12_RESOURCE_STATES` derived from `LayoutAfter`/`AccessAfter`.
+    pub(crate) after_state: u32,
+}
 
 /// Homogeneous split-group buckets inside a `+0x490` `Barrier` call so
 /// exclusive writes (`RT` / `COPY_DEST` / `DSW` / `RESOLVE_DEST`) never poison
@@ -1758,6 +1774,8 @@ pub(crate) struct BarrierSummary {
     pub(super) tex_len: u8,
     pub(super) buf_va: [(u64, u64); MAX_BG_BUF],
     pub(super) buf_len: u8,
+    pub(super) pool2_acquires: [Pool2AcquireEntry; MAX_BG_POOL2],
+    pub(super) pool2_len: u8,
 }
 
 impl BarrierSummary {
@@ -1782,6 +1800,10 @@ impl BarrierSummary {
 
     pub(super) fn buf_slice(&self) -> &[(u64, u64)] {
         &self.buf_va[..(self.buf_len as usize).min(MAX_BG_BUF)]
+    }
+
+    pub(super) fn pool2_slice(&self) -> &[Pool2AcquireEntry] {
+        &self.pool2_acquires[..(self.pool2_len as usize).min(MAX_BG_POOL2)]
     }
 
     pub(super) fn bucket_mask(&self) -> u8 {
@@ -1810,9 +1832,21 @@ pub(super) fn classify_barrier_groups_with(
     groups: *const u8,
     resolve_keys: bool,
 ) -> BarrierSummary {
+    classify_barrier_groups_full(count, groups, resolve_keys, crate::resource::pool2_alias_enabled())
+}
+
+pub(super) fn classify_barrier_groups_full(
+    count: u32,
+    groups: *const u8,
+    resolve_keys: bool,
+    pool2_alias: bool,
+) -> BarrierSummary {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
+    const _: () = assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, LayoutBefore) == 16);
+    const _: () = assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, LayoutAfter) == 20);
     const _: () = assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, pResource) == 24);
+    const _: () = assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, Flags) == 56);
     const _: () = assert!(std::mem::offset_of!(D3D12_BUFFER_BARRIER, pResource) == 16);
     const _: () = assert!(std::mem::offset_of!(D3D12_BUFFER_BARRIER, Offset) == 24);
     const _: () = assert!(std::mem::offset_of!(D3D12_BUFFER_BARRIER, Size) == 32);
@@ -1831,6 +1865,7 @@ pub(super) fn classify_barrier_groups_with(
     const ACCESS_EXCL_WRITE: u32 = ACCESS_RT | ACCESS_DSW | ACCESS_COPY_DEST | ACCESS_RES_DEST;
     const ACCESS_INDIRECT: u32 = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
     const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    const LAYOUT_UNDEFINED: u32 = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
     const SYNC_SHADING_OR_ALL: u32 = (D3D12_BARRIER_SYNC_ALL.0
         | D3D12_BARRIER_SYNC_DRAW.0
         | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
@@ -1887,7 +1922,31 @@ pub(super) fn classify_barrier_groups_with(
     let mut tex_len = 0usize;
     let mut buf_va = [(0u64, 0u64); MAX_BG_BUF];
     let mut buf_len = 0usize;
+    let mut pool2_acquires = [Pool2AcquireEntry::default(); MAX_BG_POOL2];
+    let mut pool2_len = 0usize;
     let mut counts = [0u64; 4];
+
+    let push_pool2 = |resource: usize,
+                      after_state: u32,
+                      pool2_acquires: &mut [Pool2AcquireEntry; MAX_BG_POOL2],
+                      pool2_len: &mut usize,
+                      flags: &mut u64| {
+        if resource == 0 {
+            return;
+        }
+        let entry = Pool2AcquireEntry {
+            resource,
+            after_state,
+        };
+        if pool2_acquires[..*pool2_len].contains(&entry) {
+            return;
+        }
+        if *pool2_len < MAX_BG_POOL2 {
+            pool2_acquires[*pool2_len] = entry;
+            *pool2_len += 1;
+            *flags |= BG_HAS_POOL2_ACQUIRE;
+        }
+    };
 
     let push_tex = |raw: usize, tex_ptrs: &mut [usize; MAX_BG_TEX], tex_len: &mut usize, flags: &mut u64| {
         if raw == 0 {
@@ -1992,6 +2051,34 @@ pub(super) fn classify_barrier_groups_with(
                     }
                     // Pure init/acquire from uninitialized (`SyncBefore == NONE && AccessBefore == NO_ACCESS`)
                     // has no prior GPU work to wait on.
+                    // When `VICTORY_POOL2_ALIAS=1`, preserve `UNDEFINED` / `sb == 0 && ab == NO_ACCESS`
+                    // acquire barriers on Pool-2 aliased textures so `translate` consults
+                    // `Pool2AliasTracker::acquire` and emits the RX 6800 Enhanced `DISCARD`
+                    // barrier to re-initialize DCC/HTILE/CMASK metadata. Zero overhead when
+                    // `VICTORY_POOL2_ALIAS=0`.
+                    if ty == 1 && pool2_alias {
+                        let lb = unsafe { (bp.add(16) as *const u32).read_unaligned() };
+                        if (sb == 0 && ab == ACCESS_NO_ACCESS) || lb == LAYOUT_UNDEFINED {
+                            let res = unsafe { (bp.add(24) as *const This).read_unaligned() };
+                            if crate::resource::is_pool2_aliased_for(res, true) {
+                                let la = unsafe { (bp.add(20) as *const u32).read_unaligned() };
+                                let after_state =
+                                    crate::host::rec::enhanced_layout_to_legacy_state(la, aa);
+                                push_pool2(
+                                    res as usize,
+                                    after_state,
+                                    &mut pool2_acquires,
+                                    &mut pool2_len,
+                                    &mut flags,
+                                );
+                                crate::resource::record_pool2_discard_preserved();
+                                if (aa & ACCESS_UAV) != 0 {
+                                    flags |= BG_NEED_SYNCED;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if sb == 0 && ab == ACCESS_NO_ACCESS {
                         continue;
                     }
@@ -2109,19 +2196,30 @@ pub(super) fn classify_barrier_groups_with(
         tex_len: tex_len as u8,
         buf_va,
         buf_len: buf_len as u8,
+        pool2_acquires,
+        pool2_len: pool2_len as u8,
     }
 }
 
-extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    BARRIER_GROUPS_HIST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let s = classify_barrier_groups_with(count, groups, super::uav_elide_on());
+const MAX_BG_WORDS: usize = 1 + 4 * 2 + MAX_BG_TEX + MAX_BG_BUF * 2 + 1 + MAX_BG_POOL2 * 2;
+
+fn encode_barrier_groups(count: u32, s: &BarrierSummary, words: &mut [u64; MAX_BG_WORDS]) -> usize {
     let bmask = s.bucket_mask();
     let opaque = (s.flags & BG_RES_OPAQUE) != 0;
     let tlen = if opaque { 0 } else { (s.tex_len as usize).min(MAX_BG_TEX) };
     let blen = if opaque { 0 } else { (s.buf_len as usize).min(MAX_BG_BUF) };
-    let mut words = [0u64; 1 + 4 * 2 + MAX_BG_TEX + MAX_BG_BUF * 2];
+    let p2len = if (s.flags & BG_HAS_POOL2_ACQUIRE) != 0 {
+        (s.pool2_len as usize).min(MAX_BG_POOL2)
+    } else {
+        0
+    };
+    let eff_flags = if p2len > 0 {
+        s.flags | BG_HAS_POOL2_ACQUIRE
+    } else {
+        s.flags & !BG_HAS_POOL2_ACQUIRE
+    };
     words[0] = u64::from(count)
-        | ((s.flags & 0xff) << 32)
+        | ((eff_flags & 0xff) << 32)
         | (u64::from(bmask) << 40)
         | ((tlen as u64) << 48)
         | ((blen as u64) << 56);
@@ -2142,6 +2240,132 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         words[n + 1] = end;
         n += 2;
     }
+    if p2len > 0 {
+        words[n] = p2len as u64;
+        n += 1;
+        for acq in &s.pool2_acquires[..p2len] {
+            words[n] = acq.resource as u64;
+            words[n + 1] = u64::from(acq.after_state);
+            n += 2;
+        }
+    }
+    n
+}
+
+fn decode_barrier_groups(w: &[u64]) -> (u32, BarrierSummary) {
+    let count = w[0] as u32;
+    let flags = (w[0] >> 32) & 0xff;
+    let bmask = ((w[0] >> 40) & 0xf) as u8;
+    let tlen = (((w[0] >> 48) & 0xff) as usize).min(MAX_BG_TEX);
+    let blen = (((w[0] >> 56) & 0xff) as usize).min(MAX_BG_BUF);
+    let needed = 1 + (bmask.count_ones() as usize) * 2 + tlen + blen * 2;
+    if w.len() < needed {
+        return (count, BarrierSummary::conservative());
+    }
+    let mut s = BarrierSummary {
+        flags,
+        tex_len: tlen as u8,
+        buf_len: blen as u8,
+        ..Default::default()
+    };
+    let mut cur = 1usize;
+    for idx in 0..4 {
+        if (bmask & (1u8 << idx)) != 0 {
+            s.buckets[idx] = BarrierBucket {
+                active: true,
+                sync_before: w[cur] as u32,
+                sync_after: (w[cur] >> 32) as u32,
+                acc_before: w[cur + 1] as u32,
+                acc_after: (w[cur + 1] >> 32) as u32,
+            };
+            cur += 2;
+        }
+    }
+    for k in 0..tlen {
+        s.tex_ptrs[k] = w[cur] as usize;
+        cur += 1;
+    }
+    for k in 0..blen {
+        s.buf_va[k] = (w[cur], w[cur + 1]);
+        cur += 2;
+    }
+    if (flags & BG_HAS_POOL2_ACQUIRE) != 0 && cur < w.len() {
+        let p2len = (w[cur] as usize).min(MAX_BG_POOL2);
+        cur += 1;
+        if cur + p2len * 2 <= w.len() {
+            for k in 0..p2len {
+                s.pool2_acquires[k] = Pool2AcquireEntry {
+                    resource: w[cur] as usize,
+                    after_state: w[cur + 1] as u32,
+                };
+                cur += 2;
+            }
+            s.pool2_len = p2len as u8;
+        }
+    }
+    (count, s)
+}
+
+/// Emits RX 6800-verified Enhanced `DISCARD` barriers for preserved Pool-2
+/// aliased texture acquire barriers on `Initial`/`Reused` heap ownership.
+fn emit_pool2_acquires(list: This, acquires: &[Pool2AcquireEntry]) {
+    let Some(hl) = super::host_list(list) else { return };
+    for acq in acquires {
+        let res = acq.resource as This;
+        if res.is_null() || !crate::resource::is_resource(res) {
+            continue;
+        }
+        let Some(copy) = crate::resource::host_copy(res) else {
+            continue;
+        };
+        if !copy.pool2_aliased {
+            continue;
+        }
+        let legal_after = crate::host::legal_for(copy.flags(), acq.after_state);
+        if copy.acquire_pool2_enhanced_discard().is_some() {
+            // Register `copy` in `hl.states` so `Arc<HostTexture>` stays alive
+            // past command-list execution and `hl`'s state tracker matches
+            // `LayoutAfter`. `acquire_pool2_enhanced_discard()` already marked
+            // `copy` active in `Pool2AliasTracker`, so `hl.transition` will not
+            // emit a duplicate legacy ALIASING/DiscardResource.
+            let prev_transition = hl.transition(res, legal_after);
+            // SAFETY: open command list and `copy` is held alive in `hl.states`.
+            let emitted = unsafe { hl.list.pool2_enhanced_discard(&copy.texture, legal_after) };
+            if emitted {
+                crate::resource::record_pool2_discard_emitted();
+            } else {
+                // Fallback for runtimes without `ID3D12GraphicsCommandList7`.
+                hl.list.flush_barriers();
+                // SAFETY: open command list and `copy` is held alive in `hl.states`.
+                unsafe {
+                    if let Some(b) = copy.pool2_aliasing_barrier() {
+                        hl.list.raw().ResourceBarrier(&[b]);
+                    }
+                    if let Some((tex, before)) = prev_transition
+                        && before != legal_after
+                    {
+                        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
+                        hl.list.raw().ResourceBarrier(&[crate::host::transition(
+                            tex,
+                            D3D12_RESOURCE_STATES(before as i32),
+                            D3D12_RESOURCE_STATES(legal_after as i32),
+                        )]);
+                    }
+                    if crate::resource::pool2_discard_legal_in_state(copy.flags(), legal_after) {
+                        hl.list.raw().DiscardResource(&copy.texture, None);
+                    }
+                }
+                crate::resource::record_pool2_discard_emitted();
+            }
+        }
+    }
+}
+
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    BARRIER_GROUPS_HIST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let s = classify_barrier_groups_with(count, groups, super::uav_elide_on());
+    let mut words = [0u64; MAX_BG_WORDS];
+    let n = encode_barrier_groups(count, &s, &mut words);
     front(this).put(BARRIER_GROUPS, &words[..n]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -2608,44 +2832,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     continue;
                 }
                 held_state = None;
-                let flags = (w[0] >> 32) & 0xff;
-                let bmask = ((w[0] >> 40) & 0xf) as u8;
-                let tlen = (((w[0] >> 48) & 0xff) as usize).min(MAX_BG_TEX);
-                let blen = (((w[0] >> 56) & 0xff) as usize).min(MAX_BG_BUF);
-                let needed = 1 + (bmask.count_ones() as usize) * 2 + tlen + blen * 2;
-                let summary = if w.len() >= needed {
-                    let mut s = BarrierSummary {
-                        flags,
-                        tex_len: tlen as u8,
-                        buf_len: blen as u8,
-                        ..Default::default()
-                    };
-                    let mut cur = 1usize;
-                    for idx in 0..4 {
-                        if (bmask & (1u8 << idx)) != 0 {
-                            s.buckets[idx] = BarrierBucket {
-                                active: true,
-                                sync_before: w[cur] as u32,
-                                sync_after: (w[cur] >> 32) as u32,
-                                acc_before: w[cur + 1] as u32,
-                                acc_after: (w[cur + 1] >> 32) as u32,
-                            };
-                            cur += 2;
-                        }
-                    }
-                    for k in 0..tlen {
-                        s.tex_ptrs[k] = w[cur] as usize;
-                        cur += 1;
-                    }
-                    for k in 0..blen {
-                        s.buf_va[k] = (w[cur], w[cur + 1]);
-                        cur += 2;
-                    }
-                    s
-                } else {
-                    BarrierSummary::conservative()
-                };
+                let (count, summary) = decode_barrier_groups(w);
                 super::barrier_groups_parsed(list, count, summary);
+                if summary.pool2_len > 0 && crate::resource::pool2_alias_enabled() {
+                    emit_pool2_acquires(list, summary.pool2_slice());
+                }
             }
             CLEAR_RTV => {
                 held_state = None;
@@ -3279,5 +3470,262 @@ mod tests {
         }
         assert!(held(&WORDS).len() <= WORDS_POOL_CAP);
         trim_words(0);
+    }
+
+    #[test]
+    fn pool2_acquire_barrier_preservation_filtering_roundtrip_and_rx6800_invariants() {
+        use crate::object::slot;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let pool2_rt = crate::resource::test_pool2_texture(true, 1); // ALLOW_RENDER_TARGET
+        let pool2_uav = crate::resource::test_pool2_texture(true, 4); // ALLOW_UNORDERED_ACCESS
+        let pool2_ds = crate::resource::test_pool2_texture(true, 2); // ALLOW_DEPTH_STENCIL
+        let normal_rt = crate::resource::test_pool2_texture(false, 1);
+        let buf = crate::resource::test_buffer(4096);
+
+        // Verify O(1) Pool-2 aliasing flag helper respects `VICTORY_POOL2_ALIAS` gating.
+        assert!(!crate::resource::is_pool2_aliased_for(pool2_rt, false));
+        assert!(crate::resource::is_pool2_aliased_for(pool2_rt, true));
+        assert!(crate::resource::is_pool2_aliased_for(pool2_uav, true));
+        assert!(crate::resource::is_pool2_aliased_for(pool2_ds, true));
+        assert!(!crate::resource::is_pool2_aliased_for(normal_rt, true));
+        assert!(!crate::resource::is_pool2_aliased_for(buf, true));
+        assert!(!crate::resource::is_pool2_aliased_for(std::ptr::null(), true));
+
+        #[repr(C)]
+        struct RawGroup {
+            ty: u32,
+            num: u32,
+            ptr: *const u8,
+        }
+
+        let make_raw_tex = |res: This,
+                            sb: u32,
+                            sa: u32,
+                            ab: u32,
+                            aa: u32,
+                            lb: u32,
+                            la: u32,
+                            flags: u32| {
+            let mut b = [0u8; size_of::<D3D12_TEXTURE_BARRIER>()];
+            // SAFETY: offsets asserted by `classify_barrier_groups_full`.
+            unsafe {
+                (b.as_mut_ptr() as *mut u32).write_unaligned(sb);
+                (b.as_mut_ptr().add(4) as *mut u32).write_unaligned(sa);
+                (b.as_mut_ptr().add(8) as *mut u32).write_unaligned(ab);
+                (b.as_mut_ptr().add(12) as *mut u32).write_unaligned(aa);
+                (b.as_mut_ptr().add(16) as *mut u32).write_unaligned(lb);
+                (b.as_mut_ptr().add(20) as *mut u32).write_unaligned(la);
+                (b.as_mut_ptr().add(24) as *mut This).write_unaligned(res);
+                (b.as_mut_ptr().add(56) as *mut u32).write_unaligned(flags);
+            }
+            b
+        };
+        let make_raw_buf = |res: This, sb: u32, sa: u32, ab: u32, aa: u32| {
+            let mut b = [0u8; size_of::<D3D12_BUFFER_BARRIER>()];
+            // SAFETY: offsets asserted by `classify_barrier_groups_full`.
+            unsafe {
+                (b.as_mut_ptr() as *mut u32).write_unaligned(sb);
+                (b.as_mut_ptr().add(4) as *mut u32).write_unaligned(sa);
+                (b.as_mut_ptr().add(8) as *mut u32).write_unaligned(ab);
+                (b.as_mut_ptr().add(12) as *mut u32).write_unaligned(aa);
+                (b.as_mut_ptr().add(16) as *mut This).write_unaligned(res);
+                (b.as_mut_ptr().add(24) as *mut u64).write_unaligned(0);
+                (b.as_mut_ptr().add(32) as *mut u64).write_unaligned(u64::MAX);
+            }
+            b
+        };
+
+        let no_acc = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+        let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+        let discard = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32;
+
+        let raw_texs = [
+            // 0: Pool-2 RT init (`sb == 0 && ab == NO_ACCESS`, `UNDEFINED -> RENDER_TARGET`).
+            make_raw_tex(
+                pool2_rt,
+                0,
+                D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32,
+                no_acc,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32,
+                undef,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+                discard,
+            ),
+            // 1: Pool-2 UAV init (`sb == 0 && ab == NO_ACCESS`, `UNDEFINED -> UAV`).
+            make_raw_tex(
+                pool2_uav,
+                0,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                no_acc,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                undef,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+                discard,
+            ),
+            // 2: Pool-2 DS init (`sb == 0 && ab == NO_ACCESS`, `UNDEFINED -> DEPTH_STENCIL_WRITE`).
+            make_raw_tex(
+                pool2_ds,
+                0,
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32,
+                no_acc,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32,
+                undef,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32,
+                discard,
+            ),
+            // 3: Pool-2 RT with `SyncBefore = ALL` + `LayoutBefore = UNDEFINED -> COPY_DEST`.
+            make_raw_tex(
+                pool2_rt,
+                D3D12_BARRIER_SYNC_ALL.0 as u32,
+                D3D12_BARRIER_SYNC_COPY.0 as u32,
+                no_acc,
+                D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
+                undef,
+                D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32,
+                discard,
+            ),
+            // 4: Non-Pool-2 RT init (`sb == 0 && ab == NO_ACCESS`): MUST STAY FILTERED OUT!
+            make_raw_tex(
+                normal_rt,
+                0,
+                D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32,
+                no_acc,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32,
+                undef,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+                discard,
+            ),
+        ];
+        let raw_bufs = [
+            // Non-Pool-2 buffer init (`sb == 0 && ab == NO_ACCESS`): MUST STAY FILTERED OUT!
+            make_raw_buf(
+                buf,
+                0,
+                D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
+                no_acc,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+            ),
+        ];
+        let groups = [
+            RawGroup {
+                ty: 1,
+                num: raw_texs.len() as u32,
+                ptr: raw_texs.as_ptr().cast(),
+            },
+            RawGroup {
+                ty: 2,
+                num: raw_bufs.len() as u32,
+                ptr: raw_bufs.as_ptr().cast(),
+            },
+        ];
+
+        // Case 1: `VICTORY_POOL2_ALIAS=0` (`pool2_alias = false`) preserves 100% existing filtering!
+        let (preserved_before, _) = crate::resource::pool2_discard_barrier_counts();
+        let off_sum = classify_barrier_groups_full(2, groups.as_ptr().cast(), true, false);
+        assert_eq!(off_sum.pool2_len, 0);
+        assert_eq!(off_sum.flags & BG_HAS_POOL2_ACQUIRE, 0);
+        assert_eq!(off_sum.flags & BG_NEED_GLOBAL_UAV, 0);
+        assert_eq!(off_sum.bucket_mask(), 0);
+        let (preserved_after_off, _) = crate::resource::pool2_discard_barrier_counts();
+        assert_eq!(
+            preserved_after_off, preserved_before,
+            "VICTORY_POOL2_ALIAS=0 must not touch Pool-2 preserved counters"
+        );
+        let mut off_words = [0u64; MAX_BG_WORDS];
+        let off_n = encode_barrier_groups(2, &off_sum, &mut off_words);
+        assert_eq!(off_n, 1, "VICTORY_POOL2_ALIAS=0 encodes unchanged 1-word header");
+        let (dec_cnt_off, dec_off) = decode_barrier_groups(&off_words[..off_n]);
+        assert_eq!(dec_cnt_off, 2);
+        assert_eq!(dec_off.pool2_len, 0);
+
+        // Case 2: `VICTORY_POOL2_ALIAS=1` (`pool2_alias = true`) preserves ONLY Pool-2 textures
+        // while still filtering non-Pool-2 RT and buffer redundant init barriers!
+        let on_sum = classify_barrier_groups_full(2, groups.as_ptr().cast(), true, true);
+        assert_ne!(on_sum.flags & BG_HAS_POOL2_ACQUIRE, 0);
+        assert_eq!(
+            on_sum.flags & BG_NEED_GLOBAL_UAV,
+            0,
+            "Pool-2 acquire barriers must not spuriously trigger global UAV barriers"
+        );
+        assert_ne!(
+            on_sum.flags & BG_NEED_SYNCED,
+            0,
+            "Pool-2 UAV acquire should still mark state synced"
+        );
+        assert_eq!(
+            on_sum.pool2_slice(),
+            &[
+                Pool2AcquireEntry {
+                    resource: pool2_rt as usize,
+                    after_state: 0x4, // RENDER_TARGET
+                },
+                Pool2AcquireEntry {
+                    resource: pool2_uav as usize,
+                    after_state: 0x8, // UNORDERED_ACCESS
+                },
+                Pool2AcquireEntry {
+                    resource: pool2_ds as usize,
+                    after_state: 0x10, // DEPTH_WRITE
+                },
+                Pool2AcquireEntry {
+                    resource: pool2_rt as usize,
+                    after_state: 0x400, // COPY_DEST
+                },
+            ]
+        );
+        let (preserved_after_on, _) = crate::resource::pool2_discard_barrier_counts();
+        assert!(
+            preserved_after_on >= preserved_after_off + 4,
+            "expected >=4 preserved Pool-2 acquire barriers, delta={}",
+            preserved_after_on - preserved_after_off
+        );
+
+        // Case 3: Thin stream `BARRIER_GROUPS` encode/decode round-trip preserves all Pool-2 acquires.
+        let mut on_words = [0u64; MAX_BG_WORDS];
+        let on_n = encode_barrier_groups(2, &on_sum, &mut on_words);
+        assert_eq!(on_n, 1 + 1 + 4 * 2);
+        let (dec_cnt, dec_sum) = decode_barrier_groups(&on_words[..on_n]);
+        assert_eq!(dec_cnt, 2);
+        assert_ne!(dec_sum.flags & BG_HAS_POOL2_ACQUIRE, 0);
+        assert_eq!(dec_sum.pool2_slice(), on_sum.pool2_slice());
+
+        // Case 4: Every preserved Pool-2 `after_state` maps to a strictly RX 6800-legal
+        // Enhanced `DISCARD` barrier passing all 4 invariants.
+        for acq in dec_sum.pool2_slice() {
+            let (sync_after, access_after, layout_after) =
+                crate::host::rec::legacy_state_to_enhanced(acq.after_state);
+            let tb = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: sync_after,
+                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                AccessAfter: access_after,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                LayoutAfter: layout_after,
+                pResource: std::mem::ManuallyDrop::new(None),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    NumMipLevels: 0,
+                    FirstArraySlice: 0,
+                    NumArraySlices: 0,
+                    FirstPlane: 0,
+                    NumPlanes: 0,
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            };
+            assert_eq!(
+                crate::host::rec::validate_rx6800_enhanced_texture_barrier(&tb),
+                Ok(()),
+                "preserved Pool-2 acquire after_state={:#x} failed RX 6800 check",
+                acq.after_state
+            );
+        }
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(pool2_rt), 0);
+        assert_eq!(release(pool2_uav), 0);
+        assert_eq!(release(pool2_ds), 0);
+        assert_eq!(release(normal_rt), 0);
+        assert_eq!(release(buf), 0);
     }
 }

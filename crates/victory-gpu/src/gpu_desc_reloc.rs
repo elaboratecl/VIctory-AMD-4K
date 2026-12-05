@@ -12,7 +12,10 @@
 
 #![allow(dead_code)]
 
-use std::sync::OnceLock;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+};
 
 /// Xbox virtual address space covered by the 2-level GPU page table (64 GiB).
 pub const PAGE_TABLE_VA_LIMIT: u64 = 1u64 << 36;
@@ -113,12 +116,33 @@ pub struct PageTableL2Entry {
     pub flags: u32,
 }
 
-/// CPU-side builder for the flat 2-level GPU Page Table (`64 KiB` granule over `64 GiB`).
+/// Default initial L2 leaf-block capacity in VRAM (`4,096 × 1 KiB = 4 MiB`,
+/// covering `16 GiB` of mapped Xbox arenas; `64 KiB` L1 + `4 MiB` L2 = `~4.06 MiB`).
+pub const DEFAULT_L2_BLOCK_CAPACITY: u32 = 4_096;
+/// Number of in-flight frames in [`d3d12::RelocBatchRing`].
+pub const RELOC_RING_FRAMES: usize = 3;
+/// Maximum packed 32-byte `XboxDescSlot` entries per frame in [`d3d12::RelocBatchRing`]
+/// (`65,536 × 32B = 2 MiB` per frame).
+pub const RELOC_RING_SLOTS_PER_FRAME: u32 = 65_536;
+
+/// Number of `u64` bitset words covering all `L1_ENTRIES` (`16,384 / 64 = 256`).
+const L1_DIRTY_WORDS: usize = L1_ENTRIES / 64;
+
+/// CPU-side builder for the flat 2-level GPU Page Table (`64 KiB` granule over `64 GiB`)
+/// with incremental dirty tracking of L1 dwords and 1 KiB L2 leaf blocks.
 pub struct GpuPageTable {
     /// L1 directory: 16,384 `u32` entries (64 KiB), each holding an L2 block index or `L1_UNMAPPED`.
     pub l1: Box<[u32; L1_ENTRIES]>,
     /// Contiguous L2 leaf table allocated in blocks of 64 entries (1 KiB per mapped 4 MiB VA slice).
     pub l2: Vec<PageTableL2Entry>,
+    /// Per-L1-entry dirty bitset (`1` bit per L1 dword = 2 KiB).
+    dirty_l1: Box<[u64; L1_DIRTY_WORDS]>,
+    /// Per-L2-block dirty bitset (`1` bit per 1 KiB L2 block of 64 entries).
+    dirty_l2_blocks: Vec<u64>,
+    /// True until the full 64 KiB L1 directory has been uploaded at least once.
+    full_l1_dirty: bool,
+    /// Fast summary flag: true whenever any L1 dword or L2 block has pending GPU uploads.
+    any_dirty: bool,
 }
 
 impl Default for GpuPageTable {
@@ -132,9 +156,147 @@ impl GpuPageTable {
     pub fn new() -> Self {
         let l1 = vec![L1_UNMAPPED; L1_ENTRIES].into_boxed_slice();
         let l1: Box<[u32; L1_ENTRIES]> = l1.try_into().unwrap_or_else(|_| unreachable!());
+        let dirty_l1 = vec![0u64; L1_DIRTY_WORDS].into_boxed_slice();
+        let dirty_l1: Box<[u64; L1_DIRTY_WORDS]> =
+            dirty_l1.try_into().unwrap_or_else(|_| unreachable!());
         // Pre-allocate block 0 as empty so the GPU SRV buffer is never zero-sized.
         let l2 = vec![PageTableL2Entry::default(); L2_BLOCK_ENTRIES];
-        Self { l1, l2 }
+        Self {
+            l1,
+            l2,
+            dirty_l1,
+            dirty_l2_blocks: vec![1u64], // block 0 dirty initially
+            full_l1_dirty: true,
+            any_dirty: true,
+        }
+    }
+
+    #[inline]
+    fn mark_l1_dirty(&mut self, l1_idx: usize) {
+        self.dirty_l1[l1_idx >> 6] |= 1u64 << (l1_idx & 63);
+        self.any_dirty = true;
+    }
+
+    #[inline]
+    fn mark_l2_block_dirty(&mut self, block: u32) {
+        let b = block as usize;
+        let word = b >> 6;
+        if word >= self.dirty_l2_blocks.len() {
+            self.dirty_l2_blocks.resize(word + 1, 0);
+        }
+        self.dirty_l2_blocks[word] |= 1u64 << (b & 63);
+        self.any_dirty = true;
+    }
+
+    /// Number of allocated 1 KiB L2 blocks (each block holds `L2_BLOCK_ENTRIES = 64` entries).
+    #[inline]
+    pub fn l2_block_count(&self) -> u32 {
+        (self.l2.len() / L2_BLOCK_ENTRIES) as u32
+    }
+
+    /// True if any L1 dword or L2 block has been modified since the last [`Self::drain_dirty`].
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.any_dirty || self.full_l1_dirty
+    }
+
+    /// Marks the entire L1 directory and all allocated L2 blocks dirty (used when VRAM L2 grows).
+    pub fn mark_all_dirty(&mut self) {
+        self.full_l1_dirty = true;
+        let blocks = self.l2.len() / L2_BLOCK_ENTRIES;
+        let words = blocks.div_ceil(64);
+        self.dirty_l2_blocks.resize(words, 0);
+        for (wi, w) in self.dirty_l2_blocks.iter_mut().enumerate() {
+            let rem = blocks.saturating_sub(wi * 64);
+            *w = if rem >= 64 {
+                u64::MAX
+            } else if rem == 0 {
+                0
+            } else {
+                (1u64 << rem) - 1
+            };
+        }
+        self.any_dirty = true;
+    }
+
+    /// Marks all allocated L2 blocks dirty without re-uploading clean L1 dwords.
+    pub fn mark_all_l2_dirty(&mut self) {
+        let blocks = self.l2.len() / L2_BLOCK_ENTRIES;
+        let words = blocks.div_ceil(64);
+        self.dirty_l2_blocks.resize(words, 0);
+        for (wi, w) in self.dirty_l2_blocks.iter_mut().enumerate() {
+            let rem = blocks.saturating_sub(wi * 64);
+            *w = if rem >= 64 {
+                u64::MAX
+            } else if rem == 0 {
+                0
+            } else {
+                (1u64 << rem) - 1
+            };
+        }
+        self.any_dirty = true;
+    }
+
+    /// Drains all dirty L1 contiguous `(start_dword, dword_count)` runs and dirty
+    /// 1 KiB L2 block indices since the previous drain. Returns `true` if any dirty
+    /// range was emitted.
+    pub fn drain_dirty(&mut self, l1_runs: &mut Vec<(u32, u32)>, l2_blocks: &mut Vec<u32>) -> bool {
+        l1_runs.clear();
+        l2_blocks.clear();
+        if !self.any_dirty && !self.full_l1_dirty {
+            return false;
+        }
+        if self.full_l1_dirty {
+            l1_runs.push((0, L1_ENTRIES as u32));
+            self.dirty_l1.fill(0);
+            self.full_l1_dirty = false;
+        } else {
+            let mut run_start: Option<u32> = None;
+            let mut run_end = 0u32;
+            for (wi, word_ref) in self.dirty_l1.iter_mut().enumerate() {
+                let mut bits = *word_ref;
+                if bits == 0 {
+                    continue;
+                }
+                *word_ref = 0;
+                let base = (wi as u32) * 64;
+                while bits != 0 {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let idx = base + b;
+                    match run_start {
+                        Some(_) if idx == run_end => run_end = idx + 1,
+                        Some(s) => {
+                            l1_runs.push((s, run_end - s));
+                            run_start = Some(idx);
+                            run_end = idx + 1;
+                        }
+                        None => {
+                            run_start = Some(idx);
+                            run_end = idx + 1;
+                        }
+                    }
+                }
+            }
+            if let Some(s) = run_start {
+                l1_runs.push((s, run_end - s));
+            }
+        }
+        for (wi, word_ref) in self.dirty_l2_blocks.iter_mut().enumerate() {
+            let mut bits = *word_ref;
+            if bits == 0 {
+                continue;
+            }
+            *word_ref = 0;
+            let base = (wi as u32) * 64;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                l2_blocks.push(base + b);
+            }
+        }
+        self.any_dirty = false;
+        !l1_runs.is_empty() || !l2_blocks.is_empty()
     }
 
     /// Maps a contiguous Xbox VA range `[xbox_va, xbox_va + size_bytes)` to
@@ -165,6 +327,8 @@ impl GpuPageTable {
                 self.l2
                     .resize(self.l2.len() + L2_BLOCK_ENTRIES, PageTableL2Entry::default());
                 self.l1[l1_idx] = next_block;
+                self.mark_l1_dirty(l1_idx);
+                self.mark_l2_block_dirty(next_block);
                 next_block
             } else {
                 self.l1[l1_idx]
@@ -176,7 +340,11 @@ impl GpuPageTable {
                 byte_limit,
                 flags: flags | PT_FLAG_VALID,
             };
-            self.l2[(block as usize) * L2_BLOCK_ENTRIES + l2_sub] = entry;
+            let dst = &mut self.l2[(block as usize) * L2_BLOCK_ENTRIES + l2_sub];
+            if *dst != entry {
+                *dst = entry;
+                self.mark_l2_block_dirty(block);
+            }
         }
         true
     }
@@ -196,7 +364,12 @@ impl GpuPageTable {
             let block = self.l1[l1_idx];
             if block != L1_UNMAPPED {
                 let l2_sub = ((page_va >> PAGE_SHIFT) as usize) & (L2_BLOCK_ENTRIES - 1);
-                self.l2[(block as usize) * L2_BLOCK_ENTRIES + l2_sub] = PageTableL2Entry::default();
+                let dst = &mut self.l2[(block as usize) * L2_BLOCK_ENTRIES + l2_sub];
+                let empty = PageTableL2Entry::default();
+                if *dst != empty {
+                    *dst = empty;
+                    self.mark_l2_block_dirty(block);
+                }
             }
             page_va += PAGE_SIZE;
         }
@@ -1280,6 +1453,676 @@ pub mod d3d12 {
             null_raw_rec,
             null_view_rec,
         })
+    }
+
+    const L2_BLOCK_BYTES: u64 = (L2_BLOCK_ENTRIES * size_of::<PageTableL2Entry>()) as u64;
+    const L1_BYTES: u64 = (L1_ENTRIES * size_of::<u32>()) as u64;
+    const INITIAL_PT_UPLOAD_BYTES: usize = 128 * 1024;
+    const FALLBACK_MASK_BYTES: u64 = ((RELOC_RING_SLOTS_PER_FRAME as u64).div_ceil(32)) * 4;
+
+    fn create_buffer(
+        device: &ID3D12Device,
+        heap_type: D3D12_HEAP_TYPE,
+        size_bytes: u64,
+        flags: D3D12_RESOURCE_FLAGS,
+        initial_state: D3D12_RESOURCE_STATES,
+    ) -> windows::core::Result<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: heap_type,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: size_bytes.max(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: valid D3D12 committed buffer descriptor and heap properties.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                initial_state,
+                None,
+                &mut res,
+            )?;
+        }
+        res.ok_or_else(windows::core::Error::empty)
+    }
+
+    struct MappedUploadBuffer {
+        res: ID3D12Resource,
+        gpu_va: u64,
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: D3D12 upload heap mappings are valid across threads; callers synchronize
+    // slot ownership via atomics (`RelocBatchRing`) or `Mutex` (`GpuPageTableState`).
+    unsafe impl Send for MappedUploadBuffer {}
+    unsafe impl Sync for MappedUploadBuffer {}
+
+    impl MappedUploadBuffer {
+        fn new(device: &ID3D12Device, size_bytes: usize) -> windows::core::Result<Self> {
+            let aligned = size_bytes.next_multiple_of(256).max(256);
+            let res = create_buffer(
+                device,
+                D3D12_HEAP_TYPE_UPLOAD,
+                aligned as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: upload buffer stays mapped for its entire lifetime and is unmapped in `Drop`.
+            let gpu_va = unsafe {
+                res.Map(0, None, Some(&mut ptr))?;
+                res.GetGPUVirtualAddress()
+            };
+            Ok(Self {
+                res,
+                gpu_va,
+                ptr: ptr.cast::<u8>(),
+                len: aligned,
+            })
+        }
+    }
+
+    impl Drop for MappedUploadBuffer {
+        fn drop(&mut self) {
+            // SAFETY: `self.res` was persistently mapped in `MappedUploadBuffer::new`.
+            unsafe {
+                self.res.Unmap(0, None);
+            }
+        }
+    }
+
+    struct RelocRingFrame {
+        slots: MappedUploadBuffer,
+        cbv: MappedUploadBuffer,
+        cursor: AtomicU32,
+    }
+
+    /// Multi-buffered per-frame `UPLOAD` ring (`3` frames in flight, `65,536 × 32B = 2 MiB`/frame)
+    /// with lock-free atomic slot reservation so parallel command-recording threads never contend
+    /// on a `Mutex`.
+    pub struct RelocBatchRing {
+        frames: [RelocRingFrame; RELOC_RING_FRAMES],
+        active_frame: AtomicUsize,
+    }
+
+    // SAFETY: `MappedUploadBuffer` is `Send + Sync`, and disjoint atomic slot indices
+    // guarantee race-free parallel writes into the active frame's upload buffer.
+    unsafe impl Send for RelocBatchRing {}
+    unsafe impl Sync for RelocBatchRing {}
+
+    impl RelocBatchRing {
+        /// Allocates `RELOC_RING_FRAMES` (`3`) persistently mapped `2 MiB` `UPLOAD` slot rings
+        /// plus per-frame `256 B` `RelocParams` constant buffers.
+        pub fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+            let slot_bytes = (RELOC_RING_SLOTS_PER_FRAME as usize) * size_of::<XboxDescSlot>();
+            let make_frame = || -> windows::core::Result<RelocRingFrame> {
+                Ok(RelocRingFrame {
+                    slots: MappedUploadBuffer::new(device, slot_bytes)?,
+                    cbv: MappedUploadBuffer::new(device, 256)?,
+                    cursor: AtomicU32::new(0),
+                })
+            };
+            Ok(Self {
+                frames: [make_frame()?, make_frame()?, make_frame()?],
+                active_frame: AtomicUsize::new(0),
+            })
+        }
+
+        /// Lock-free atomic reservation and direct write of one 32-byte `XboxDescSlot`
+        /// into the active frame's `UPLOAD` ring. Returns `Some(ring_slot_idx)` on success,
+        /// or `None` if this frame's `65,536`-slot ring is full.
+        #[inline]
+        pub fn enqueue(&self, slot: XboxDescSlot) -> Option<u32> {
+            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
+            let frame = &self.frames[f];
+            if frame.cursor.load(Ordering::Relaxed) >= RELOC_RING_SLOTS_PER_FRAME {
+                return None;
+            }
+            let idx = frame.cursor.fetch_add(1, Ordering::AcqRel);
+            if idx >= RELOC_RING_SLOTS_PER_FRAME {
+                return None;
+            }
+            // SAFETY: `idx` is uniquely reserved within `[0, RELOC_RING_SLOTS_PER_FRAME)` and
+            // `frame.slots.ptr` is persistently mapped for `65,536 * 32B` bytes.
+            unsafe {
+                frame
+                    .slots
+                    .ptr
+                    .cast::<XboxDescSlot>()
+                    .add(idx as usize)
+                    .write(slot);
+            }
+            Some(idx)
+        }
+
+        /// Lock-free atomic reservation and direct slice copy of `slots` into the active
+        /// frame's `UPLOAD` ring. Either reserves the full slice atomically and returns
+        /// `Some(first_ring_slot_idx)`, or returns `None` without advancing the cursor.
+        pub fn enqueue_batch(&self, slots: &[XboxDescSlot]) -> Option<u32> {
+            if slots.is_empty() {
+                return Some(0);
+            }
+            let n = u32::try_from(slots.len()).ok()?;
+            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
+            let frame = &self.frames[f];
+            let mut cur = frame.cursor.load(Ordering::Acquire);
+            loop {
+                let end = cur.checked_add(n)?;
+                if end > RELOC_RING_SLOTS_PER_FRAME {
+                    return None;
+                }
+                match frame
+                    .cursor
+                    .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => {
+                        // SAFETY: `[cur, cur + n)` is uniquely reserved inside `[0, RELOC_RING_SLOTS_PER_FRAME)`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                slots.as_ptr(),
+                                frame.slots.ptr.cast::<XboxDescSlot>().add(cur as usize),
+                                slots.len(),
+                            );
+                        }
+                        return Some(cur);
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        /// Number of slots currently queued in the active frame (clamped to capacity).
+        #[inline]
+        pub fn pending_count(&self) -> u32 {
+            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
+            self.frames[f]
+                .cursor
+                .load(Ordering::Acquire)
+                .min(RELOC_RING_SLOTS_PER_FRAME)
+        }
+
+        /// Atomically claims all pending slots in the active frame, resets its cursor to `0`,
+        /// and rotates `active_frame` to the next ring slot. Returns `None` when empty.
+        fn take_active_frame(&self) -> Option<(usize, u32, u64, u64, *mut RelocParams)> {
+            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
+            let frame = &self.frames[f];
+            if frame.cursor.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            let raw = frame.cursor.swap(0, Ordering::AcqRel);
+            let count = raw.min(RELOC_RING_SLOTS_PER_FRAME);
+            if count == 0 {
+                return None;
+            }
+            self.active_frame
+                .store((f + 1) % RELOC_RING_FRAMES, Ordering::Release);
+            Some((
+                f,
+                count,
+                frame.slots.gpu_va,
+                frame.cbv.gpu_va,
+                frame.cbv.ptr.cast::<RelocParams>(),
+            ))
+        }
+    }
+
+    struct GpuPageTableState {
+        pt: GpuPageTable,
+        pt_l1_vram: ID3D12Resource,
+        pt_l1_gpu: u64,
+        pt_l1_in_srv: bool,
+        pt_l2_vram: ID3D12Resource,
+        pt_l2_gpu: u64,
+        pt_l2_capacity_blocks: u32,
+        pt_l2_in_srv: bool,
+        pt_upload: [MappedUploadBuffer; RELOC_RING_FRAMES],
+        retired_vram: [Vec<ID3D12Resource>; RELOC_RING_FRAMES],
+        retired_uploads: [Vec<MappedUploadBuffer>; RELOC_RING_FRAMES],
+        scratch_l1_runs: Vec<(u32, u32)>,
+        scratch_l2_blocks: Vec<u32>,
+        l1_dwords_uploaded: u64,
+        l2_blocks_uploaded: u64,
+    }
+
+    // SAFETY: all fields are only accessed under `GpuRelocEngine::pt_state`'s `Mutex`.
+    unsafe impl Send for GpuPageTableState {}
+
+    fn transition_barriers(
+        list: &ID3D12GraphicsCommandList,
+        items: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+    ) {
+        let mut barriers = Vec::with_capacity(items.len());
+        for &(res, before, after) in items {
+            if before == after {
+                continue;
+            }
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        // SAFETY: borrowed COM pointer valid for the duration of `ResourceBarrier`.
+                        pResource: unsafe { std::mem::transmute_copy(res) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            });
+        }
+        if !barriers.is_empty() {
+            // SAFETY: valid D3D12 transition barriers on live resources.
+            unsafe {
+                list.ResourceBarrier(&barriers);
+            }
+        }
+    }
+
+    fn emit_global_uav_barrier(list: &ID3D12GraphicsCommandList) {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: global NULL UAV barrier flushes GL2 and invalidates RDNA2 K$.
+        unsafe {
+            list.ResourceBarrier(&[barrier]);
+        }
+    }
+
+    /// Production thread-safe GPU descriptor relocation engine owning:
+    /// - Incremental dirty-tracked 2-level 64 GiB [`GpuPageTable`] (`~4.06 MiB` VRAM for 16 GiB arenas),
+    /// - Lock-free 3-frame [`RelocBatchRing`] (`65,536 × 32B = 2 MiB`/frame),
+    /// - Compiled `CS_RelocateDescriptors` [`RelocatorPipeline`] targeting live shader-visible
+    ///   `ID3D12DescriptorHeap` GPUVAs via direct Root UAV + single global UAV barrier.
+    pub struct GpuRelocEngine {
+        device: ID3D12Device,
+        pipeline: RelocatorPipeline,
+        profile: AmdDriverProfile,
+        ring: RelocBatchRing,
+        pt_state: Mutex<GpuPageTableState>,
+        _fallback_mask_vram: ID3D12Resource,
+        fallback_mask_gpu: u64,
+        total_slots: AtomicU64,
+        total_dispatches: AtomicU64,
+    }
+
+    // SAFETY: D3D12 devices/pipelines/resources are free-threaded; `ring` uses lock-free
+    // atomic slot reservation and `pt_state` is guarded by a `Mutex`.
+    unsafe impl Send for GpuRelocEngine {}
+    unsafe impl Sync for GpuRelocEngine {}
+
+    impl GpuRelocEngine {
+        /// Creates a production `GpuRelocEngine` on `device` using a verified [`AmdDriverProfile`].
+        pub fn new(device: &ID3D12Device, profile: AmdDriverProfile) -> windows::core::Result<Self> {
+            let pipeline = RelocatorPipeline::new(device)?;
+            let ring = RelocBatchRing::new(device)?;
+            let pt_l1_vram = create_buffer(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                L1_BYTES,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            let pt_l2_bytes = u64::from(DEFAULT_L2_BLOCK_CAPACITY) * L2_BLOCK_BYTES;
+            let pt_l2_vram = create_buffer(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                pt_l2_bytes,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            let fallback_mask_vram = create_buffer(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                FALLBACK_MASK_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )?;
+            // SAFETY: newly created committed buffers have valid GPU virtual addresses.
+            let (pt_l1_gpu, pt_l2_gpu, fallback_mask_gpu) = unsafe {
+                (
+                    pt_l1_vram.GetGPUVirtualAddress(),
+                    pt_l2_vram.GetGPUVirtualAddress(),
+                    fallback_mask_vram.GetGPUVirtualAddress(),
+                )
+            };
+            let pt_upload = [
+                MappedUploadBuffer::new(device, INITIAL_PT_UPLOAD_BYTES)?,
+                MappedUploadBuffer::new(device, INITIAL_PT_UPLOAD_BYTES)?,
+                MappedUploadBuffer::new(device, INITIAL_PT_UPLOAD_BYTES)?,
+            ];
+            let pt_state = GpuPageTableState {
+                pt: GpuPageTable::new(),
+                pt_l1_vram,
+                pt_l1_gpu,
+                pt_l1_in_srv: false,
+                pt_l2_vram,
+                pt_l2_gpu,
+                pt_l2_capacity_blocks: DEFAULT_L2_BLOCK_CAPACITY,
+                pt_l2_in_srv: false,
+                pt_upload,
+                retired_vram: [Vec::new(), Vec::new(), Vec::new()],
+                retired_uploads: [Vec::new(), Vec::new(), Vec::new()],
+                scratch_l1_runs: Vec::with_capacity(16),
+                scratch_l2_blocks: Vec::with_capacity(64),
+                l1_dwords_uploaded: 0,
+                l2_blocks_uploaded: 0,
+            };
+            Ok(Self {
+                device: device.clone(),
+                pipeline,
+                profile,
+                ring,
+                pt_state: Mutex::new(pt_state),
+                _fallback_mask_vram: fallback_mask_vram,
+                fallback_mask_gpu,
+                total_slots: AtomicU64::new(0),
+                total_dispatches: AtomicU64::new(0),
+            })
+        }
+
+        /// Registers `[xbox_va, xbox_va + size_bytes) -> [pc_gpuva, pc_gpuva + size_bytes)`
+        /// in the incremental dirty-tracked 2-level GPU page table.
+        pub fn map_region(&self, xbox_va: u64, pc_gpuva: u64, size_bytes: u64, flags: u32) -> bool {
+            self.pt_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pt
+                .map_region(xbox_va, pc_gpuva, size_bytes, flags)
+        }
+
+        /// Unmaps `[xbox_va, xbox_va + size_bytes)` in the incremental dirty-tracked GPU page table.
+        pub fn unmap_region(&self, xbox_va: u64, size_bytes: u64) {
+            self.pt_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pt
+                .unmap_region(xbox_va, size_bytes);
+        }
+
+        /// Lock-free enqueue of one 32-byte `XboxDescSlot` into the active frame's `RelocBatchRing`.
+        #[inline]
+        pub fn enqueue(&self, slot: XboxDescSlot) -> Option<u32> {
+            self.ring.enqueue(slot)
+        }
+
+        /// Lock-free batch enqueue of packed `XboxDescSlot` records into the active frame's ring.
+        #[inline]
+        pub fn enqueue_batch(&self, slots: &[XboxDescSlot]) -> Option<u32> {
+            self.ring.enqueue_batch(slots)
+        }
+
+        /// Number of slots currently queued for the next [`Self::record_prelude`] dispatch.
+        #[inline]
+        pub fn pending_count(&self) -> u32 {
+            self.ring.pending_count()
+        }
+
+        /// Cumulative `(relocated_slots, dispatches)` counters recorded by this engine.
+        #[inline]
+        pub fn stats(&self) -> (u64, u64) {
+            (
+                self.total_slots.load(Ordering::Relaxed),
+                self.total_dispatches.load(Ordering::Relaxed),
+            )
+        }
+
+        /// Cumulative `(l1_dwords_uploaded, l2_blocks_uploaded)` copied incrementally to VRAM.
+        pub fn pt_dirty_upload_counts(&self) -> (u64, u64) {
+            let s = self.pt_state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.l1_dwords_uploaded, s.l2_blocks_uploaded)
+        }
+
+        /// Current VRAM footprint in bytes of the L1 directory + L2 leaf table (`~4.06 MiB` default).
+        pub fn vram_pt_bytes(&self) -> u64 {
+            let s = self.pt_state.lock().unwrap_or_else(|e| e.into_inner());
+            L1_BYTES + u64::from(s.pt_l2_capacity_blocks) * L2_BLOCK_BYTES
+        }
+
+        /// Records the pre-draw GPU descriptor relocation prelude directly onto `host_heap_gpu`:
+        /// 1. Atomically claims pending slots from the active `RelocBatchRing` frame and resets
+        ///    its cursor (returns `0` immediately with **0 GPU work** if empty).
+        /// 2. Uploads ONLY dirty L1 dword runs and coalesced dirty 1 KiB L2 leaf blocks to VRAM.
+        /// 3. Binds `CS_RelocateDescriptors`, dispatches `ceil(count / 64)` directly onto
+        ///    `host_heap_gpu` (with `RELOC_FLAG_TWIN_IN_MAIN` when `emit_twins`), and emits
+        ///    ONE global `D3D12_RESOURCE_BARRIER_TYPE_UAV(NULL)` for RDNA2 K$ coherency.
+        /// 4. Returns the number of relocated descriptor slots.
+        pub fn record_prelude(
+            &self,
+            list: &ID3D12GraphicsCommandList,
+            host_heap_gpu: u64,
+            twin_base_slot: u32,
+            emit_twins: bool,
+            native_cbv_256: bool,
+        ) -> u32 {
+            let Some((frame_idx, count, src_slots_gpu, cbv_gpu, cbv_ptr)) =
+                self.ring.take_active_frame()
+            else {
+                return 0;
+            };
+
+            let (pt_l1_gpu, pt_l2_gpu, l2_entry_count) = {
+                let mut st = self.pt_state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = &mut *st;
+                // Ring has rotated 3 frames since `frame_idx` was last used; safe to drop retired buffers.
+                st.retired_vram[frame_idx].clear();
+                st.retired_uploads[frame_idx].clear();
+
+                // Grow device-local L2 VRAM buffer if mapped arenas exceed current block capacity (>16 GiB).
+                let need_blocks = st.pt.l2_block_count();
+                if need_blocks > st.pt_l2_capacity_blocks {
+                    let new_cap = need_blocks.next_power_of_two().max(DEFAULT_L2_BLOCK_CAPACITY);
+                    if let Ok(new_l2) = create_buffer(
+                        &self.device,
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        u64::from(new_cap) * L2_BLOCK_BYTES,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ) {
+                        // SAFETY: newly created committed buffer.
+                        let new_gpu = unsafe { new_l2.GetGPUVirtualAddress() };
+                        let old = std::mem::replace(&mut st.pt_l2_vram, new_l2);
+                        st.retired_vram[frame_idx].push(old);
+                        st.pt_l2_gpu = new_gpu;
+                        st.pt_l2_capacity_blocks = new_cap;
+                        st.pt_l2_in_srv = false;
+                        st.pt.mark_all_l2_dirty();
+                    }
+                }
+
+                let has_dirty = st
+                    .pt
+                    .drain_dirty(&mut st.scratch_l1_runs, &mut st.scratch_l2_blocks);
+                if has_dirty || !st.pt_l1_in_srv || !st.pt_l2_in_srv {
+                    let l1_dirty_bytes: usize = st
+                        .scratch_l1_runs
+                        .iter()
+                        .map(|&(_, len)| (len as usize) * size_of::<u32>())
+                        .sum();
+                    let l2_dirty_bytes = st.scratch_l2_blocks.len() * (L2_BLOCK_BYTES as usize);
+                    let total_dirty_bytes = l1_dirty_bytes + l2_dirty_bytes;
+
+                    if total_dirty_bytes > st.pt_upload[frame_idx].len {
+                        let new_len = total_dirty_bytes.next_power_of_two();
+                        if let Ok(new_up) = MappedUploadBuffer::new(&self.device, new_len) {
+                            let old = std::mem::replace(&mut st.pt_upload[frame_idx], new_up);
+                            st.retired_uploads[frame_idx].push(old);
+                        }
+                    }
+
+                    let l1_dirty = !st.scratch_l1_runs.is_empty();
+                    let l2_dirty = !st.scratch_l2_blocks.is_empty();
+
+                    // Transition dirty VRAM PT buffers from SRV -> COPY_DEST before copying.
+                    let mut pre = Vec::with_capacity(2);
+                    if l1_dirty && st.pt_l1_in_srv {
+                        pre.push((
+                            &st.pt_l1_vram,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ));
+                    }
+                    if l2_dirty && st.pt_l2_in_srv {
+                        pre.push((
+                            &st.pt_l2_vram,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ));
+                    }
+                    transition_barriers(list, &pre);
+
+                    let up_ptr = st.pt_upload[frame_idx].ptr;
+                    let up_cap = st.pt_upload[frame_idx].len;
+                    let mut up_off = 0usize;
+
+                    // Copy dirty L1 dword runs.
+                    if l1_dirty {
+                        let l1_bytes = st.pt.l1_bytes();
+                        for &(start_dw, count_dw) in &st.scratch_l1_runs {
+                            let byte_len = (count_dw as usize) * size_of::<u32>();
+                            let dst_off = (start_dw as usize) * size_of::<u32>();
+                            if up_off + byte_len <= up_cap {
+                                // SAFETY: disjoint slice inside persistently mapped `pt_upload[frame_idx]`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        l1_bytes.as_ptr().add(dst_off),
+                                        up_ptr.add(up_off),
+                                        byte_len,
+                                    );
+                                    list.CopyBufferRegion(
+                                        &st.pt_l1_vram,
+                                        dst_off as u64,
+                                        &st.pt_upload[frame_idx].res,
+                                        up_off as u64,
+                                        byte_len as u64,
+                                    );
+                                }
+                                up_off += byte_len;
+                                st.l1_dwords_uploaded += u64::from(count_dw);
+                            }
+                        }
+                    }
+
+                    // Coalesce adjacent dirty 1 KiB L2 blocks into contiguous `CopyBufferRegion` calls.
+                    if l2_dirty {
+                        let l2_bytes = st.pt.l2_bytes();
+                        let max_blocks = st.pt_l2_capacity_blocks;
+                        let mut i = 0usize;
+                        while i < st.scratch_l2_blocks.len() {
+                            let b0 = st.scratch_l2_blocks[i];
+                            if b0 >= max_blocks {
+                                i += 1;
+                                continue;
+                            }
+                            let mut end = i + 1;
+                            while end < st.scratch_l2_blocks.len()
+                                && st.scratch_l2_blocks[end] == b0 + (end - i) as u32
+                                && st.scratch_l2_blocks[end] < max_blocks
+                            {
+                                end += 1;
+                            }
+                            let run_blocks = (end - i) as u32;
+                            let byte_len = (run_blocks as usize) * (L2_BLOCK_BYTES as usize);
+                            let dst_off = (b0 as usize) * (L2_BLOCK_BYTES as usize);
+                            if dst_off + byte_len <= l2_bytes.len() && up_off + byte_len <= up_cap {
+                                // SAFETY: disjoint slice inside persistently mapped `pt_upload[frame_idx]`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        l2_bytes.as_ptr().add(dst_off),
+                                        up_ptr.add(up_off),
+                                        byte_len,
+                                    );
+                                    list.CopyBufferRegion(
+                                        &st.pt_l2_vram,
+                                        dst_off as u64,
+                                        &st.pt_upload[frame_idx].res,
+                                        up_off as u64,
+                                        byte_len as u64,
+                                    );
+                                }
+                                up_off += byte_len;
+                                st.l2_blocks_uploaded += u64::from(run_blocks);
+                            }
+                            i = end;
+                        }
+                    }
+
+                    // Transition uploaded / initial PT buffers to `NON_PIXEL_SHADER_RESOURCE`.
+                    let mut post = Vec::with_capacity(2);
+                    if !st.pt_l1_in_srv || l1_dirty {
+                        post.push((
+                            &st.pt_l1_vram,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        ));
+                        st.pt_l1_in_srv = true;
+                    }
+                    if !st.pt_l2_in_srv || l2_dirty {
+                        post.push((
+                            &st.pt_l2_vram,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        ));
+                        st.pt_l2_in_srv = true;
+                    }
+                    transition_barriers(list, &post);
+                }
+
+                let l2_entries = (st.pt.l2.len() as u32)
+                    .min(st.pt_l2_capacity_blocks * (L2_BLOCK_ENTRIES as u32));
+                (st.pt_l1_gpu, st.pt_l2_gpu, l2_entries)
+            };
+
+            let params = RelocParams::build(
+                &self.profile,
+                count,
+                0,
+                twin_base_slot,
+                l2_entry_count,
+                native_cbv_256,
+                emit_twins,
+                emit_twins, // RELOC_FLAG_TWIN_IN_MAIN when targeting unified HostHeap GPUVA
+            );
+            // SAFETY: `cbv_ptr` points to this frame's persistently mapped 256B upload buffer.
+            unsafe {
+                cbv_ptr.write(params);
+                self.pipeline.dispatch(
+                    list,
+                    count,
+                    cbv_gpu,
+                    src_slots_gpu,
+                    pt_l1_gpu,
+                    pt_l2_gpu,
+                    host_heap_gpu,
+                    host_heap_gpu,
+                    self.fallback_mask_gpu,
+                );
+            }
+            // Single global NULL UAV barrier flushes GL2 and invalidates RDNA2 K$ for direct heap reads.
+            emit_global_uav_barrier(list);
+
+            self.total_slots.fetch_add(u64::from(count), Ordering::Relaxed);
+            self.total_dispatches.fetch_add(1, Ordering::Relaxed);
+            count
+        }
     }
 }
 
@@ -2728,5 +3571,358 @@ void main() {
             med_us / 1000.0
         );
         assert!(med_us < 200.0, "direct-to-heap 50k dual main+twin must be < 200us, got {med_us:.2}us");
+    }
+
+    #[test]
+    fn page_table_incremental_dirty_tracking() {
+        let mut pt = GpuPageTable::new();
+        let mut l1_runs = Vec::new();
+        let mut l2_blocks = Vec::new();
+
+        // First drain uploads full L1 directory + initial block 0.
+        assert!(pt.is_dirty());
+        assert!(pt.drain_dirty(&mut l1_runs, &mut l2_blocks));
+        assert_eq!(l1_runs, vec![(0, L1_ENTRIES as u32)]);
+        assert_eq!(l2_blocks, vec![0]);
+        assert!(!pt.is_dirty());
+        assert!(!pt.drain_dirty(&mut l1_runs, &mut l2_blocks));
+
+        // Map 8 MiB spanning 2 adjacent L1 entries -> 1 contiguous L1 run of length 2 + 2 L2 blocks.
+        assert!(pt.map_region(0x0000_0005_0000_0000, 0x0000_0010_0000_0000, 8 * 1024 * 1024, PT_FLAG_IN_PLACE));
+        assert!(pt.drain_dirty(&mut l1_runs, &mut l2_blocks));
+        let l1_base = (0x0000_0005_0000_0000u64 >> L1_SHIFT) as u32;
+        assert_eq!(l1_runs, vec![(l1_base, 2)]);
+        assert_eq!(l2_blocks, vec![1, 2]);
+        assert!(!pt.is_dirty());
+
+        // Idempotent re-map of identical bytes -> 0 dirty blocks!
+        assert!(pt.map_region(0x0000_0005_0000_0000, 0x0000_0010_0000_0000, 8 * 1024 * 1024, PT_FLAG_IN_PLACE));
+        assert!(!pt.is_dirty());
+
+        // Overwrite first 64 KiB page -> 0 L1 dwords dirty, only block 1 dirty!
+        assert!(pt.map_region(0x0000_0005_0000_0000, 0x0000_0020_0000_0000, 64 * 1024, PT_FLAG_IN_PLACE));
+        assert!(pt.drain_dirty(&mut l1_runs, &mut l2_blocks));
+        assert!(l1_runs.is_empty());
+        assert_eq!(l2_blocks, vec![1]);
+
+        // Unmap second 4 MiB half -> 0 L1 dwords dirty, only block 2 dirty!
+        pt.unmap_region(0x0000_0005_0040_0000, 4 * 1024 * 1024);
+        assert!(pt.drain_dirty(&mut l1_runs, &mut l2_blocks));
+        assert!(l1_runs.is_empty());
+        assert_eq!(l2_blocks, vec![2]);
+        assert_eq!(pt.lookup(0x0000_0005_0040_0000), None);
+    }
+
+    /// Live RX 6800 end-to-end test for production `GpuRelocEngine`:
+    /// exercises 2 simulated frames with dirty incremental PT updates, parallel multi-threaded
+    /// lock-free `RelocBatchRing::enqueue`, direct Root UAV `record_prelude` into a live
+    /// shader-visible `ID3D12DescriptorHeap`, consumer compute shader magic verification,
+    /// `RELOC_FLAG_TWIN_IN_MAIN` twin verification, and empty-frame 0-GPU-work fast path.
+    #[test]
+    fn gpu_reloc_engine_two_frame_multithread_direct_heap_on_rx6800() {
+        let mut gpu = TestGpu::open_hw(false).expect("live hardware D3D12 GPU required (AMD RX 6800)");
+        let profile = probe_amd_driver_profile(&gpu.device)
+            .expect("live AMD RDNA2 amdxc64 descriptor layout probe must succeed on RX 6800");
+        let engine = GpuRelocEngine::new(&gpu.device, profile)
+            .expect("GpuRelocEngine::new must succeed on RX 6800");
+
+        // Verify VRAM PT footprint (~4.06 MiB for 16 GiB arenas: 64 KiB L1 + 4 MiB L2).
+        assert_eq!(engine.vram_pt_bytes(), 65_536 + 4 * 1024 * 1024);
+
+        // Create live shader-visible descriptor heap (256 slots: main [0..128), twins [128..256)).
+        let sv_heap: ID3D12DescriptorHeap = unsafe {
+            gpu.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 256,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("sv_heap")
+        };
+        let sv_cpu = unsafe { sv_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let sv_gpu = unsafe { sv_heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        let (sv_rec, _) = probe_amd_linear_bases(sv_cpu, 32, &[0, 10, 11, 138, 139, 255])
+            .expect("sv_heap linear bases");
+
+        // Empty prelude must return 0 and emit 0 GPU work / 0 dispatches.
+        gpu.run_and_wait(|list, _| {
+            assert_eq!(engine.record_prelude(list, sv_gpu, 128, false, true), 0);
+        });
+        assert_eq!(engine.stats(), (0, 0));
+
+        // Create two distinct VRAM data buffers with distinct magic payloads at +256 and +512.
+        let mut data_a = vec![0u32; 256];
+        data_a[64..68].copy_from_slice(&[0x1111_AAAA, 0x2222_BBBB, 0x3333_CCCC, 0x4444_DDDD]);
+        data_a[128..132].copy_from_slice(&[0x5555_EEEE, 0x6666_FFFF, 0x7777_0001, 0x8888_0002]);
+        let mut data_b = vec![0u32; 256];
+        data_b[64..68].copy_from_slice(&[0xDEAD_BEEF, 0xCAFE_BABE, 0x1337_C0DE, 0x4242_7777]);
+        data_b[128..132].copy_from_slice(&[0xA1B2_C3D4, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF01]);
+
+        let up_a = gpu.upload_bytes(unsafe {
+            std::slice::from_raw_parts(data_a.as_ptr().cast::<u8>(), data_a.len() * 4)
+        });
+        let up_b = gpu.upload_bytes(unsafe {
+            std::slice::from_raw_parts(data_b.as_ptr().cast::<u8>(), data_b.len() * 4)
+        });
+        let buf_a = gpu.make_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            65_536,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let buf_b = gpu.make_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            65_536,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let (buf_a_gpu, buf_b_gpu) = unsafe { (buf_a.GetGPUVirtualAddress(), buf_b.GetGPUVirtualAddress()) };
+        gpu.run_and_wait(|list, _| {
+            unsafe {
+                list.CopyBufferRegion(&buf_a, 0, &up_a, 0, (data_a.len() * 4) as u64);
+                list.CopyBufferRegion(&buf_b, 0, &up_b, 0, (data_b.len() * 4) as u64);
+            }
+            transition_buf(list, &buf_a, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ);
+            transition_buf(list, &buf_b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ);
+        });
+
+        // Consumer compute shader reading CBV(b0) at slot 10 and ByteAddressBuffer(t0) at slot 11.
+        const CONSUMER_HLSL: &str = r#"
+#define RS "DescriptorTable(CBV(b0), SRV(t0)), UAV(u0)"
+cbuffer TestCbv : register(b0) { uint4 cb_data; };
+ByteAddressBuffer test_srv : register(t0);
+RWByteAddressBuffer out_buf : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    out_buf.Store4(0, cb_data);
+    out_buf.Store4(16, test_srv.Load4(0));
+}
+"#;
+        let bc = crate::host::compile(CONSUMER_HLSL, s!("main"), s!("cs_5_1")).expect("consumer compile");
+        let (consumer_root, consumer_pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &bc).expect("consumer root");
+            let pso: ID3D12PipelineState = gpu
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bc.as_ptr().cast(),
+                        BytecodeLength: bc.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("consumer pso");
+            (root, pso)
+        };
+        let out_vram = gpu.make_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let out_rb = gpu.make_buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let out_gpu = unsafe { out_vram.GetGPUVirtualAddress() };
+
+        // ==================== FRAME 1 ====================
+        // Map Xbox VA `0x05_0000_0000 -> buf_a_gpu` (64 KiB).
+        assert!(engine.map_region(0x0000_0005_0000_0000, buf_a_gpu, 65_536, PT_FLAG_IN_PLACE));
+
+        // 4 parallel recording threads lock-free enqueue 64 descriptors (16 each) into Frame 1 ring!
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let eng = &engine;
+                s.spawn(move || {
+                    for k in 0..16u32 {
+                        let dst = t * 16 + k;
+                        let slot = if dst == 10 {
+                            XboxDescSlot::cbv(0x0000_0005_0000_0100, 256).with_dst_slot(10)
+                        } else if dst == 11 {
+                            XboxDescSlot::placed_buffer_srv(0x0000_0005_0000_0200, 256, false).with_dst_slot(11)
+                        } else if (dst & 1) == 0 {
+                            XboxDescSlot::cbv(0x0000_0005_0000_0100, 256).with_dst_slot(dst)
+                        } else {
+                            XboxDescSlot::placed_buffer_srv(0x0000_0005_0000_0200, 256, false).with_dst_slot(dst)
+                        };
+                        assert!(eng.enqueue(slot).is_some());
+                    }
+                });
+            }
+        });
+        assert_eq!(engine.pending_count(), 64);
+
+        // Record Frame 1 prelude (`native_cbv_256=true, emit_twins=false`) + consumer shader!
+        gpu.run_and_wait(|list, _| {
+            let relocated = engine.record_prelude(list, sv_gpu, 128, false, true);
+            assert_eq!(relocated, 64);
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(sv_heap.clone())]);
+                list.SetComputeRootSignature(&consumer_root);
+                list.SetPipelineState(&consumer_pso);
+                list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: sv_gpu + 10 * 32 });
+                list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                list.Dispatch(1, 1, 1);
+            }
+            transition_buf(list, &out_vram, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            unsafe { list.CopyBufferRegion(&out_rb, 0, &out_vram, 0, 32) };
+            transition_buf(list, &out_vram, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        });
+        assert_eq!(engine.pending_count(), 0);
+        let f1_pt_counts = engine.pt_dirty_upload_counts();
+        assert_eq!(f1_pt_counts.0, L1_ENTRIES as u64, "Frame 1 initial upload initializes full L1");
+        assert_eq!(f1_pt_counts.1, 2, "Frame 1 uploads only dummy block 0 + newly mapped block 1");
+
+        let mut got_f1 = [0u32; 8];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            out_rb.Map(0, None, Some(&mut ptr)).expect("Map out_rb f1");
+            std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), got_f1.as_mut_ptr(), 8);
+            out_rb.Unmap(0, None);
+        }
+        assert_eq!(
+            got_f1,
+            [
+                0x1111_AAAA, 0x2222_BBBB, 0x3333_CCCC, 0x4444_DDDD,
+                0x5555_EEEE, 0x6666_FFFF, 0x7777_0001, 0x8888_0002,
+            ],
+            "Frame 1 consumer shader must read exact buf_a magic values"
+        );
+
+        // ==================== FRAME 2 ====================
+        // Incremental dirty PT update:
+        // - Unmap + remap `0x05_0000_0000 -> buf_b_gpu` (0 dirty L1 dwords, 1 dirty L2 block!)
+        // - Map brand-new `0x06_0000_0000 -> buf_a_gpu` (1 dirty L1 dword, 1 dirty L2 block!)
+        engine.unmap_region(0x0000_0005_0000_0000, 65_536);
+        assert!(engine.map_region(0x0000_0005_0000_0000, buf_b_gpu, 65_536, PT_FLAG_IN_PLACE));
+        assert!(engine.map_region(0x0000_0006_0000_0000, buf_a_gpu, 65_536, PT_FLAG_IN_PLACE));
+
+        // 4 parallel threads lock-free enqueue 64 descriptors overwriting the SAME slots 10 & 11:
+        //   slot 10 = CBV @ 0x05_0000_0100 (now remapped to buf_b +256 -> DEADBEEF...)
+        //   slot 11 = Raw SRV @ 0x06_0000_0200 (newly mapped to buf_a +512 -> 5555EEEE...)
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let eng = &engine;
+                s.spawn(move || {
+                    for k in 0..16u32 {
+                        let dst = t * 16 + k;
+                        let slot = if dst == 10 {
+                            XboxDescSlot::cbv(0x0000_0005_0000_0100, 256).with_dst_slot(10)
+                        } else if dst == 11 {
+                            XboxDescSlot::placed_buffer_srv(0x0000_0006_0000_0200, 256, false).with_dst_slot(11)
+                        } else {
+                            XboxDescSlot::placed_buffer_srv(0x0000_0005_0000_0200, 256, false).with_dst_slot(dst)
+                        };
+                        assert!(eng.enqueue(slot).is_some());
+                    }
+                });
+            }
+        });
+        assert_eq!(engine.pending_count(), 64);
+
+        // Record Frame 2 prelude (`emit_twins=true, native_cbv_256=false`) + consumer shader!
+        gpu.run_and_wait(|list, _| {
+            let relocated = engine.record_prelude(list, sv_gpu, 128, true, false);
+            assert_eq!(relocated, 64);
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(sv_heap.clone())]);
+                list.SetComputeRootSignature(&consumer_root);
+                list.SetPipelineState(&consumer_pso);
+                list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: sv_gpu + 10 * 32 });
+                list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                list.Dispatch(1, 1, 1);
+            }
+            transition_buf(list, &out_vram, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            unsafe { list.CopyBufferRegion(&out_rb, 0, &out_vram, 0, 32) };
+            transition_buf(list, &out_vram, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        });
+
+        let f2_pt_counts = engine.pt_dirty_upload_counts();
+        assert_eq!(
+            f2_pt_counts.0 - f1_pt_counts.0,
+            1,
+            "Frame 2 incremental upload must copy ONLY 1 newly dirty L1 dword"
+        );
+        assert_eq!(
+            f2_pt_counts.1 - f1_pt_counts.1,
+            2,
+            "Frame 2 incremental upload must copy ONLY 2 dirty 1 KiB L2 blocks"
+        );
+
+        let mut got_f2 = [0u32; 8];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            out_rb.Map(0, None, Some(&mut ptr)).expect("Map out_rb f2");
+            std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), got_f2.as_mut_ptr(), 8);
+            out_rb.Unmap(0, None);
+        }
+        assert_eq!(
+            got_f2,
+            [
+                0xDEAD_BEEF, 0xCAFE_BABE, 0x1337_C0DE, 0x4242_7777,
+                0x5555_EEEE, 0x6666_FFFF, 0x7777_0001, 0x8888_0002,
+            ],
+            "Frame 2 consumer shader must see remapped buf_b CBV + new buf_a SRV with 0 stale K$ reads"
+        );
+
+        // Verify `RELOC_FLAG_TWIN_IN_MAIN` wrote exact raw twin descriptors at slots `128 + 10` & `128 + 11`!
+        let mut twin10 = [0u8; 32];
+        let mut twin11 = [0u8; 32];
+        assert!(crate::host::read_into((sv_rec + (128 + 10) * 32) as *const u8, &mut twin10));
+        assert!(crate::host::read_into((sv_rec + (128 + 11) * 32) as *const u8, &mut twin11));
+        assert_eq!(twin10, make_amd_buffer_rec(buf_b_gpu + 256, 256, profile.raw_srv_flags));
+        assert_eq!(twin11, make_amd_buffer_rec(buf_a_gpu + 512, 256, profile.raw_srv_flags));
+
+        // ==================== FRAME 3 (CLEAN PT) ====================
+        // Enqueue 2 slots without touching PT -> 0 dirty PT bytes copied!
+        assert!(engine
+            .enqueue_batch(&[
+                XboxDescSlot::cbv(0x0000_0005_0000_0200, 256).with_dst_slot(10),
+                XboxDescSlot::placed_buffer_srv(0x0000_0005_0000_0100, 256, false).with_dst_slot(11),
+            ])
+            .is_some());
+        gpu.run_and_wait(|list, _| {
+            assert_eq!(engine.record_prelude(list, sv_gpu, 128, false, true), 2);
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(sv_heap.clone())]);
+                list.SetComputeRootSignature(&consumer_root);
+                list.SetPipelineState(&consumer_pso);
+                list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: sv_gpu + 10 * 32 });
+                list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                list.Dispatch(1, 1, 1);
+            }
+            transition_buf(list, &out_vram, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            unsafe { list.CopyBufferRegion(&out_rb, 0, &out_vram, 0, 32) };
+            transition_buf(list, &out_vram, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        });
+        assert_eq!(
+            engine.pt_dirty_upload_counts(),
+            f2_pt_counts,
+            "Clean PT frame must upload 0 L1 dwords and 0 L2 blocks"
+        );
+        let mut got_f3 = [0u32; 8];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            out_rb.Map(0, None, Some(&mut ptr)).expect("Map out_rb f3");
+            std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), got_f3.as_mut_ptr(), 8);
+            out_rb.Unmap(0, None);
+        }
+        assert_eq!(
+            got_f3,
+            [
+                0xA1B2_C3D4, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF01,
+                0xDEAD_BEEF, 0xCAFE_BABE, 0x1337_C0DE, 0x4242_7777,
+            ],
+            "Frame 3 clean-PT dispatch must read exact swapped buf_b payloads"
+        );
+        assert_eq!(engine.stats(), (130, 3));
+        eprintln!(
+            "LEAP2_ENGINE_LIVE_OK: 3 frames (64+64+2=130 slots, 3 dispatches, 4-thread lock-free ring, incremental PT delta=+1 L1 dw / +2 L2 blks, clean frame=0 PT copies, twin+consumer=100% EXACT)"
+        );
     }
 }

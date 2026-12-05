@@ -441,6 +441,13 @@ pub(crate) struct HostHeap {
     /// Startup-verified AMD RDNA2 direct GPU-BAR descriptor layout for zero-COM
     /// raw buffer SRV/CBV synthesis and direct 32-byte descriptor copies.
     amd_direct: Option<AmdDirectHeap>,
+    /// Opt-in GPU descriptor relocation engine (`VICTORY_GPU_DESC_RELOC=1 &&
+    /// amd_direct.is_some() && !debug_layer_active`); `None` by default (0 overhead).
+    gpu_reloc: Option<crate::gpu_desc_reloc::d3d12::GpuRelocEngine>,
+    /// Per-heap telemetry: total descriptor slots relocated via [`Self::gpu_reloc_dispatch_prelude`].
+    gpu_reloc_slots: std::sync::atomic::AtomicU64,
+    /// Per-heap telemetry: total prelude compute dispatches recorded on this heap.
+    gpu_reloc_dispatches: std::sync::atomic::AtomicU64,
     /// Per-slot dirty bitset for the main half's secondary descriptor array
     /// (`amd.sec_base`): 0 means `sec_base[slot]` is known-zero from startup,
     /// eliminating ~99.9% of GPU-BAR `sec_base` writes.
@@ -578,6 +585,42 @@ pub(crate) struct HostHeap {
 /// Since the last frame line: writes that left `placed` alone
 /// ([`spans_quick`]), writes that took its lock.
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Periodic GPU descriptor relocator telemetry (`VICTORY_GPU_DESC_RELOC=1`):
+/// total descriptor slots relocated and compute prelude dispatches across all `HostHeap`s.
+pub(crate) static GPU_RELOC_SLOTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static GPU_RELOC_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Takes and resets periodic `(gpu_reloc_slots, gpu_reloc_dispatches)` telemetry counters.
+#[allow(dead_code)]
+pub(crate) fn gpu_reloc_stats_take() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        GPU_RELOC_SLOTS.swap(0, Relaxed),
+        GPU_RELOC_DISPATCHES.swap(0, Relaxed),
+    )
+}
+
+/// Non-destructive snapshot of `(gpu_reloc_slots, gpu_reloc_dispatches)` telemetry counters.
+#[allow(dead_code)]
+pub(crate) fn gpu_reloc_stats_snapshot() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        GPU_RELOC_SLOTS.load(Relaxed),
+        GPU_RELOC_DISPATCHES.load(Relaxed),
+    )
+}
+
+/// True when the D3D12 Debug Layer (`d3d12SDKLayers.dll`) is active on `device`.
+/// Direct-to-heap Root UAV writes (`VICTORY_GPU_DESC_RELOC=1`) are strictly disabled
+/// whenever the Debug Layer is active so validation never rejects descriptor-heap GPUVAs.
+#[inline]
+fn debug_layer_active(device: &ID3D12Device) -> bool {
+    use windows::core::Interface;
+    device.cast::<ID3D12InfoQueue>().is_ok()
+}
 
 fn spans_quick() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -2753,6 +2796,41 @@ impl HostHeap {
                 })
             })
             .flatten();
+        // Strictly opt-in (`VICTORY_GPU_DESC_RELOC=1`, default OFF = 0): single `OnceLock<bool>`
+        // fast exit on default runs, gated on `amd_direct.is_some() && !debug_layer_active`.
+        let gpu_reloc = if crate::gpu_desc_reloc::enabled()
+            && !sampler
+            && let Some(amd) = amd_direct
+            && !debug_layer_active(&host.device)
+        {
+            let profile = crate::gpu_desc_reloc::AmdDriverProfile {
+                raw_srv_flags: amd.driver.raw_srv_flags,
+                raw_4b_ok: amd.driver.raw_4b_ok,
+                cbv_flags: amd.driver.cbv_flags,
+                null_cbv_rec: amd.driver.null_cbv_rec,
+                null_raw_rec: amd.driver.null_raw_rec,
+                null_view_rec: amd.driver.null_view_rec,
+            };
+            match crate::gpu_desc_reloc::d3d12::GpuRelocEngine::new(&host.device, profile) {
+                Ok(engine) => {
+                    tracing::info!(
+                        host_heap_gpu = format_args!("{gpu:#018x}"),
+                        raw_base = raw,
+                        "GPU descriptor relocator (VICTORY_GPU_DESC_RELOC=1): active on HostHeap"
+                    );
+                    Some(engine)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "GPU descriptor relocator (VICTORY_GPU_DESC_RELOC=1): init failed, falling back to CPU"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let sec_dirty = if amd_direct.is_some() {
             (0..((count + extra) as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -2801,6 +2879,9 @@ impl HostHeap {
             dynamic: dyn_slots,
             sampler,
             amd_direct,
+            gpu_reloc,
+            gpu_reloc_slots: std::sync::atomic::AtomicU64::new(0),
+            gpu_reloc_dispatches: std::sync::atomic::AtomicU64::new(0),
             sec_dirty,
             raw,
             twin_count,
@@ -5020,6 +5101,103 @@ impl HostHeap {
         self.amd_direct.is_some()
     }
 
+    /// True when opt-in GPU descriptor relocation (`VICTORY_GPU_DESC_RELOC=1 &&
+    /// amd_direct.is_some() && !debug_layer_active`) is active on this heap.
+    /// Default (`VICTORY_GPU_DESC_RELOC=0`) exits on a single `OnceLock<bool>` load.
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn gpu_reloc_active(&self) -> bool {
+        crate::gpu_desc_reloc::enabled() && self.gpu_reloc.is_some()
+    }
+
+    /// Registers an Xbox VA -> PC GPUVA arena mapping in this heap's GPU page table.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn gpu_reloc_map_region(&self, xbox_va: u64, pc_gpuva: u64, size_bytes: u64, flags: u32) -> bool {
+        if !crate::gpu_desc_reloc::enabled() {
+            return false;
+        }
+        self.gpu_reloc
+            .as_ref()
+            .is_some_and(|e| e.map_region(xbox_va, pc_gpuva, size_bytes, flags))
+    }
+
+    /// Unmaps an Xbox VA range from this heap's GPU page table.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn gpu_reloc_unmap_region(&self, xbox_va: u64, size_bytes: u64) {
+        if !crate::gpu_desc_reloc::enabled() {
+            return;
+        }
+        if let Some(ref engine) = self.gpu_reloc {
+            engine.unmap_region(xbox_va, size_bytes);
+        }
+    }
+
+    /// Lock-free enqueue of one packed 32-byte `XboxDescSlot` targeting `dst_slot` in
+    /// this `HostHeap`'s GPU descriptor relocation ring (`VICTORY_GPU_DESC_RELOC=1`).
+    ///
+    /// Returns `false` with zero overhead when `VICTORY_GPU_DESC_RELOC=0` (single
+    /// `OnceLock<bool>` check), when `amd_direct` / non-debug-layer gating is inactive,
+    /// when `dst_slot` is out of bounds, or when the frame's 65,536-slot ring is full.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn gpu_reloc_enqueue(&self, dst_slot: u32, slot: crate::gpu_desc_reloc::XboxDescSlot) -> bool {
+        if !crate::gpu_desc_reloc::enabled() {
+            return false;
+        }
+        let Some(ref engine) = self.gpu_reloc else {
+            return false;
+        };
+        if dst_slot >= self.count.saturating_add(self.dynamic) {
+            return false;
+        }
+        engine.enqueue(slot.with_dst_slot(dst_slot)).is_some()
+    }
+
+    /// Records the pre-draw GPU descriptor relocation compute prelude directly onto this
+    /// `HostHeap`'s shader-visible GPUVA (`self.gpu`) and emits one global NULL UAV barrier
+    /// for RDNA2 K$ coherency.
+    ///
+    /// Returns the number of relocated slots (`0` with zero GPU work when disabled or empty).
+    #[inline]
+    #[allow(dead_code)]
+    pub fn gpu_reloc_dispatch_prelude(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        emit_twins: bool,
+        native_cbv_256: bool,
+    ) -> u32 {
+        if !crate::gpu_desc_reloc::enabled() {
+            return 0;
+        }
+        let Some(ref engine) = self.gpu_reloc else {
+            return 0;
+        };
+        let effective_twins = emit_twins && self.raw != 0;
+        let relocated =
+            engine.record_prelude(list, self.gpu, self.raw, effective_twins, native_cbv_256);
+        if relocated > 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.gpu_reloc_slots.fetch_add(u64::from(relocated), Relaxed);
+            self.gpu_reloc_dispatches.fetch_add(1, Relaxed);
+            GPU_RELOC_SLOTS.fetch_add(u64::from(relocated), Relaxed);
+            GPU_RELOC_DISPATCHES.fetch_add(1, Relaxed);
+        }
+        relocated
+    }
+
+    /// Per-heap cumulative `(gpu_reloc_slots, gpu_reloc_dispatches)` telemetry counters.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn gpu_reloc_telemetry(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.gpu_reloc_slots.load(Relaxed),
+            self.gpu_reloc_dispatches.load(Relaxed),
+        )
+    }
+
     /// True when raw twin slots exist for the entire contiguous range `first..first+n`.
     #[inline(always)]
     pub(crate) fn has_raw_twins_for(&self, first: u32, n: u32) -> bool {
@@ -5038,7 +5216,8 @@ impl HostHeap {
     /// - `0`: `PORT_CBV=0` (and `VICTORY_NATIVE_CBV_256=0`)
     /// - `1`: `PORT_CBV=1`, `in_place_on() == false`
     /// - `2..=4`: `PORT_CBV=1`, `in_place_on() == true`, `shadow_mode = cbv_mode - 2`
-    /// - `5`: `PORT_CBV=0` + `VICTORY_NATIVE_CBV_256=1` (single 32B native CBV write, 0 twin writes)
+    /// - `5`: `PORT_CBV=0` + `VICTORY_NATIVE_CBV_256=1` (single 32B native CBV write, 0 twin writes,
+    ///   covering both `in_place` and `shadow_mode == 2` carded non-GPU-written shadows)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_ephemeral_direct(
         &self,
@@ -5070,7 +5249,11 @@ impl HostHeap {
             if cbv_mode < 2 || (!native_256 && !has_twins) {
                 return EphemeralDirect::Fallback;
             }
-            let smode = if native_256 { 0 } else { cbv_mode - 2 };
+            let smode = if native_256 {
+                native_256_shadow_mode()
+            } else {
+                cbv_mode - 2
+            };
             let want_native_bit = if native_256 { CBV_KIND_NATIVE_256 } else { 0 };
             let set = ListViews::cbv_set(key);
             let base = set * CBV_MRU_WAYS;
@@ -5239,9 +5422,15 @@ impl HostHeap {
                             if table_sec_dirty {
                                 self.clear_sec_if_dirty(amd, index);
                             }
-                            let (tq0, tq1) = mru.twin_qwords(&amd.driver);
-                            batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
-                            batch.push_twin_set(self, index);
+                            if native_256 {
+                                if table_twins_dirty {
+                                    self.clear_twin_into(index, batch, true);
+                                }
+                            } else {
+                                let (tq0, tq1) = mru.twin_qwords(&amd.driver);
+                                batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                                batch.push_twin_set(self, index);
+                            }
                             if mru.ready_recording == recording
                                 && mru.ready_epoch == write_epoch_u32
                                 && mru.ready_wgen == wgen_u32
@@ -5301,11 +5490,7 @@ impl HostHeap {
                 ShadowSource::Found(s) => s,
             };
             let in_place = shadow_ref.in_place();
-            if native_256 {
-                if !in_place {
-                    return EphemeralDirect::Fallback;
-                }
-            } else if !in_place && !shadow_ref.cbv_shadow_ok(smode, address, u64::from(size)) {
+            if !in_place && !shadow_ref.cbv_shadow_ok(smode, address, u64::from(size)) {
                 return EphemeralDirect::Fallback;
             }
             let offset = shadow_ref.offset(address);
@@ -5313,34 +5498,24 @@ impl HostHeap {
             if offset >= width {
                 return EphemeralDirect::Fallback;
             }
+            let avail_bytes = width - offset;
             let gpu = shadow_ref.gpu(address);
             if gpu >> 48 != 0 {
                 return EphemeralDirect::Fallback;
             }
             let want_cbv_bytes = constant_bytes(size);
-            let cbv_size = if gpu.is_multiple_of(256) {
-                want_cbv_bytes.min(((width - offset) & !255) as u32)
-            } else {
-                0
-            };
             if native_256 {
-                // Opt-in native 256B mode (`PORT_CBV=0`): require full 256B-aligned
-                // CBV coverage + verified AMD CBV descriptor flags; write ONLY main_rec.
-                if cbv_size < want_cbv_bytes || cbv_size == 0 {
-                    return EphemeralDirect::Fallback;
-                }
-                let Some((stride_hi, cbv_flags)) = amd.driver.cbv_flags else {
+                // Opt-in native 256B mode (`PORT_CBV=0`): handles both `in_place` and
+                // `shadow_mode == 2` carded non-GPU-written shadows whenever
+                // `(host_gpuva & 0xFF) == 0 && aligned_size <= avail_bytes`, writing
+                // ONLY `main_rec` (0 raw twin writes). Unaligned `<256B` or OOB CBVs
+                // safely fall back to staging/port_cbv logic.
+                let Some((mq0, mq1, main_cbv_blocks)) =
+                    encode_native_256_cbv(&amd.driver, gpu, avail_bytes, size)
+                else {
                     return EphemeralDirect::Fallback;
                 };
-                let Ok(main_cbv_blocks) = u16::try_from(cbv_size / 16) else {
-                    return EphemeralDirect::Fallback;
-                };
-                batch.push_amd_main_qwords(
-                    self,
-                    index,
-                    gpu | stride_hi,
-                    u64::from(main_cbv_blocks) | (u64::from(cbv_flags) << 32),
-                );
+                batch.push_amd_main_qwords(self, index, mq0, mq1);
                 if table_sec_dirty {
                     self.clear_sec_if_dirty(amd, index);
                 }
@@ -5365,26 +5540,44 @@ impl HostHeap {
                         )
                     }
                     ShadowSource::Fast(hit) => {
-                        let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, write_epoch);
-                        (
-                            EphemeralDirect::CbvNative256(size),
-                            Some(shadow),
-                            CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE,
-                        )
-                    }
-                    ShadowSource::Found(shadow) => {
-                        let is_primary = session.views.note_in_place_shadow(&shadow, address, cur_sg, recording, list);
-                        if is_primary {
-                            (
-                                EphemeralDirect::CbvNative256Primary(size),
-                                None,
-                                CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE | CBV_KIND_IS_PRIMARY,
-                            )
-                        } else {
+                        if in_place {
+                            let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, write_epoch);
                             (
                                 EphemeralDirect::CbvNative256(size),
                                 Some(shadow),
                                 CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE,
+                            )
+                        } else {
+                            let shadow = session.views.fast_shadow_arc(hit).clone();
+                            (
+                                EphemeralDirect::CbvShadow(shadow.clone(), address, size),
+                                Some(shadow),
+                                CBV_KIND_NATIVE_256 | CBV_KIND_SHADOW,
+                            )
+                        }
+                    }
+                    ShadowSource::Found(shadow) => {
+                        if in_place {
+                            let is_primary = session.views.note_in_place_shadow(&shadow, address, cur_sg, recording, list);
+                            if is_primary {
+                                (
+                                    EphemeralDirect::CbvNative256Primary(size),
+                                    None,
+                                    CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE | CBV_KIND_IS_PRIMARY,
+                                )
+                            } else {
+                                (
+                                    EphemeralDirect::CbvNative256(size),
+                                    Some(shadow),
+                                    CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE,
+                                )
+                            }
+                        } else {
+                            session.views.remember_recent_shadow(&shadow, address, cur_sg);
+                            (
+                                EphemeralDirect::CbvShadow(shadow.clone(), address, size),
+                                Some(shadow),
+                                CBV_KIND_NATIVE_256 | CBV_KIND_SHADOW,
                             )
                         }
                     }
@@ -5407,7 +5600,7 @@ impl HostHeap {
                         shadow: mru_shadow,
                         checked_sg: cur_sg,
                         ready_epoch: if is_primary_cbv { 0 } else { write_epoch_u32 },
-                        ready_wgen: 0,
+                        ready_wgen: if in_place { 0 } else { wgen_u32 },
                         cbv_size: size,
                         twin_bytes: 0,
                         main_cbv_blocks,
@@ -5416,6 +5609,11 @@ impl HostHeap {
                 );
                 return res;
             }
+            let cbv_size = if gpu.is_multiple_of(256) {
+                want_cbv_bytes.min((avail_bytes & !255).min(u64::from(u32::MAX)) as u32)
+            } else {
+                0
+            };
             let raw_aligned = if amd.driver.raw_4b_ok {
                 offset.is_multiple_of(4)
             } else {
@@ -12575,7 +12773,12 @@ pub(crate) fn sync_cached_table_cbvs(
     let write_epoch_u32 = write_epoch as u32;
     let wgen_u32 = wgen as u32;
     let smode = if shadow_cbv_mask != 0 {
-        crate::port_cbv::shadow_mode()
+        let m = crate::port_cbv::shadow_mode();
+        if m == 0 && !crate::port_cbv::on() && crate::port_cbv::native_256_on() {
+            native_256_shadow_mode()
+        } else {
+            m
+        }
     } else {
         0
     };
@@ -12743,7 +12946,7 @@ pub(crate) fn sync_cached_table_cbvs(
                     let base = set * CBV_MRU_WAYS;
                     if let Some(way) = plru8_find(&views.cbv_keys[set], key) {
                         let slot_idx = base + way;
-                        if views.cbv_mru[slot_idx].kind == CBV_KIND_SHADOW {
+                        if (views.cbv_mru[slot_idx].kind & !CBV_KIND_NATIVE_256) == CBV_KIND_SHADOW {
                             let removed = {
                                 let mru = &mut views.cbv_mru[slot_idx];
                                 if mru.checked_sg != cur_sg {
@@ -13143,6 +13346,51 @@ fn expand_amd_buffer_rec(rec16: [u8; 16]) -> [u8; 32] {
 #[inline(always)]
 fn make_amd_buffer_rec(qword0: u64, word2: u32, word3: u32) -> [u8; 32] {
     expand_amd_buffer_rec(make_amd_buffer_rec16(qword0, word2, word3))
+}
+
+/// Effective `shadow_mode` for `VICTORY_NATIVE_CBV_256=1` (`PORT_CBV=0`):
+/// defaults to `2` (carded non-GPU-written shadows eligible for direct 256B
+/// single-descriptor native CBVs with 0 raw twin writes) unless `VICTORY_PORT_CBV_SHADOW`
+/// explicitly overrides it (`"0"` = in-place only, `"1"` = all carded shadows).
+#[inline]
+fn native_256_shadow_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PORT_CBV_SHADOW").ok().as_deref() {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Pure validation and AMD RDNA2 hardware `s#` encoding for the single-descriptor
+/// 256B-aligned native CBV fast path (`VICTORY_NATIVE_CBV_256=1`, 0 twin writes).
+///
+/// Returns `Some((qword0, qword1, main_cbv_blocks))` whenever:
+/// - `host_gpuva` is a valid 48-bit GPUVA aligned to 256 bytes (`(host_gpuva & 0xFF) == 0`),
+/// - `aligned_size = constant_bytes(size) > 0` fits within `avail_bytes`, and
+/// - verified `driver.cbv_flags` are present.
+/// Returns `None` for `<256B`-aligned or out-of-bounds CBVs so callers safely fall back.
+#[inline]
+fn encode_native_256_cbv(
+    driver: &AmdDirectDriver,
+    host_gpuva: u64,
+    avail_bytes: u64,
+    size: u32,
+) -> Option<(u64, u64, u16)> {
+    if (host_gpuva >> 48) != 0 || (host_gpuva & 0xFF) != 0 {
+        return None;
+    }
+    let aligned_size = constant_bytes(size);
+    if aligned_size == 0 || u64::from(aligned_size) > avail_bytes {
+        return None;
+    }
+    let (stride_hi, cbv_flags) = driver.cbv_flags?;
+    let main_cbv_blocks = u16::try_from(aligned_size / 16).ok()?;
+    Some((
+        host_gpuva | stride_hi,
+        u64::from(main_cbv_blocks) | (u64::from(cbv_flags) << 32),
+        main_cbv_blocks,
+    ))
 }
 
 #[inline(always)]
@@ -14365,5 +14613,264 @@ mod amd_direct_tests {
         assert!(!buf.contiguous);
         buf.flush_to(actual.0.as_mut_ptr() as usize);
         assert_eq!(actual.0, expected.0, "sparse 64B-aligned flush mismatch");
+    }
+
+    #[test]
+    fn native_256_shadow_mode2_emits_exact_cbv_zero_twins_and_unaligned_falls_back() {
+        // 1. Pure unit checks of `encode_native_256_cbv` boundaries & alignment.
+        let mock_driver = AmdDirectDriver {
+            raw_srv_flags: 0x3101_4fac,
+            raw_4b_ok: true,
+            cbv_flags: Some((0x0010_0000_0000_0000, 0x1101_4fac)),
+            null_cbv_rec: [0x11u8; 32],
+            null_raw_rec: [0x22u8; 32],
+            null_view_rec: [0x33u8; 32],
+        };
+        // 256B-aligned, 300B -> aligned_size = 512 <= avail_bytes = 1024 -> exact CBV s# qwords.
+        let (q0, q1, blocks) = encode_native_256_cbv(&mock_driver, 0x0000_0010_0000_0200, 1024, 300)
+            .expect("256B-aligned in-bounds CBV must encode");
+        assert_eq!(blocks, 512 / 16);
+        assert_eq!(q0, 0x0000_0010_0000_0200 | 0x0010_0000_0000_0000);
+        assert_eq!(q1, u64::from(512u32 / 16) | (u64::from(0x1101_4facu32) << 32));
+        // `<256B`-aligned offsets must fall back safely (`None`).
+        for misalign in [4u64, 16, 48, 64, 128, 240] {
+            assert_eq!(
+                encode_native_256_cbv(&mock_driver, 0x0000_0010_0000_0000 + misalign, 4096, 256),
+                None,
+                "offset +{misalign} must fall back safely"
+            );
+        }
+        // Out-of-bounds (`aligned_size > avail_bytes`), zero size, >48-bit GPUVA -> `None`.
+        assert_eq!(encode_native_256_cbv(&mock_driver, 0x0000_0010_0000_0000, 256, 300), None);
+        assert_eq!(encode_native_256_cbv(&mock_driver, 0x0000_0010_0000_0000, 4096, 0), None);
+        assert_eq!(encode_native_256_cbv(&mock_driver, 1u64 << 48, 4096, 256), None);
+
+        // 2. Live RX 6800 end-to-end verification of `HostHeap::write_ephemeral_direct` (`cbv_mode = 5`)
+        //    on a real carded `Shadow` (`!shadow.in_place() && shadow.cbv_shadow_ok(2, ...)`):
+        //    proves 256B-aligned CBVs emit the exact native CBV descriptor with 0 twin writes
+        //    (both on MRU miss and MRU hit), while `<256B`-aligned and OOB CBVs fall back safely.
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(h) = HostHeap::new(false, 4096) else {
+            return;
+        };
+        let Some(amd) = h.amd_direct else {
+            return;
+        };
+        let Some((stride_hi, cbv_flags)) = amd.driver.cbv_flags else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+
+        const SIZE: usize = 65_536;
+        // Reserve 128 KiB and commit ONLY the first 64 KiB as plain PAGE_READWRITE
+        // (not MEM_WRITE_WATCH / in_place) so `shadow::find` creates a carded shadow
+        // (`!shadow.in_place()`) and `[start + 64 KiB, start + 128 KiB)` is guaranteed
+        // uncommitted (so OOB tail CBVs cannot spill into an adjacent loose window).
+        let base = unsafe {
+            let reserved = windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                SIZE * 2,
+                windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_NOACCESS,
+            );
+            assert!(!reserved.is_null(), "VirtualAlloc(MEM_RESERVE) failed");
+            let committed = windows_sys::Win32::System::Memory::VirtualAlloc(
+                reserved,
+                SIZE,
+                windows_sys::Win32::System::Memory::MEM_COMMIT,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!committed.is_null(), "VirtualAlloc(MEM_COMMIT) failed");
+            committed
+        };
+        let start = base as u64;
+        let fake_res = base as usize;
+        crate::shadow::register(fake_res, start, SIZE as u64);
+
+        let shadow = crate::shadow::find(start, 256).expect("shadow::find must back registered buffer");
+        assert!(
+            !shadow.in_place(),
+            "test buffer must be a non-in-place shadow to exercise shadow_mode == 2"
+        );
+        assert!(
+            shadow.cbv_shadow_ok(2, start + 512, 300),
+            "carded/mapped shadow must satisfy shadow_mode == 2 when not GPU-written"
+        );
+
+        let mk_cbv_words = |addr: u64, sz: u32| -> [u32; 3] {
+            let [w1, w2] = crate::descriptor::constant_words(addr, sz).expect("inline constant words");
+            [VIEW_TAG, w1, w2]
+        };
+
+        let dst_slot = h.count; // first dynamic slot
+        let sentinel_twin = [0x5Au8; 32];
+        if h.raw != 0 {
+            // Pre-seed twin slot with sentinel bytes to prove 0 twin writes occurred!
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    sentinel_twin.as_ptr(),
+                    (amd.rec_base + (h.raw + dst_slot) as usize * 32) as *mut u8,
+                    32,
+                );
+            }
+        }
+
+        let aligned_addr = start + 512;
+        let aligned_size = 300u32; // rounds to 512B
+        let aligned_words = mk_cbv_words(aligned_addr, aligned_size);
+        let unaligned_addrs = [start + 4, start + 16, start + 64, start + 128, start + 240];
+
+        let mut batch = CopyBatch::new();
+        let mut shadows = TableShadowCollector::new(false);
+        h.with_list_views(1001, &mut batch, |session, batch| {
+            // (a) Miss on 256B-aligned carded shadow CBV -> `CbvShadow`, 1 main write, 0 twin writes!
+            let res_miss = h.write_ephemeral_direct(
+                session,
+                &list,
+                aligned_words,
+                crate::descriptor::CONSTANT,
+                dst_slot,
+                5, // native_256 (`PORT_CBV=0 + VICTORY_NATIVE_CBV_256=1`)
+                h.raw != 0,
+                1001,
+                1,
+                1,
+                false,
+                false,
+                batch,
+                &mut shadows,
+            );
+            assert!(
+                matches!(res_miss, EphemeralDirect::CbvShadow(_, a, sz) if a == aligned_addr && sz == aligned_size),
+                "expected EphemeralDirect::CbvShadow on 256B-aligned shadow_mode==2 miss"
+            );
+            assert_eq!(batch.amd_main.len, 1, "must emit exactly 1 main native CBV write");
+            assert_eq!(batch.amd_twin.len, 0, "native_256 must emit 0 raw twin writes on miss");
+            assert_eq!(batch.twin_set_len, 0, "native_256 must not mark any twin bit");
+            h.flush_copy_batch(batch);
+
+            // Verify live GPU-BAR bytes at `dst_slot` match exact AMD CBV descriptor & twin is untouched!
+            let got_main = read_32(amd.rec_base + dst_slot as usize * 32).expect("read BAR main");
+            let exp_gpu = shadow.gpu(aligned_addr);
+            assert_eq!(exp_gpu & 0xFF, 0);
+            let exp_main = make_amd_buffer_rec(exp_gpu | stride_hi, 512 / 16, cbv_flags);
+            assert_eq!(got_main, exp_main, "native_256 shadow_mode==2 main CBV descriptor mismatch");
+            if h.raw != 0 {
+                let got_twin = read_32(amd.rec_base + (h.raw + dst_slot) as usize * 32).expect("read BAR twin");
+                assert_eq!(got_twin, sentinel_twin, "native_256 must leave twin slot untouched");
+            }
+
+            // (b) Second call hits `CBV_KIND_NATIVE_256 | CBV_KIND_SHADOW` MRU -> `CbvShadowReady`, STILL 0 twin writes!
+            let res_hit = h.write_ephemeral_direct(
+                session,
+                &list,
+                aligned_words,
+                crate::descriptor::CONSTANT,
+                dst_slot,
+                5,
+                h.raw != 0,
+                1001,
+                1,
+                1,
+                false,
+                false,
+                batch,
+                &mut shadows,
+            );
+            assert!(
+                matches!(res_hit, EphemeralDirect::CbvShadowReady(sz) if sz == aligned_size),
+                "expected EphemeralDirect::CbvShadowReady on MRU hit"
+            );
+            assert_eq!(batch.amd_main.len, 1, "MRU hit must emit 1 main write");
+            assert_eq!(batch.amd_twin.len, 0, "MRU hit must emit 0 raw twin writes");
+            assert_eq!(batch.twin_set_len, 0, "MRU hit must not mark any twin bit");
+            h.flush_copy_batch(batch);
+
+            // (c) `<256B`-aligned CBVs (`+4/+16/+64/+128/+240`) on the same carded shadow must fall back safely!
+            for (k, &uaddr) in unaligned_addrs.iter().enumerate() {
+                let uwords = mk_cbv_words(uaddr, 256);
+                let res_unaligned = h.write_ephemeral_direct(
+                    session,
+                    &list,
+                    uwords,
+                    crate::descriptor::CONSTANT,
+                    dst_slot + 1 + k as u32,
+                    5,
+                    h.raw != 0,
+                    1001,
+                    1,
+                    1,
+                    false,
+                    false,
+                    batch,
+                    &mut shadows,
+                );
+                assert!(
+                    matches!(res_unaligned, EphemeralDirect::Fallback),
+                    "<256B-aligned CBV at {uaddr:#x} must fall back safely"
+                );
+                assert_eq!(batch.amd_main.len, 0);
+                assert_eq!(batch.amd_twin.len, 0);
+            }
+
+            // (d) Marking the carded shadow page GPU-written must invalidate the `shadow_mode == 2`
+            //     `native_256` MRU entry AND reject subsequent misses cleanly!
+            shadow.mark_gpu_written_range(aligned_addr, u64::from(aligned_size));
+            assert!(!shadow.cbv_shadow_ok(2, aligned_addr, u64::from(aligned_size)));
+            for attempt in 0..2 {
+                let res_gpu_written = h.write_ephemeral_direct(
+                    session,
+                    &list,
+                    aligned_words,
+                    crate::descriptor::CONSTANT,
+                    dst_slot,
+                    5,
+                    h.raw != 0,
+                    1001,
+                    1,
+                    1,
+                    false,
+                    false,
+                    batch,
+                    &mut shadows,
+                );
+                assert!(
+                    matches!(res_gpu_written, EphemeralDirect::Fallback),
+                    "GPU-written carded shadow under shadow_mode==2 must fall back safely (attempt {attempt})"
+                );
+                assert_eq!(batch.amd_main.len, 0);
+                assert_eq!(batch.amd_twin.len, 0);
+            }
+        });
+
+        drop(shadow);
+        crate::shadow::unregister(fake_res, start);
+        unsafe {
+            let _ = windows_sys::Win32::System::Memory::VirtualFree(
+                base.cast(),
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            );
+        }
+    }
+
+    #[test]
+    fn host_heap_gpu_reloc_opt_in_default_off_zero_overhead() {
+        // Default env has `VICTORY_GPU_DESC_RELOC` unset/0 -> zero-overhead OFF path.
+        if crate::gpu_desc_reloc::enabled() {
+            return;
+        }
+        let Some(h) = HostHeap::new(false, 4096) else {
+            return;
+        };
+        assert!(!h.gpu_reloc_active());
+        assert!(!h.gpu_reloc_map_region(0x05_0000_0000, 0x10_0000_0000, 65_536, 0));
+        assert!(!h.gpu_reloc_enqueue(0, crate::gpu_desc_reloc::XboxDescSlot::null()));
+        assert_eq!(h.gpu_reloc_telemetry(), (0, 0));
     }
 }

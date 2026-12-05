@@ -19,6 +19,8 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod direct;
+#[cfg(windows)]
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -134,6 +136,23 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// With `VICTORY_DIRECT_COM=1` on eligible list kinds: uncontended per-list
+    /// Direct-to-COM state (zero `Mutex` and zero `Front::words`).
+    #[cfg(windows)]
+    direct: direct::DirectState,
+}
+
+#[cfg(windows)]
+impl List {
+    #[inline]
+    fn with_state_mut<R>(&self, f: impl FnOnce(&mut crate::draw::State) -> R) -> R {
+        if self.direct.is_active() {
+            // SAFETY: Direct-to-COM lists enforce single-writer ownership between
+            // `Reset` and `Close` and exclusive submit-thread access after `Close`.
+            return unsafe { self.direct.with_state_unchecked(f) };
+        }
+        f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -154,8 +173,8 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let obj = unsafe { &*this.cast::<List>() };
+    obj.with_state_mut(|state| f(list, state));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -185,7 +204,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.with_state_mut(|s| s.tables_done());
         }
     }
 }
@@ -465,6 +484,7 @@ fn boxed_no_host(kind: u32) -> Box<List> {
         earlier: Vec::new(),
         gate: Vec::new(),
         thin: Default::default(),
+        direct: direct::DirectState::inactive(),
     })
 }
 
@@ -611,10 +631,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.with_state_mut(|s| s.replay(host));
     }
 }
 
@@ -681,11 +698,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let mut u = list.uploads.lock().unwrap_or_else(|e| e.into_inner());
             if u.is_empty() { Vec::new() } else { std::mem::take(&mut *u) }
         };
-        let tables = list
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_detached_tables();
+        let tables = list.with_state_mut(|s| s.take_detached_tables());
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -766,11 +779,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 let mut u = (*list).uploads.lock().unwrap_or_else(|e| e.into_inner());
                 if u.is_empty() { Vec::new() } else { std::mem::take(&mut *u) }
             };
-            let tables = (*list)
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take_detached_tables();
+            let tables = (*list).with_state_mut(|s| s.take_detached_tables());
             (host, uploads, tables)
         };
         let idx = taken.len();
@@ -787,6 +796,97 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             _uploads: uploads,
             _tables: tables,
         });
+    }
+    (taken, order)
+}
+
+/// Whether `this` is a Stage 4A Direct-to-COM command list (`VICTORY_DIRECT_COM=1`).
+#[cfg(windows)]
+#[inline]
+pub(crate) fn is_direct_com(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists.
+    unsafe { (*this.cast::<List>()).direct.is_active() }
+}
+
+/// Hands the already-closed [`crate::host::HostList`] (along with its uploads and
+/// detached dynamic descriptor tables) directly from a Direct-to-COM [`List`] to
+/// `queue.rs` at `ExecuteCommandLists` with zero `Recording::wait()` and zero
+/// `thin` worker synchronization.
+#[cfg(windows)]
+pub(crate) fn take_direct_host(this: This) -> Option<Detached> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: one of our Direct-to-COM lists, closed and submitted: nothing
+    // records into it until the title resets it.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !list.direct.is_active() {
+        return None;
+    }
+    let host = list.host.take()?;
+    if !list.direct.is_closed() && list.direct.release_on_close() {
+        host.close();
+    }
+    let uploads = {
+        let mut u = list.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        if u.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *u)
+        }
+    };
+    // SAFETY: list is closed and exclusively owned during submission detach.
+    let tables = unsafe { list.direct.with_state_unchecked(|s| s.take_detached_tables()) };
+    Some(Detached {
+        host,
+        _uploads: uploads,
+        _tables: tables,
+    })
+}
+
+/// Takes the already-closed host sides of a batch of Direct-to-COM lists via
+/// [`take_direct_host`], deduplicating repeated list pointers in exact submission order.
+#[cfg(windows)]
+pub(crate) fn detach_direct(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
+    let mut seen_stack: [This; 16] = [std::ptr::null(); 16];
+    let mut seen_heap: Vec<This> = if lists.len() > seen_stack.len() {
+        Vec::with_capacity(lists.len())
+    } else {
+        Vec::new()
+    };
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        if lists.len() > 1 {
+            let seen = if lists.len() <= seen_stack.len() {
+                &seen_stack[..taken.len()]
+            } else {
+                &seen_heap[..]
+            };
+            if let Some(i) = seen.iter().position(|&t| t == this) {
+                order.push(i);
+                continue;
+            }
+        }
+        let Some(detached) = take_direct_host(this) else {
+            continue;
+        };
+        let idx = taken.len();
+        order.push(idx);
+        if lists.len() > 1 {
+            if lists.len() <= seen_stack.len() {
+                seen_stack[idx] = this;
+            } else {
+                seen_heap.push(this);
+            }
+        }
+        taken.push(detached);
     }
     (taken, order)
 }
@@ -858,12 +958,43 @@ fn new_list(
     }
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
+    if direct::enabled() && direct::eligible_kind(kind) {
+        return object::hand_out(LIST, boxed_direct(kind, pipeline), iid, &LIST_IIDS, out);
+    }
+    #[cfg(windows)]
     if thin::on() {
         let mut list = boxed(kind, pipeline, true);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+}
+
+/// A Stage 4A Direct-to-COM command list (`VICTORY_DIRECT_COM=1`): records directly
+/// onto its per-list `HostList` and uncontended `DirectState` on the title thread.
+#[cfg(windows)]
+fn boxed_direct(kind: u32, pipeline: This) -> Box<List> {
+    Box::new(List {
+        object: if crate::device::newer() {
+            Object::new(&direct::NEWER_DIRECT_COM_FUNCTIONS)
+        } else {
+            Object::new(&direct::DIRECT_COM_FUNCTIONS)
+        },
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: Default::default(),
+        host: fresh_list(),
+        state: std::sync::Mutex::new(crate::draw::State::default()),
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        thin: Default::default(),
+        direct: direct::DirectState::new_active(pipeline),
+    })
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
@@ -907,6 +1038,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        direct: direct::DirectState::inactive(),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -3413,10 +3546,7 @@ fn value_written(this: This, address: u64, value: u64) {
             list.earlier.push(Part { waits, host: done });
         }
         if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+            list.with_state_mut(|s| s.replay(host));
         }
     }
     #[cfg(not(windows))]

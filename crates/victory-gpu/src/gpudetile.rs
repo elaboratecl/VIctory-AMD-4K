@@ -35,6 +35,10 @@ const MAX_SINGLE_TILED_BYTES: usize = 32 << 20;
 /// Default device-local `DEFAULT` UAV scratch ring capacity (32 MiB).
 const DEFAULT_RING_BYTES: u64 = 32 << 20;
 
+/// Persistent `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR source ring capacity (32 MiB)
+/// for opt-in `VICTORY_REBAR_DETILE=1` (`498 GB/s` CS read vs `14.26 GB/s` L0 staging).
+const REBAR_SRC_RING_BYTES: u64 = 32 << 20;
+
 /// Maximum linear footprint size for a single GPU-detiled texture (24 MiB,
 /// covering 4096x4096 BC7 + full mip chain = 21.33 MiB inside the 32 MiB ring).
 const MAX_SINGLE_LINEAR_BYTES: u64 = 24 << 20;
@@ -45,8 +49,14 @@ const FOOTPRINT_ALIGN: u64 = 512;
 /// Counters since last periodic frame-rate line:
 /// `[0]` GPU-detiled uploads, `[1]` GPU-detiled dispatches (subresources),
 /// `[2]` raw tiled staging bytes uploaded, `[3]` host linear bytes saved from staging,
-/// `[4]` ring-full CPU fallbacks, `[5]` CPU-staged uploads passed through.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `[4]` ring-full CPU fallbacks, `[5]` CPU-staged uploads passed through,
+/// `[6]` ReBAR `GPU_UPLOAD` source-ring hits, `[7]` ReBAR source-ring fallbacks to L0 `STAGING`.
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Whether the `32 MiB` `GPU_UPLOAD` detile source ring is opted in (`VICTORY_REBAR_DETILE=1`, default `0`).
+pub(crate) fn rebar_src_on() -> bool {
+    crate::rebar_arena::detile_ring_enabled()
+}
 
 /// Whether GPU compute detiling is enabled (`VICTORY_GPU_DETILE=0` disables it).
 pub(crate) fn on() -> bool {
@@ -546,13 +556,184 @@ impl ScratchRing {
     }
 }
 
+/// WC-safe copy from L0 `UPLOAD` staging (`src`) into L1 `GPU_UPLOAD` ReBAR (`dst`).
+///
+/// Uses AVX2 `vmovntdqa` (`_mm256_stream_load_si256`) so reads from L0 WC staging
+/// sustain `13.29 GB/s` instead of `86-324 MB/s` scalar/regular loads, while stores
+/// into L1 ReBAR sustain `11.29 GB/s` through CPU write-combining buffers.
+///
+/// # Safety
+/// `src` and `dst` must be valid, non-overlapping regions of at least `len` bytes.
+unsafe fn copy_wc_to_rebar(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+        if *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            // SAFETY: runtime check confirmed AVX2 support; caller upholds valid `src`/`dst`/`len`.
+            unsafe { copy_wc_to_rebar_avx2(dst, src, len) };
+            return;
+        }
+    }
+    // SAFETY: caller upholds non-overlapping valid pointers for `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_to_rebar_avx2(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    // Align `src` up to 32 bytes (`vmovntdqa` requires 32-byte alignment).
+    let misalign = (src as usize) & 31;
+    if misalign != 0 {
+        let head = (32 - misalign).min(len);
+        // SAFETY: `head <= len`, non-overlapping.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        // SAFETY: advancing by `head <= len`.
+        unsafe {
+            src = src.add(head);
+            dst = dst.add(head);
+        }
+        len -= head;
+    }
+
+    while len >= 64 {
+        // SAFETY: `src` is 32-byte aligned and `len >= 64`.
+        unsafe {
+            let v0 = _mm256_stream_load_si256(src.cast::<__m256i>());
+            let v1 = _mm256_stream_load_si256(src.add(32).cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
+            src = src.add(64);
+            dst = dst.add(64);
+        }
+        len -= 64;
+    }
+
+    if len >= 32 {
+        // SAFETY: `src` is 32-byte aligned and `len >= 32`.
+        unsafe {
+            let v0 = _mm256_stream_load_si256(src.cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+
+    if len > 0 {
+        // SAFETY: remaining tail `< 32` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+/// Persistent `32 MiB` `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR source ring feeding
+/// `gpudetile`'s compute shader at `498 GB/s` GDDR6 VRAM speed (`VICTORY_REBAR_DETILE=1`).
+struct RebarSrcRing {
+    buffer: ID3D12Resource,
+    cpu_ptr: *mut u8,
+    gpu_va: u64,
+    tracker: RingTracker,
+}
+
+// SAFETY: D3D12 buffers are free-threaded; ring state and persistent mapping writes
+// are serialized by `GpuDetiler::rebar_ring`'s `Mutex`.
+unsafe impl Send for RebarSrcRing {}
+
+impl Drop for RebarSrcRing {
+    fn drop(&mut self) {
+        // SAFETY: paired with persistent `Map` in `RebarSrcRing::new`.
+        unsafe { self.buffer.Unmap(0, None) };
+    }
+}
+
+impl RebarSrcRing {
+    fn new(device: &ID3D12Device, local_mem: Option<(u64, u64)>, size: u64) -> Option<Self> {
+        if crate::rebar_arena::check_single_rebar_alloc_size(size).is_err()
+            || !crate::rebar_arena::gpu_upload_heap_supported(device)
+        {
+            return None;
+        }
+        if let Some((budget, used)) = local_mem
+            && !crate::rebar_arena::local_vram_fits(budget, used, size)
+        {
+            tracing::info!(
+                ring_mb = size >> 20,
+                local_used_mb = used >> 20,
+                local_budget_mb = budget >> 20,
+                "gpudetile ReBAR source ring skipped (DXGI LOCAL > 86%)"
+            );
+            return None;
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: valid `GPU_UPLOAD` buffer creation (`<= 2048 MiB`).
+        if let Err(e) = unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        } {
+            tracing::warn!(error = %e, size_mb = size >> 20, "gpudetile ReBAR GPU_UPLOAD source ring creation failed");
+            return None;
+        }
+        let buffer = buffer?;
+        let mut cpu_ptr = std::ptr::null_mut();
+        // SAFETY: persistently mapped until `Drop`.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut cpu_ptr)) } {
+            tracing::warn!(error = %e, size_mb = size >> 20, "gpudetile ReBAR GPU_UPLOAD source ring Map failed");
+            return None;
+        }
+        if cpu_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: live D3D12 buffer.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        if gpu_va == 0 {
+            // SAFETY: paired with `Map` above.
+            unsafe { buffer.Unmap(0, None) };
+            return None;
+        }
+        crate::host::name(&buffer, || format!("gpudetile ReBAR GPU_UPLOAD source ring ({} MiB)", size >> 20));
+        Some(Self {
+            buffer,
+            cpu_ptr: cpu_ptr.cast::<u8>(),
+            gpu_va,
+            tracker: RingTracker::new(size),
+        })
+    }
+}
+
 struct GpuDetiler {
     pipeline: DetilerPipeline,
     ring: Mutex<ScratchRing>,
+    rebar_ring: Option<Mutex<RebarSrcRing>>,
 }
 
 // SAFETY: D3D12 pipelines, root signatures, and buffers are free-threaded;
-// ring allocation state is serialized by `ring`'s `Mutex`.
+// ring allocation state is serialized by `ring` and `rebar_ring`'s `Mutex`es.
 unsafe impl Send for GpuDetiler {}
 // SAFETY: as above.
 unsafe impl Sync for GpuDetiler {}
@@ -577,8 +758,15 @@ fn detiler(host: &Host) -> Option<&'static GpuDetiler> {
                     return None;
                 }
             };
+            let rebar_ring = if rebar_src_on() {
+                let local_mem = host.video_memory().map(|[budget, used, ..]| (budget, used));
+                RebarSrcRing::new(&host.device, local_mem, REBAR_SRC_RING_BYTES).map(Mutex::new)
+            } else {
+                None
+            };
             tracing::info!(
                 ring_mb = size >> 20,
+                rebar_src_ring_mb = if rebar_ring.is_some() { REBAR_SRC_RING_BYTES >> 20 } else { 0 },
                 min_kib = MIN_TILED_BYTES >> 10,
                 enhanced_barriers = enhanced_barriers(),
                 "GPU compute detiler initialized (VICTORY_GPU_DETILE=1)"
@@ -586,6 +774,7 @@ fn detiler(host: &Host) -> Option<&'static GpuDetiler> {
             Some(GpuDetiler {
                 pipeline,
                 ring: Mutex::new(ring),
+                rebar_ring,
             })
         })
         .as_ref()
@@ -632,15 +821,18 @@ pub(crate) fn eligible(
     detiler(host).is_some()
 }
 
-/// Associates all scratch-ring allocations recorded during the current submission
-/// with `fence` (signalled right after `ExecuteCommandLists`).
+/// Associates all scratch-ring (and optional ReBAR source-ring) allocations
+/// recorded during the current submission with `fence` (signalled right after `ExecuteCommandLists`).
 pub(crate) fn commit_flight(fence: u64) {
     if let Some(Some(d)) = DETILER.get() {
         d.ring.lock().unwrap_or_else(|e| e.into_inner()).tracker.commit(fence);
+        if let Some(rebar) = &d.rebar_ring {
+            rebar.lock().unwrap_or_else(|e| e.into_inner()).tracker.commit(fence);
+        }
     }
 }
 
-/// Reclaims scratch-ring allocations whose GPU fence has completed (non-blocking).
+/// Reclaims scratch-ring (and optional ReBAR source-ring) allocations whose GPU fence has completed (non-blocking).
 pub(crate) fn reclaim(completed_fence: u64) {
     if let Some(Some(d)) = DETILER.get() {
         d.ring
@@ -648,10 +840,17 @@ pub(crate) fn reclaim(completed_fence: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .tracker
             .reclaim(completed_fence);
+        if let Some(rebar) = &d.rebar_ring {
+            rebar
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tracker
+                .reclaim(completed_fence);
+        }
     }
 }
 
-/// Reclaims all scratch-ring allocations after a synchronous GPU submission wait.
+/// Reclaims all scratch-ring (and optional ReBAR source-ring) allocations after a synchronous GPU submission wait.
 pub(crate) fn reclaim_sync(fence: u64) {
     if let Some(Some(d)) = DETILER.get() {
         d.ring
@@ -659,6 +858,13 @@ pub(crate) fn reclaim_sync(fence: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .tracker
             .reclaim_all_sync(fence);
+        if let Some(rebar) = &d.rebar_ring {
+            rebar
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tracker
+                .reclaim_all_sync(fence);
+        }
     }
 }
 
@@ -750,6 +956,47 @@ pub(crate) fn record_uploads(
 
     // Execute the single batched compute detile pass -> Enhanced Buffer Barrier -> CopyTextureRegion.
     if !batched.is_empty() {
+        // Opt-in `VICTORY_REBAR_DETILE=1`: stage raw tiled bytes into the 32 MiB
+        // `GPU_UPLOAD` ReBAR source ring (498 GB/s CS read) via AVX2 `vmovntdqa`,
+        // falling back seamlessly to L0 `STAGING` if oversized or ring-busy.
+        let rebar_src_vas: Option<Vec<u64>> = detiler.rebar_ring.as_ref().map(|rebar_mutex| {
+            let mut rebar = rebar_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            rebar.tracker.reclaim(completed_fence);
+            let mut vas = Vec::with_capacity(batched.len());
+            let mut hits = 0u64;
+            let mut rb_fallbacks = 0u64;
+            for (job, _) in &batched {
+                let copy_len = job.src_bytes;
+                let alloc_len = (copy_len as u64).next_multiple_of(4);
+                if !job.src_data.is_null()
+                    && copy_len > 0
+                    && let Some(rebar_off) = rebar.tracker.try_alloc(alloc_len)
+                {
+                    // SAFETY: `rebar_off + copy_len <= REBAR_SRC_RING_BYTES` inside persistent mapping;
+                    // `job.src_data` points to `copy_len` bytes kept alive by `Staging`.
+                    unsafe {
+                        copy_wc_to_rebar(rebar.cpu_ptr.add(rebar_off as usize), job.src_data, copy_len);
+                    }
+                    hits += 1;
+                    vas.push(rebar.gpu_va + rebar_off);
+                } else {
+                    rb_fallbacks += 1;
+                    // SAFETY: live L0 `STAGING` buffer.
+                    vas.push(unsafe { job.src_buffer.GetGPUVirtualAddress() } + job.src_base);
+                }
+            }
+            if hits > 0 {
+                crate::rebar_arena::sfence();
+            }
+            if hits > 0 {
+                STATS[6].fetch_add(hits, Ordering::Relaxed);
+            }
+            if rb_fallbacks > 0 {
+                STATS[7].fetch_add(rb_fallbacks, Ordering::Relaxed);
+            }
+            vas
+        });
+
         let list7 = enhanced_barriers()
             .then(|| cmd_list.cast::<ID3D12GraphicsCommandList7>().ok())
             .flatten();
@@ -807,7 +1054,9 @@ pub(crate) fn record_uploads(
                     });
                     continue;
                 }
-                let src_gpu_va = job.src_buffer.GetGPUVirtualAddress() + job.src_base;
+                let src_gpu_va = rebar_src_vas
+                    .as_ref()
+                    .map_or_else(|| job.src_buffer.GetGPUVirtualAddress() + job.src_base, |vas| vas[job_idx]);
                 cmd_list.SetComputeRootShaderResourceView(1, src_gpu_va);
 
                 let mut job_ok = true;
@@ -1018,12 +1267,17 @@ pub(crate) fn line(frames: f64) {
     let saved_bytes = STATS[3].swap(0, Ordering::Relaxed);
     let fallbacks = STATS[4].swap(0, Ordering::Relaxed);
     let cpu_pass = STATS[5].swap(0, Ordering::Relaxed);
+    let rebar_hits = STATS[6].swap(0, Ordering::Relaxed);
+    let rebar_fallbacks = STATS[7].swap(0, Ordering::Relaxed);
     if gpu == 0 && fallbacks == 0 {
         return;
     }
     tracing::info!(
-        "gpu compute detile per frame (VICTORY_GPU_DETILE={}): {:.1} gpu uploads ({:.1} dispatches, {:.2} MiB tiled, {:.2} MiB staging saved), {:.1} ring fallbacks, {:.1} cpu-staged",
+        rebar_detile_hits = rebar_hits,
+        rebar_detile_fallbacks = rebar_fallbacks,
+        "gpu compute detile per frame (VICTORY_GPU_DETILE={}, VICTORY_REBAR_DETILE={}): {:.1} gpu uploads ({:.1} dispatches, {:.2} MiB tiled, {:.2} MiB staging saved), {:.1} ring fallbacks, {:.1} cpu-staged, rebar_hits={rebar_hits} rebar_fallbacks={rebar_fallbacks}",
         if on() { "1" } else { "0" },
+        if rebar_src_on() { "1" } else { "0" },
         gpu as f64 / frames,
         dispatches as f64 / frames,
         tiled_bytes as f64 / (1024.0 * 1024.0) / frames,
@@ -1895,5 +2149,158 @@ mod tests {
         })
         .unwrap();
         assert!(!layout_eligible(&xor, xor.size as usize, xor.size, 0, 1));
+    }
+
+    #[test]
+    fn gpudetile_rebar_src_ring_copy_and_hardware_detile() {
+        // 1. Verify `copy_wc_to_rebar` handles every unaligned head/tail size cleanly.
+        for &(misalign, len) in &[(0usize, 13usize), (1, 31), (7, 65), (15, 257), (31, 4099)] {
+            let mut src = vec![0u8; misalign + len + 32];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(73) ^ (i >> 3)) & 0xFF) as u8;
+            }
+            let mut dst = vec![0xAAu8; len + 16];
+            // SAFETY: non-overlapping slices of valid lengths.
+            unsafe { copy_wc_to_rebar(dst.as_mut_ptr().add(3), src.as_ptr().add(misalign), len) };
+            assert_eq!(&dst[3..3 + len], &src[misalign..misalign + len]);
+        }
+
+        // 2. Live hardware `RebarSrcRing` detile verification (0 byte mismatches vs CPU).
+        let Some(mut hw) = TestGpu::open(false) else {
+            return;
+        };
+        if !crate::rebar_arena::gpu_upload_heap_supported(&hw.device) {
+            return;
+        }
+        let mut ring = RebarSrcRing::new(&hw.device, None, 4 << 20).expect("RebarSrcRing 4 MiB");
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 9,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .expect("layout");
+        let tiled_len = layout.size as usize;
+        let mut tiled = vec![0u8; tiled_len];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(167) ^ (i >> 5)) & 0xFF) as u8;
+        }
+
+        let src_off = ring
+            .tracker
+            .try_alloc((tiled_len as u64).next_multiple_of(4))
+            .expect("ring alloc");
+        // SAFETY: valid slice inside mapped ReBAR ring.
+        unsafe {
+            copy_wc_to_rebar(ring.cpu_ptr.add(src_off as usize), tiled.as_ptr(), tiled_len);
+        }
+        crate::rebar_arena::sfence();
+
+        let m0 = &layout.mips[0];
+        let row_bytes = m0.width as usize * 16;
+        let row_pitch = row_bytes.next_multiple_of(256);
+        let depth_pitch = row_pitch * m0.height as usize;
+        let consts = DispatchConsts::from_layout(
+            &layout,
+            0,
+            0,
+            0,
+            row_pitch as u32,
+            depth_pitch as u32,
+            false,
+        )
+        .expect("consts");
+
+        let scratch = hw.make_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            depth_pitch as u64,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let readback = hw.make_buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            depth_pitch as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let src_va = ring.gpu_va + src_off;
+        // SAFETY: live GPU buffer.
+        let dst_va = unsafe { scratch.GetGPUVirtualAddress() };
+        let root = hw.pipeline.root.clone();
+        let pso = hw.pipeline.pso.clone();
+        let enhanced = hw.enhanced;
+
+        hw.run_and_wait(|list| unsafe {
+            let list7 = enhanced
+                .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+                .flatten();
+            if let Some(l7) = list7.as_ref() {
+                emit_buffer_barrier(
+                    l7,
+                    &scratch,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+            } else {
+                list.ResourceBarrier(&[transition(
+                    &scratch,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootShaderResourceView(1, src_va);
+            list.SetComputeRootUnorderedAccessView(2, dst_va);
+            let (gx, gy, gz) = consts.groups();
+            list.SetComputeRoot32BitConstants(0, 16, std::ptr::from_ref(&consts).cast(), 0);
+            list.Dispatch(gx, gy, gz);
+            if let Some(l7) = list7.as_ref() {
+                emit_buffer_barrier(
+                    l7,
+                    &scratch,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                );
+            } else {
+                list.ResourceBarrier(&[transition(
+                    &scratch,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            list.CopyBufferRegion(&readback, 0, &scratch, 0, depth_pitch as u64);
+        });
+        ring.tracker.reclaim_all_sync(1);
+        assert_eq!(ring.tracker.head, ring.tracker.tail);
+
+        let mut cpu = vec![0u8; depth_pitch];
+        layout
+            .detile(&tiled, 0, 0, &mut cpu, row_pitch, depth_pitch)
+            .expect("CPU detile");
+        let gpu_bytes = unsafe {
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let out = std::slice::from_raw_parts(ptr.cast::<u8>().cast_const(), depth_pitch).to_vec();
+            readback.Unmap(0, None);
+            out
+        };
+        for y in 0..m0.height as usize {
+            let off = y * row_pitch;
+            assert_eq!(
+                &gpu_bytes[off..off + row_bytes],
+                &cpu[off..off + row_bytes],
+                "ReBAR GPU_UPLOAD detile mismatch at y={y}"
+            );
+        }
     }
 }

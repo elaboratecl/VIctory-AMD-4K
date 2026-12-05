@@ -142,6 +142,34 @@ fn release_low_hold() -> bool {
     unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) != 0 }
 }
 
+/// Minimum size for direct `GPU_UPLOAD` Slot-2 routing (`VICTORY_REBAR_SLOT2=1`).
+const REBAR_SLOT2_MIN_BYTES: usize = 64 * MIB;
+/// Maximum size for a single direct `GPU_UPLOAD` Slot-2 allocation (`2048 MiB` AMD WDDM limit).
+const REBAR_SLOT2_MAX_BYTES: usize = 2048 * MIB;
+/// Exact console protection for pure Write-Combined GPU-RW (`0x2404`: `PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_GPU_READWRITE`,
+/// strictly excluding `0x42404` fence mailbox and `0x22004` coherent).
+const PROTECT_WC_GPU_RW: u32 = 0x2404;
+
+/// Pure safety gate for opt-in `VICTORY_REBAR_SLOT2=1` direct `GPU_UPLOAD` routing:
+/// strictly requires `lpAddress == NULL`, non-placeholder, `(flags & 0x4) == 0`
+/// (NEVER `<4 GiB` Pool 3), exact `flProtect == 0x2404`, and `64 MiB <= size <= 2048 MiB`.
+#[inline]
+fn is_rebar_slot2_candidate(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> bool {
+    let placeholder = (kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0)
+        || (kind & MEM_RESERVE_PLACEHOLDER != 0);
+    base.is_null()
+        && !placeholder
+        && (flags & ADDRESS_32BIT) == 0
+        && protect == PROTECT_WC_GPU_RW
+        && (REBAR_SLOT2_MIN_BYTES..=REBAR_SLOT2_MAX_BYTES).contains(&size)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -149,6 +177,34 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // Opt-in `VICTORY_REBAR_SLOT2=1` (default 0): directly back large `0x2404` WC
+    // GPU-RW allocations (`64..=2048 MiB`, `lpAddress == NULL`, `(flags & 0x4) == 0`)
+    // with `ID3D12Heap(D3D12_HEAP_TYPE_GPU_UPLOAD)`. Falls back cleanly to
+    // `VirtualAlloc2` if `alloc_rebar_direct` returns `None`.
+    if victory_gpu::rebar_arena::slot2_enabled()
+        && is_rebar_slot2_candidate(base, size, kind, flags, protect)
+        && let Some(ptr) = victory_gpu::rebar_arena::alloc_rebar_direct(size)
+    {
+        tracing::info!(
+            at = format_args!("{ptr:p}"),
+            size_mb = size >> 20,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            "XMemVirtualAlloc: direct ReBAR GPU_UPLOAD region allocated (VICTORY_REBAR_SLOT2=1)"
+        );
+        note_protection(protect, kind, flags, ptr as usize, size);
+        return ptr.cast();
+    }
+    // Subsequent `MEM_COMMIT` on a sub-range inside an already-mapped direct ReBAR
+    // region: the BAR mapping is already committed RW|WC, so return `base` directly.
+    if !base.is_null()
+        && (kind & MEM_RESET == 0)
+        && victory_gpu::rebar_arena::lookup_rebar_va(base as u64).is_some()
+    {
+        note_protection(protect, kind, flags, base as usize, size);
+        return base;
+    }
     // The title's 32-bit heap: the stretch held for it is let go just before.
     if flags & ADDRESS_32BIT != 0 && base.is_null() {
         release_low_hold();
@@ -2585,6 +2641,20 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     let placeholder_op = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0;
+    // Direct ReBAR `GPU_UPLOAD` region (`VICTORY_REBAR_SLOT2=1`): release via
+    // `rebar_arena::free_rebar_direct` and never pass a D3D12 BAR pointer to Win32 `VirtualFree`.
+    if !placeholder_op && !address.is_null() {
+        if (kind & MEM_RELEASE != 0)
+            && victory_gpu::rebar_arena::free_rebar_direct(address.cast())
+        {
+            return 1;
+        }
+        if (kind & MEM_RELEASE == 0)
+            && victory_gpu::rebar_arena::lookup_rebar_va(address as u64).is_some()
+        {
+            return 1;
+        }
+    }
     // Splitting and joining placeholders changes nothing they show.
     if !placeholder_op {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -2630,6 +2700,35 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn rebar_slot2_gate_enforces_all_safety_invariants() {
+        let null = std::ptr::null_mut();
+        let non_null = 0x1_0000_0000usize as *mut c_void;
+        let commit = MEM_RESERVE | MEM_COMMIT;
+
+        // Exact Slot-2 signature (`1277 MiB`, `flags=0x283`, `flProtect=0x2404`): ACCEPTED.
+        assert!(is_rebar_slot2_candidate(null, 1277 * MIB, commit, 0x283, 0x2404));
+        assert!(is_rebar_slot2_candidate(null, 64 * MIB, commit, 0x283, 0x2404));
+        assert!(is_rebar_slot2_candidate(null, 2048 * MIB, commit, 0x283, 0x2404));
+
+        // Non-null `lpAddress`: REJECTED.
+        assert!(!is_rebar_slot2_candidate(non_null, 1277 * MIB, commit, 0x283, 0x2404));
+        // `<4 GiB` (`ADDRESS_32BIT = 0x4`, Pool 3): REJECTED.
+        assert!(!is_rebar_slot2_candidate(null, 185 * MIB, commit, 0x7, 0x2404));
+        assert!(!is_rebar_slot2_candidate(null, 185 * MIB, commit, 0x287, 0x2404));
+        // `0x42404` fence mailbox and `0x22004` coherent and `0x04` plain CPU: REJECTED.
+        assert!(!is_rebar_slot2_candidate(null, 128 * MIB, commit, 0x283, 0x42404));
+        assert!(!is_rebar_slot2_candidate(null, 512 * MIB, commit, 0x283, 0x22004));
+        assert!(!is_rebar_slot2_candidate(null, 512 * MIB, commit, 0x283, PAGE_READWRITE));
+        // Pool 2 64 KiB placeholder (`PAGES_64K` without `MEM_COMMIT`): REJECTED.
+        assert!(!is_rebar_slot2_candidate(null, 1790 * MIB, MEM_RESERVE | PAGES_64K, 0x283, 0x2404));
+        assert!(!is_rebar_slot2_candidate(null, 1790 * MIB, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 0x283, 0x2404));
+        // Size bounds (`< 64 MiB` or `> 2048 MiB`): REJECTED.
+        assert!(!is_rebar_slot2_candidate(null, 63 * MIB, commit, 0x283, 0x2404));
+        assert!(!is_rebar_slot2_candidate(null, 2049 * MIB, commit, 0x283, 0x2404));
+        assert!(!is_rebar_slot2_candidate(null, 4096 * MIB, commit, 0x283, 0x2404));
     }
 
     #[test]

@@ -315,7 +315,9 @@ pub(crate) fn release_held(all: bool) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
-        return;
+        if lock(&WAITING).is_empty() {
+            return;
+        }
     }
     // One caller at a time, so a queue's submissions keep their order.
     static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -565,11 +567,81 @@ extern "system" fn release(this: This) -> u32 {
     left
 }
 
+/// Guarantees CPU write-combining (WC) stores into ReBAR `GPU_UPLOAD` arenas are
+/// globally visible before the GPU doorbell rings at `ExecuteCommandLists` (~10 ns).
+#[inline(always)]
+pub(crate) fn wc_submit_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 `_mm_sfence` is architecturally guaranteed on x86_64 with no memory preconditions.
+    unsafe {
+        core::arch::x86_64::_mm_sfence();
+    }
+}
+
+/// Whether queue `this` submits Direct-to-COM lists (`VICTORY_DIRECT_COM=1` and
+/// eligible queue kind, e.g. `COMPUTE` / `COPY`, or all kinds under `=all`).
+#[cfg(windows)]
+#[inline]
+fn queue_is_direct(this: This) -> bool {
+    !this.is_null()
+        && crate::list::direct::enabled()
+        && crate::list::direct::eligible_kind(queue(this).kind)
+}
+
+/// Fast-path submission for already-closed Direct-to-COM command lists: splices
+/// their `HostList`s directly into the host submission batch with zero
+/// `Recording::wait()` and without touching `thin` worker queues.
+#[cfg(windows)]
+fn submit_direct_com(this: This, lists: &[This], host: &crate::host::Host) {
+    if lists.is_empty() {
+        return;
+    }
+    if cuts() && !this.is_null() && lists.iter().any(|&l| crate::list::cut_list(l)) {
+        submit_cut(this, lists);
+        return;
+    }
+    if waits() && !this.is_null() && !cuts() {
+        let unmet = crate::list::unmet_waits(lists);
+        if !unmet.is_empty() {
+            lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+        }
+    }
+    let kept = hold(this, || {
+        let (taken, order) = crate::list::detach_direct(lists);
+        Held::Run(taken, order)
+    });
+    if kept {
+        return;
+    }
+    let (taken, order) = crate::list::detach_direct(lists);
+    if order.is_empty() {
+        return;
+    }
+    if crate::host::late() {
+        host.execute_late(taken, order);
+    } else {
+        {
+            let runs: Vec<&crate::host::HostList> =
+                order.iter().map(|&i| taken[i].host()).collect();
+            host.execute(&runs);
+        }
+        crate::list::recycle(taken, &order);
+    }
+    release_held(false);
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
+    }
+    if count > 0 {
+        wc_submit_sfence();
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -578,6 +650,47 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if crate::list::direct::enabled() && lists.iter().any(|&l| crate::list::is_direct_com(l)) {
+            if lists.iter().all(|&l| l.is_null() || crate::list::is_direct_com(l)) {
+                submit_direct_com(this, lists, host);
+                return;
+            }
+            // Mixed batch: preserve exact D3D12 submission order across contiguous runs.
+            let mut i = 0;
+            while i < lists.len() {
+                if lists[i].is_null() {
+                    i += 1;
+                    continue;
+                }
+                let direct = crate::list::is_direct_com(lists[i]);
+                let start = i;
+                i += 1;
+                while i < lists.len()
+                    && (lists[i].is_null() || crate::list::is_direct_com(lists[i]) == direct)
+                {
+                    i += 1;
+                }
+                let slice = &lists[start..i];
+                if direct {
+                    submit_direct_com(this, slice, host);
+                } else if behind::on() && !this.is_null() {
+                    behind::submit(this, slice);
+                } else if cuts() && !this.is_null() {
+                    submit_cut(this, slice);
+                } else if waits() && split() && !this.is_null() {
+                    submit_split(this, slice);
+                } else {
+                    let host_lists: Vec<_> = slice
+                        .iter()
+                        .filter_map(|&l| crate::list::host_list(l))
+                        .collect();
+                    host.execute(&host_lists);
+                    crate::list::tables_done(slice);
+                    release_held(false);
+                }
+            }
+            return;
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -733,7 +846,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
-    if behind::on() && !this.is_null() {
+    if behind::on() && !this.is_null() && !queue_is_direct(this) {
         behind::signal(this, fence, value);
         return S_OK;
     }
@@ -775,7 +888,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        if behind::on() && waits() {
+        if behind::on() && waits() && !queue_is_direct(this) {
             behind::wait(this, fence, value);
             return S_OK;
         }
@@ -944,7 +1057,9 @@ extern "system" fn present(
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
-    if behind::on() {
+    let use_behind = behind::on() && !queue_is_direct(this);
+    #[cfg(windows)]
+    if use_behind {
         // The present goes into the line of what the queues were given.
     } else if crate::host::late() && !crate::host::late_free_present() {
         crate::host::settle_for_present();
@@ -958,7 +1073,7 @@ extern "system" fn present(
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
-    if !behind::on() {
+    if !use_behind {
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -999,7 +1114,7 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if behind::on() && !this.is_null() {
+    if use_behind && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
         let base_res = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
@@ -1437,5 +1552,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[test]
+    fn submit_wc_sfence_executes_cleanly() {
+        wc_submit_sfence();
     }
 }

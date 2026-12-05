@@ -191,6 +191,239 @@ pub(crate) fn legacy_state_to_enhanced(
     }
 }
 
+/// Maps an Enhanced Barrier `(LayoutAfter, AccessAfter)` pair to the closest
+/// legacy `D3D12_RESOURCE_STATES` texture bitmask so `HostList::transition`
+/// and `pool2_enhanced_discard_barrier` stay state-consistent with `+0x490`.
+pub(crate) fn enhanced_layout_to_legacy_state(layout_after: u32, access_after: u32) -> u32 {
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const DEPTH_WRITE: u32 = 0x10;
+    const DEPTH_READ: u32 = 0x20;
+    const ALL_SRV: u32 = 0x40 | 0x80;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    const RESOLVE_DEST: u32 = 0x1000;
+    const RESOLVE_SOURCE: u32 = 0x2000;
+    const SHADING_RATE: u32 = 0x100_0000;
+
+    const ACCESS_RT: u32 = D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+    const ACCESS_UAV: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    const ACCESS_DSW: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+    const ACCESS_DSR: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
+    const ACCESS_SRV: u32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    const ACCESS_COPY_DEST: u32 = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    const ACCESS_COPY_SOURCE: u32 = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+    const ACCESS_RES_DEST: u32 = D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32;
+    const ACCESS_RES_SOURCE: u32 = D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32;
+    const ACCESS_VRS: u32 = D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
+    const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+
+    let from_access = |aa: u32| -> u32 {
+        let a = aa & !ACCESS_NO_ACCESS;
+        if (a & ACCESS_RT) != 0 {
+            RENDER_TARGET
+        } else if (a & ACCESS_DSW) != 0 {
+            DEPTH_WRITE
+        } else if (a & ACCESS_UAV) != 0 {
+            UNORDERED_ACCESS
+        } else if (a & ACCESS_COPY_DEST) != 0 {
+            COPY_DEST
+        } else if (a & ACCESS_RES_DEST) != 0 {
+            RESOLVE_DEST
+        } else if (a & ACCESS_RES_SOURCE) != 0 {
+            RESOLVE_SOURCE
+        } else {
+            let mut ro = 0u32;
+            if (a & ACCESS_DSR) != 0 {
+                ro |= DEPTH_READ;
+            }
+            if (a & ACCESS_SRV) != 0 {
+                ro |= ALL_SRV;
+            }
+            if (a & ACCESS_COPY_SOURCE) != 0 {
+                ro |= COPY_SOURCE;
+            }
+            if (a & ACCESS_VRS) != 0 {
+                ro |= SHADING_RATE;
+            }
+            ro
+        }
+    };
+
+    let layout = D3D12_BARRIER_LAYOUT(layout_after as i32);
+    match layout {
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET => RENDER_TARGET,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS
+        | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS => UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => DEPTH_WRITE,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => DEPTH_READ,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE
+        | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE => ALL_SRV,
+        D3D12_BARRIER_LAYOUT_COPY_DEST
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST
+        | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST => COPY_DEST,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE
+        | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE => COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_RESOLVE_DEST => RESOLVE_DEST,
+        D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE => RESOLVE_SOURCE,
+        D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE => SHADING_RATE,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
+        | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ => {
+            let ro = from_access(access_after);
+            if ro != 0 { ro } else { ALL_SRV }
+        }
+        D3D12_BARRIER_LAYOUT_COMMON
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON
+        | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON => from_access(access_after),
+        _ => from_access(access_after),
+    }
+}
+
+/// Validates a `D3D12_TEXTURE_BARRIER` against all 4 RX 6800 Enhanced Barrier
+/// invariants + D3D12 `DISCARD` rules:
+/// 1. `SYNC_ALL` is never OR'd with any other sync bit.
+/// 2. `A_DSW` is never present in `AccessBefore` on `UNDEFINED`/acquire barriers.
+/// 3. `NO_ACCESS <-> SYNC_NONE` pairing holds (except `LayoutBefore == UNDEFINED`,
+///    where AMD RDNA2 allows `SyncBefore = ALL` or `NONE` with `AccessBefore = NO_ACCESS`).
+/// 4. Every non-`ALL`/non-`NONE` sync bit supports >= 1 paired access bit,
+///    exclusive write accesses are never combined with other access bits,
+///    `DISCARD` requires `LayoutBefore == UNDEFINED`, and `LayoutAfter != UNDEFINED`.
+pub(crate) fn validate_rx6800_enhanced_texture_barrier(
+    b: &D3D12_TEXTURE_BARRIER,
+) -> Result<(), &'static str> {
+    const S_ALL: u32 = D3D12_BARRIER_SYNC_ALL.0 as u32;
+    const S_DRAW: u32 = D3D12_BARRIER_SYNC_DRAW.0 as u32;
+    const S_VS: u32 = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
+    const S_PS: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    const S_DS: u32 = D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32;
+    const S_RT: u32 = D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32;
+    const S_CS: u32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    const S_COPY: u32 = D3D12_BARRIER_SYNC_COPY.0 as u32;
+    const S_RES: u32 = D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
+    const S_ALL_SH: u32 = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+    const S_NON_PS: u32 = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+    const S_CLR_UAV: u32 = D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
+
+    const A_RT: u32 = D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+    const A_UAV: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    const A_DSW: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+    const A_DSR: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
+    const A_SRV: u32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    const A_CP_D: u32 = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    const A_CP_S: u32 = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+    const A_RES_D: u32 = D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32;
+    const A_RES_S: u32 = D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32;
+    const A_VRS: u32 = D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
+    const A_NONE: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    const A_EXCL_WRITE: u32 = A_RT | A_DSW | A_CP_D | A_RES_D;
+
+    let sync_supports = |bit: u32| -> u32 {
+        match bit {
+            S_DRAW => A_RT | A_UAV | A_DSW | A_DSR | A_SRV | A_VRS,
+            S_VS | S_NON_PS | S_CS | S_ALL_SH => A_SRV | A_UAV,
+            S_PS => A_SRV | A_UAV | A_VRS,
+            S_DS => A_DSW | A_DSR,
+            S_RT => A_RT,
+            S_COPY => A_CP_D | A_CP_S,
+            S_RES => A_RES_D | A_RES_S,
+            S_CLR_UAV => A_UAV,
+            _ => 0,
+        }
+    };
+
+    let sb = b.SyncBefore.0 as u32;
+    let sa = b.SyncAfter.0 as u32;
+    let ab = b.AccessBefore.0 as u32;
+    let aa = b.AccessAfter.0 as u32;
+    let lb = b.LayoutBefore;
+    let la = b.LayoutAfter;
+
+    // Rule 1: `SYNC_ALL` is never OR'd with any other sync bit.
+    if (sb & S_ALL) != 0 && sb != S_ALL {
+        return Err("SyncBefore ORs SYNC_ALL with other bits");
+    }
+    if (sa & S_ALL) != 0 && sa != S_ALL {
+        return Err("SyncAfter ORs SYNC_ALL with other bits");
+    }
+
+    // Rule 2 & DISCARD preconditions.
+    if b.Flags == D3D12_TEXTURE_BARRIER_FLAG_DISCARD && lb != D3D12_BARRIER_LAYOUT_UNDEFINED {
+        return Err("DISCARD flag requires LayoutBefore == UNDEFINED");
+    }
+    if la == D3D12_BARRIER_LAYOUT_UNDEFINED {
+        return Err("LayoutAfter must not be UNDEFINED");
+    }
+    if lb == D3D12_BARRIER_LAYOUT_UNDEFINED {
+        if ab != A_NONE {
+            return Err("LayoutBefore == UNDEFINED requires AccessBefore == NO_ACCESS");
+        }
+        if (ab & A_DSW) != 0 {
+            return Err("A_DSW must not appear in AccessBefore");
+        }
+        if sb != S_ALL && sb != 0 {
+            return Err("LayoutBefore == UNDEFINED requires SyncBefore == ALL or NONE on RX 6800");
+        }
+    } else {
+        // Rule 3: strict NO_ACCESS <-> SYNC_NONE pairing outside UNDEFINED.
+        if (ab == A_NONE) != (sb == 0) {
+            return Err("Before: NO_ACCESS must pair strictly with SYNC_NONE");
+        }
+    }
+    if (aa == A_NONE) != (sa == 0) {
+        return Err("After: NO_ACCESS must pair strictly with SYNC_NONE");
+    }
+
+    // Rule 4: Sync/Access compatibility and exclusive write isolation.
+    let check_pair = |s: u32, a: u32| -> Result<(), &'static str> {
+        if s == 0 && a == A_NONE {
+            return Ok(());
+        }
+        if (a & A_NONE) != 0 && a != A_NONE {
+            return Err("NO_ACCESS combined with other access bits");
+        }
+        if a == 0 {
+            // ACCESS_COMMON (0) requires SYNC_ALL.
+            return if s == S_ALL {
+                Ok(())
+            } else {
+                Err("ACCESS_COMMON paired with non-ALL sync")
+            };
+        }
+        if (a & A_EXCL_WRITE) != 0 && a.count_ones() > 1 {
+            return Err("exclusive write access combined with other access bits");
+        }
+        if s != S_ALL {
+            let mut rem = s;
+            let mut supported_union = 0u32;
+            while rem != 0 {
+                let bit = rem & rem.wrapping_neg();
+                let sup = sync_supports(bit);
+                if (sup & a) == 0 {
+                    return Err("sync bit has no compatible access bit");
+                }
+                supported_union |= sup;
+                rem ^= bit;
+            }
+            if (a & !supported_union) != 0 {
+                return Err("access bit unsupported by paired sync mask");
+            }
+        }
+        Ok(())
+    };
+    if lb != D3D12_BARRIER_LAYOUT_UNDEFINED {
+        check_pair(sb, ab)?;
+    }
+    check_pair(sa, aa)?;
+    if la == D3D12_BARRIER_LAYOUT_GENERIC_READ && (aa & A_DSR) != 0 {
+        return Err("LAYOUT_GENERIC_READ forbids DEPTH_STENCIL_READ");
+    }
+    Ok(())
+}
+
 /// Builds a strictly RX 6800-legal `D3D12_TEXTURE_BARRIER` for a legacy state
 /// transition `before -> after` on `texture` (`subresource = 0xffff_ffff` for
 /// all subresources). Returns `None` when the transition is a pure read-only
@@ -556,6 +789,40 @@ impl Rec {
     pub(crate) unsafe fn enhanced_texture_barriers(&self, textures: &[D3D12_TEXTURE_BARRIER]) {
         // SAFETY: forwarded to `enhanced_barriers`.
         unsafe { self.enhanced_barriers(&[], textures, &[]) };
+    }
+
+    /// Records a spec-compliant RX 6800 Enhanced `DISCARD` texture barrier
+    /// (`SyncBefore = ALL`, `AccessBefore = NO_ACCESS`, `LayoutBefore = UNDEFINED`,
+    /// `Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD`) for a Pool-2 aliased texture.
+    ///
+    /// Flushes any previously held barriers first so two overlapping Pool-2
+    /// placed textures never share a single `ID3D12GraphicsCommandList7::Barrier`
+    /// batch. Returns `true` iff `ID3D12GraphicsCommandList7` + Enhanced Barriers
+    /// were available and the barrier was recorded/queued.
+    ///
+    /// # Safety
+    /// Open command list and live `texture` held past execution (e.g. in `HostList::states`).
+    pub(crate) unsafe fn pool2_enhanced_discard(
+        &self,
+        texture: &ID3D12Resource,
+        after_state: u32,
+    ) -> bool {
+        if !crate::host::enhanced_barriers() || self.raw7().is_none() {
+            return false;
+        }
+        // SAFETY: caller upholds live texture lifetime past execution.
+        let tb = unsafe { crate::resource::pool2_enhanced_discard_barrier(texture, after_state) };
+        debug_assert!(
+            validate_rx6800_enhanced_texture_barrier(&tb).is_ok(),
+            "pool2_enhanced_discard_barrier violated RX 6800 invariant: {:?}",
+            validate_rx6800_enhanced_texture_barrier(&tb)
+        );
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        // SAFETY: open list7 and live borrowed texture.
+        unsafe { self.enhanced_texture_barriers(&[tb]) };
+        true
     }
 
     /// Convenience wrapper for queuing Enhanced buffer barriers.

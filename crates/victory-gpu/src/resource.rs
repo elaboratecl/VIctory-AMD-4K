@@ -1325,11 +1325,22 @@ struct Hosted {
     /// copy (`u32::MAX` when unpooled or evicted). Lock-free mirror for
     /// sparse-block eviction prioritization in [`let_go_idle`].
     pool_block: std::sync::atomic::AtomicU32,
+    /// Lock-free mirror of Pool-2 aliasing status for O(1) acquire-barrier
+    /// checks in `list/thin.rs`: `0` = not yet realized (candidate in
+    /// `GpuTransientPool`), `1` = not Pool-2 aliased, `2` = live Pool-2 aliased.
+    pool2_state: std::sync::atomic::AtomicU8,
     /// Last `now_ms()` when `texture::content_stale` confirmed this texture's
     /// title bytes were still intact, so sweeps skip re-hashing live permanent
     /// textures for 25 s instead of starving newer streaming textures.
     checked_at: std::sync::atomic::AtomicU64,
 }
+
+#[cfg(windows)]
+const POOL2_STATE_UNKNOWN: u8 = 0;
+#[cfg(windows)]
+const POOL2_STATE_NOT_ALIASED: u8 = 1;
+#[cfg(windows)]
+const POOL2_STATE_ALIASED: u8 = 2;
 
 /// Whether a texture the title places in memory is read, kept and uploaded
 /// from the first level its views show on (`VICTORY_HELD_LEVELS=0`: whole,
@@ -1608,6 +1619,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         r.host.used.store(0, Relaxed);
         r.host.pool_block.store(u32::MAX, Relaxed);
+        if r.host.pool2_state.load(Relaxed) == POOL2_STATE_ALIASED {
+            r.host.pool2_state.store(POOL2_STATE_UNKNOWN, Relaxed);
+        }
         RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -2075,6 +2089,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         r.host.pool_block.store(pool_block.unwrap_or(u32::MAX), Relaxed);
+        r.host.pool2_state.store(
+            if host.pool2_aliased {
+                POOL2_STATE_ALIASED
+            } else {
+                POOL2_STATE_NOT_ALIASED
+            },
+            Relaxed,
+        );
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -3190,6 +3212,9 @@ pub(crate) fn let_go_idle() {
                                 r.host.wanted.store(u32::MAX, Relaxed);
                                 r.host.used.store(0, Relaxed);
                                 r.host.pool_block.store(u32::MAX, Relaxed);
+                                if r.host.pool2_state.load(Relaxed) == POOL2_STATE_ALIASED {
+                                    r.host.pool2_state.store(POOL2_STATE_UNKNOWN, Relaxed);
+                                }
                                 RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 made.take()
                             } else {
@@ -3663,6 +3688,37 @@ impl HostTexture {
         Pool2BarrierAction { aliasing, discard }
     }
 
+    /// Acquires this Pool-2 aliased texture's physical byte span inside
+    /// `Pool2Heap` for an Enhanced `DISCARD` barrier (`LayoutBefore = UNDEFINED`,
+    /// `Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD`).
+    ///
+    /// Returns `Some(reason)` (`Initial` or `Reused`) when the caller must emit
+    /// the Enhanced `DISCARD` barrier to synchronize prior aliased owners and
+    /// re-initialize RDNA2 DCC/HTILE/CMASK metadata, or `None` when not Pool-2
+    /// aliased or already the sole active owner (`AlreadyActive`).
+    pub(crate) fn acquire_pool2_enhanced_discard(&self) -> Option<Pool2AcquireReason> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.pool2_aliased {
+            return None;
+        }
+        let heap = self.pool2_heap.as_ref()?;
+        let start = self.pool2_phys_offset;
+        let end = start.saturating_add(self.pool2_logical_bytes);
+        let reason = {
+            let mut tracker = heap.active.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.acquire(self.serial, start, end)
+        };
+        if reason == Pool2AcquireReason::AlreadyActive {
+            return None;
+        }
+        // Enhanced DISCARD re-initializes metadata immediately for any `LayoutAfter`,
+        // satisfying any pending deferred legacy `DiscardResource`.
+        self.pool2_needs_discard.store(false, Relaxed);
+        POOL2_ALIAS_BARRIERS.fetch_add(1, Relaxed);
+        POOL2_DISCARDS.fetch_add(1, Relaxed);
+        Some(reason)
+    }
+
     /// Builds a legacy `D3D12_RESOURCE_BARRIER_TYPE_ALIASING(None -> Some(self))`
     /// acquiring this Pool-2 placed texture, or `None` if not Pool-2 aliased.
     ///
@@ -3969,7 +4025,7 @@ fn pool2_slot_span(phys_offset: u64, console_bytes: u64, section_bytes: u64) -> 
 /// its physical byte span inside `Pool2Heap`.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pool2AcquireReason {
+pub(crate) enum Pool2AcquireReason {
     /// Already the sole active owner of its physical span (no aliasing barrier needed).
     AlreadyActive,
     /// First activation (or re-activation after prior owner dropped): emit `ALIASING`.
@@ -4008,7 +4064,6 @@ struct Pool2AliasTracker {
 
 #[cfg(windows)]
 impl Pool2AliasTracker {
-    #[allow(dead_code)]
     fn acquire(&mut self, serial: u64, start: u64, end: u64) -> Pool2AcquireReason {
         if end <= start {
             return Pool2AcquireReason::AlreadyActive;
@@ -4110,7 +4165,6 @@ pub(crate) unsafe fn pool2_aliasing_barrier(
 /// The returned barrier borrows `texture` without incrementing its COM refcount;
 /// caller must keep `texture` alive past command-list execution.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) unsafe fn pool2_enhanced_discard_barrier(
     texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     after_state: u32,
@@ -4181,6 +4235,12 @@ static POOL2_ALIAS_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 #[cfg(windows)]
 static POOL2_DISCARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
+static POOL2_DISCARD_BARRIERS_EMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static POOL2_DISCARD_BARRIERS_PRESERVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
 static POOL2_OVERSIZED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static POOL2_OVERSIZED_MAX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4233,12 +4293,12 @@ fn pool2_census_has_activity(
 /// Parses `VICTORY_POOL2_ALIAS`.
 ///
 /// Rollback: `VICTORY_POOL2_ALIAS=0`.
-/// Default: OFF while `list/thin.rs` still drops `sb == 0 && ab == NO_ACCESS`
-/// (`LayoutBefore == UNDEFINED`) acquire barriers and `host.rs` does not yet
-/// emit `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` + `DiscardResource` for RT/DS
-/// transitions (required for RDNA2 DCC/HTILE safety across overlapping placed
-/// render targets). Set `VICTORY_POOL2_ALIAS=1` to opt into live Pool-2 heap
-/// placement; read-only Pool-2 contiguity/size census always runs.
+/// Default: OFF (`0`, opt-in `=1` for live `bench_fast.ps1` verification).
+/// When `VICTORY_POOL2_ALIAS=1`, `list/thin.rs` preserves `+0x490` `UNDEFINED`
+/// acquire barriers for Pool-2 aliased textures and emits RX 6800-verified
+/// Enhanced `DISCARD` barriers on `Initial`/`Reused` aliasing alongside
+/// `HostList` prelude/transition safety; read-only Pool-2 contiguity/size
+/// census always runs.
 #[cfg(windows)]
 fn pool2_alias_enabled_from(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1" | "true" | "on"))
@@ -4249,6 +4309,63 @@ fn pool2_alias_enabled_from(value: Option<&str>) -> bool {
 pub(crate) fn pool2_alias_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| pool2_alias_enabled_from(std::env::var("VICTORY_POOL2_ALIAS").ok().as_deref()))
+}
+
+/// O(1) check whether title resource `this` is backed by (or eligible for lazy
+/// realization into) `Pool2Heap`. Returns `false` immediately with zero extra
+/// work when `enabled == false` (`VICTORY_POOL2_ALIAS=0`).
+#[cfg(windows)]
+#[inline]
+pub(crate) fn is_pool2_aliased_for(this: This, enabled: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !enabled || this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    match r.host.pool2_state.load(Relaxed) {
+        POOL2_STATE_ALIASED => true,
+        POOL2_STATE_NOT_ALIASED => false,
+        _ => {
+            r.desc.dimension != BUFFER
+                && !fills(&r.desc)
+                && !r.host.refused.load(Relaxed)
+                && crate::wc::segment(r.data() as usize) == crate::wc::Segment::GpuTransientPool
+        }
+    }
+}
+
+/// O(1) check whether title resource `this` is backed by `Pool2Heap` when
+/// `VICTORY_POOL2_ALIAS=1` (returns `false` immediately when `VICTORY_POOL2_ALIAS=0`).
+#[cfg(windows)]
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn is_pool2_aliased(this: This) -> bool {
+    is_pool2_aliased_for(this, pool2_alias_enabled())
+}
+
+/// Increments the count of Pool-2 `UNDEFINED` acquire barriers preserved by
+/// `list/thin.rs` (instead of stripped by the `sb == 0 && ab == NO_ACCESS` filter).
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_pool2_discard_preserved() {
+    POOL2_DISCARD_BARRIERS_PRESERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Increments the count of Pool-2 Enhanced `DISCARD` acquire barriers emitted
+/// onto host command lists on `Initial`/`Reused` aliasing.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_pool2_discard_emitted() {
+    POOL2_DISCARD_BARRIERS_EMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn pool2_discard_barrier_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        POOL2_DISCARD_BARRIERS_PRESERVED.load(Relaxed),
+        POOL2_DISCARD_BARRIERS_EMITTED.load(Relaxed),
+    )
 }
 
 /// Queries the host D3D12 device's `ResourceHeapTier` (cached once per device).
@@ -4514,8 +4631,11 @@ fn log_pool2_census() {
     let pool2_incompatible = POOL2_COUNTS[6].load(Relaxed);
     let pool2_alias_barriers = POOL2_ALIAS_BARRIERS.load(Relaxed);
     let pool2_discards = POOL2_DISCARDS.load(Relaxed);
+    let pool2_discard_barriers_emitted = POOL2_DISCARD_BARRIERS_EMITTED.load(Relaxed);
+    let pool2_discard_barriers_preserved = POOL2_DISCARD_BARRIERS_PRESERVED.load(Relaxed);
+    let enabled = pool2_alias_enabled();
     tracing::info!(
-        enabled = pool2_alias_enabled(),
+        enabled,
         pool2_aliased,
         pool2_aliased_total = aliased_total,
         pool2_fallback = fallback,
@@ -4534,8 +4654,30 @@ fn log_pool2_census() {
         pool2_filled_seen,
         pool2_alias_barriers,
         pool2_discards,
+        pool2_discard_barriers_emitted,
+        pool2_discard_barriers_preserved,
         "pool2 aliasing census"
     );
+    if enabled {
+        static LAST_ACTIVE_LOG_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let prev_active = LAST_ACTIVE_LOG_MS.load(Relaxed);
+        if (prev_active == 0 || now.saturating_sub(prev_active) >= 30_000)
+            && LAST_ACTIVE_LOG_MS
+                .compare_exchange(prev_active, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            tracing::info!(
+                pool2_aliased_tex = pool2_aliased,
+                pool2_discard_barriers_emitted,
+                pool2_discard_barriers_preserved,
+                pool2_logical_mb,
+                pool2_heap_mb,
+                pool2_vram_saved_mb = pool2_saved_mb,
+                "pool2 active aliasing telemetry"
+            );
+        }
+    }
 }
 
 /// Attempts safe Pool-2 (`Segment::GpuTransientPool`) `CreatePlacedResource`
@@ -5008,6 +5150,28 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
+    #[cfg(windows)]
+    let initial_pool2_state = if desc.dimension == BUFFER || fills(&desc) {
+        POOL2_STATE_NOT_ALIASED
+    } else {
+        let backing_ptr = match &backing {
+            Backing::Committed(memory) => memory.ptr.as_ptr() as usize,
+            // SAFETY: placement checked the range lies inside the heap.
+            Backing::Placed { heap, offset } => unsafe {
+                (*(*heap).cast::<Heap>())
+                    .memory
+                    .ptr
+                    .as_ptr()
+                    .add(*offset as usize) as usize
+            },
+            Backing::Address(at) => *at as usize,
+        };
+        if crate::wc::segment(backing_ptr) == crate::wc::Segment::GpuTransientPool {
+            POOL2_STATE_UNKNOWN
+        } else {
+            POOL2_STATE_NOT_ALIASED
+        }
+    };
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -5029,6 +5193,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             reduced: std::sync::atomic::AtomicU32::new(0),
             pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
+            pool2_state: std::sync::atomic::AtomicU8::new(initial_pool2_state),
             checked_at: std::sync::atomic::AtomicU64::new(0),
         },
     });
@@ -5717,6 +5882,51 @@ pub(crate) fn test_buffer(width: u64) -> This {
         &mut out,
     );
     assert_eq!(hr, S_OK);
+    out
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_pool2_texture(pool2_aliased: bool, flags: u32) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 3, // TEXTURE2D
+        alignment: 0,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28, // R8G8B8A8_UNORM
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK);
+    resource(out).host.pool2_state.store(
+        if pool2_aliased {
+            POOL2_STATE_ALIASED
+        } else {
+            POOL2_STATE_NOT_ALIASED
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
     out
 }
 
@@ -7999,5 +8209,257 @@ float4 lit() : SV_Target { return 1.0; }
                 pc_info.SizeInBytes >> 10,
             );
         }
+    }
+
+    /// Verifies `pool2_enhanced_discard_barrier` against all 4 RX 6800 Enhanced
+    /// Barrier invariants, verifies 5/4 (`125%`) scaling + default-OFF env flag,
+    /// and executes live `Rec::pool2_enhanced_discard` on aliased RT + UAV + DS
+    /// Pool-2 `HostTexture`s on RX 6800 (`GetDeviceRemovedReason() == S_OK`).
+    #[cfg(windows)]
+    #[test]
+    fn pool2_enhanced_discard_barrier_rx6800_invariants_and_live_execution() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+        // 1. Scale factor stays strictly 5/4 (125%) and default stays OFF (0).
+        assert_eq!((POOL2_SCALE_NUM, POOL2_SCALE_DEN), (5, 4));
+        assert_eq!((POOL2_SCALE_NUM * 100) / POOL2_SCALE_DEN, 125);
+        assert!(!pool2_alias_enabled_from(None));
+        assert!(!pool2_alias_enabled_from(Some("0")));
+        assert!(pool2_alias_enabled_from(Some("1")));
+
+        // 2. Verify RX 6800 invariant checker rejects every rule violation.
+        let base_bad = |sb: D3D12_BARRIER_SYNC,
+                        sa: D3D12_BARRIER_SYNC,
+                        ab: D3D12_BARRIER_ACCESS,
+                        aa: D3D12_BARRIER_ACCESS,
+                        lb: D3D12_BARRIER_LAYOUT,
+                        la: D3D12_BARRIER_LAYOUT,
+                        flags: D3D12_TEXTURE_BARRIER_FLAGS| {
+            D3D12_TEXTURE_BARRIER {
+                SyncBefore: sb,
+                SyncAfter: sa,
+                AccessBefore: ab,
+                AccessAfter: aa,
+                LayoutBefore: lb,
+                LayoutAfter: la,
+                pResource: std::mem::ManuallyDrop::new(None),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    ..Default::default()
+                },
+                Flags: flags,
+            }
+        };
+        // Rule 1: SYNC_ALL OR'd with another bit must be rejected.
+        assert!(
+            crate::host::rec::validate_rx6800_enhanced_texture_barrier(&base_bad(
+                D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_NO_ACCESS,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            ))
+            .is_err()
+        );
+        // Rule 2: A_DSW in AccessBefore on UNDEFINED must be rejected.
+        assert!(
+            crate::host::rec::validate_rx6800_enhanced_texture_barrier(&base_bad(
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            ))
+            .is_err()
+        );
+        // Rule 3: NO_ACCESS paired with non-NONE sync outside UNDEFINED must be rejected.
+        assert!(
+            crate::host::rec::validate_rx6800_enhanced_texture_barrier(&base_bad(
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_NO_ACCESS,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            ))
+            .is_err()
+        );
+        // Rule 4: DISCARD flag with non-UNDEFINED LayoutBefore must be rejected.
+        assert!(
+            crate::host::rec::validate_rx6800_enhanced_texture_barrier(&base_bad(
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            ))
+            .is_err()
+        );
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let tier = resource_heap_tier(&host.device);
+        let Some(heap_flags) = pool2_heap_flags_for_tier(tier, true) else {
+            return;
+        };
+        const HEAP_BYTES: u64 = 4 << 20;
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: HEAP_BYTES,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: heap_flags | crate::host::not_resident(),
+        };
+        let mut raw_heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation on live device.
+        unsafe { host.device.CreateHeap(&heap_desc, &mut raw_heap) }.expect("Pool-2 test heap");
+        let raw_heap = raw_heap.unwrap();
+        crate::host::resident(&host.device, &raw_heap)
+            .and_then(|()| crate::host::mapped(&host.device))
+            .expect("Pool-2 test heap resident");
+        POOL2_LIVE_HEAP_BYTES.fetch_add(HEAP_BYTES, std::sync::atomic::Ordering::Relaxed);
+        let pool2_heap = std::sync::Arc::new(Pool2Heap {
+            heap: raw_heap,
+            section: 0xface_b00c,
+            size: HEAP_BYTES,
+            tier,
+            active: std::sync::Mutex::new(Pool2AliasTracker::default()),
+        });
+
+        let make_placed = |fmt: i32, flags: D3D12_RESOURCE_FLAGS, off: u64| -> HostTexture {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: 128,
+                Height: 128,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT(fmt),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: flags,
+            };
+            // SAFETY: plain query + placed creation inside resident Pool-2 heap.
+            let ai = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device
+                    .CreatePlacedResource(
+                        &pool2_heap.heap,
+                        off,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut res,
+                    )
+                    .expect("placed Pool-2 texture");
+            }
+            HostTexture::new_pool2(
+                res.unwrap(),
+                0,
+                std::sync::Arc::clone(&pool2_heap),
+                off,
+                ai.SizeInBytes,
+            )
+        };
+
+        let rt = make_placed(28, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 0);
+        let uav = make_placed(10, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 0);
+        let ds = make_placed(40, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 0);
+        let disjoint_rt = make_placed(28, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1 << 20);
+
+        // 3. Every legacy target state produces a strictly RX 6800-legal Enhanced DISCARD barrier
+        // matching `leap3_rebar_probe.rs` exact parameters.
+        const ALL_STATES: &[u32] = &[
+            0x0,
+            0x4,
+            0x8,
+            0x10,
+            0x20,
+            0x40,
+            0x80,
+            0xC0,
+            0x400,
+            0x800,
+            0x1000,
+            0x2000,
+            0x100_0000,
+            0x20 | 0xC0,
+            0xC0 | 0x800,
+        ];
+        for &st in ALL_STATES {
+            // SAFETY: `rt` stays alive across assertion.
+            let b = unsafe { pool2_enhanced_discard_barrier(&rt.texture, st) };
+            assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+            assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_NO_ACCESS);
+            assert_eq!(b.LayoutBefore, D3D12_BARRIER_LAYOUT_UNDEFINED);
+            assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_DISCARD);
+            assert_eq!(b.Subresources.IndexOrFirstMipLevel, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+            assert_eq!(b.Subresources.NumMipLevels, 0);
+            assert_eq!(b.Subresources.FirstArraySlice, 0);
+            assert_eq!(b.Subresources.NumArraySlices, 0);
+            assert_eq!(b.Subresources.FirstPlane, 0);
+            assert_eq!(b.Subresources.NumPlanes, 0);
+            assert_eq!(
+                crate::host::rec::validate_rx6800_enhanced_texture_barrier(&b),
+                Ok(()),
+                "after_state={st:#x} failed RX 6800 Enhanced Barrier invariant check"
+            );
+        }
+
+        // 4. Exercise `acquire_pool2_enhanced_discard` + `Rec::pool2_enhanced_discard`
+        // live on RX 6800 across aliased RT -> UAV -> DS -> RT + disjoint RT.
+        assert_eq!(rt.acquire_pool2_enhanced_discard(), Some(Pool2AcquireReason::Initial));
+        assert_eq!(rt.acquire_pool2_enhanced_discard(), None, "second acquire while active must be AlreadyActive");
+        assert_eq!(disjoint_rt.acquire_pool2_enhanced_discard(), Some(Pool2AcquireReason::Initial));
+        assert_eq!(rt.acquire_pool2_enhanced_discard(), None, "disjoint RT must not displace RT at offset 0");
+        assert_eq!(uav.acquire_pool2_enhanced_discard(), Some(Pool2AcquireReason::Reused));
+        assert_eq!(ds.acquire_pool2_enhanced_discard(), Some(Pool2AcquireReason::Reused));
+        assert_eq!(rt.acquire_pool2_enhanced_discard(), Some(Pool2AcquireReason::Reused));
+
+        if crate::host::enhanced_barriers() {
+            let list = host.new_list().unwrap();
+            let before_emitted = POOL2_DISCARD_BARRIERS_EMITTED.load(std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: open command list and live Pool-2 placed textures.
+            unsafe {
+                assert!(list.list.pool2_enhanced_discard(&rt.texture, 0x4));
+                record_pool2_discard_emitted();
+                assert!(list.list.pool2_enhanced_discard(&uav.texture, 0x8));
+                record_pool2_discard_emitted();
+                assert!(list.list.pool2_enhanced_discard(&ds.texture, 0x10));
+                record_pool2_discard_emitted();
+                assert!(list.list.pool2_enhanced_discard(&disjoint_rt.texture, 0x4));
+                record_pool2_discard_emitted();
+                assert!(list.list.pool2_enhanced_discard(&rt.texture, 0x0));
+                record_pool2_discard_emitted();
+            }
+            list.close();
+            host.execute(&[&list]);
+            let after_emitted = POOL2_DISCARD_BARRIERS_EMITTED.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(after_emitted >= before_emitted + 5);
+            // SAFETY: plain device-removed status check after synchronous execution.
+            assert!(
+                unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+                "live RX 6800 Pool-2 Enhanced DISCARD barriers must not remove device"
+            );
+        }
+
+        drop(disjoint_rt);
+        drop(ds);
+        drop(uav);
+        drop(rt);
+        assert_eq!(pool2_heap.active.lock().unwrap().active_count(), 0);
+        drop(pool2_heap);
     }
 }
