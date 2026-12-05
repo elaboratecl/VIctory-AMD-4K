@@ -4807,10 +4807,12 @@ impl DxrRuntime {
 
     /// Emits an RX 6800-legal Enhanced Global Barrier for acceleration structure write -> read
     /// (validating compute-queue legality when `is_compute == true`).
-    unsafe fn as_global_barrier_typed(
+    unsafe fn as_global_barrier_typed_access(
         list: &ID3D12GraphicsCommandList,
         sync_before: D3D12_BARRIER_SYNC,
         sync_after: D3D12_BARRIER_SYNC,
+        access_before: D3D12_BARRIER_ACCESS,
+        access_after: D3D12_BARRIER_ACCESS,
         is_compute: bool,
     ) {
         if is_compute {
@@ -4818,34 +4820,38 @@ impl DxrRuntime {
                 validate_rx6800_compute_barrier(
                     sync_before.0 as u32,
                     sync_after.0 as u32,
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32,
+                    access_before.0 as u32,
+                    access_after.0 as u32,
                 )
                 .is_ok(),
-                "RX 6800 Q[3] compute AS Global Barrier violation: sync=({:#x}->{:#x})",
+                "RX 6800 Q[3] compute AS Global Barrier violation: sync=({:#x}->{:#x}) access=({:#x}->{:#x})",
                 sync_before.0,
                 sync_after.0,
+                access_before.0,
+                access_after.0,
             );
         } else {
             debug_assert!(
                 validate_rx6800_barrier(
                     sync_before.0 as u32,
                     sync_after.0 as u32,
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32,
+                    access_before.0 as u32,
+                    access_after.0 as u32,
                 )
                 .is_ok(),
-                "RX 6800 AS Global Barrier violation: sync=({:#x}->{:#x})",
+                "RX 6800 AS Global Barrier violation: sync=({:#x}->{:#x}) access=({:#x}->{:#x})",
                 sync_before.0,
                 sync_after.0,
+                access_before.0,
+                access_after.0,
             );
         }
         if let Ok(l7) = list.cast::<ID3D12GraphicsCommandList7>() {
             let gb = D3D12_GLOBAL_BARRIER {
                 SyncBefore: sync_before,
                 SyncAfter: sync_after,
-                AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                AccessBefore: access_before,
+                AccessAfter: access_after,
             };
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -4868,6 +4874,25 @@ impl DxrRuntime {
             };
             // SAFETY: open command list.
             unsafe { list.ResourceBarrier(&[uav]) };
+        }
+    }
+
+    unsafe fn as_global_barrier_typed(
+        list: &ID3D12GraphicsCommandList,
+        sync_before: D3D12_BARRIER_SYNC,
+        sync_after: D3D12_BARRIER_SYNC,
+        is_compute: bool,
+    ) {
+        // SAFETY: delegated to explicit-access helper.
+        unsafe {
+            Self::as_global_barrier_typed_access(
+                list,
+                sync_before,
+                sync_after,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                is_compute,
+            );
         }
     }
 
@@ -5703,14 +5728,28 @@ impl DxrRuntime {
                 break;
             };
             if !emitted_pre_barrier {
-                // Ensure any prior AS writes/reads on recycled sub-heap slices are synchronized before COPY_RTAS.
+                // Ensure any prior AS writes AND reads (including RayQuery/TLAS reads) on
+                // recycled sub-heap slices are synchronized for BOTH source reads and
+                // destination writes before `CopyRaytracingAccelerationStructure(COMPACT)`.
+                let pre_sync = if use_q3 {
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                } else {
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_ALL_SHADING
+                };
                 // SAFETY: open command list.
                 unsafe {
-                    Self::as_global_barrier_typed(
+                    Self::as_global_barrier_typed_access(
                         &compact_list,
-                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        pre_sync,
                         D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                         use_q3,
                     );
                 }
@@ -6308,11 +6347,17 @@ impl DxrRuntime {
         };
         // SAFETY: open list4, live AS GPUVAs.
         unsafe {
-            Self::as_global_barrier(
+            Self::as_global_barrier_typed_access(
                 list,
                 D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_ALL_SHADING,
                 D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                false,
             );
             list4.CopyRaytracingAccelerationStructure(dst_slice.pc_gpuva, src_entry.pc_gpuva, d3d_mode);
             Self::as_global_barrier(
@@ -6817,13 +6862,15 @@ impl DxrRuntime {
                         cc.compact_slice.size,
                         Some(cc.compact_slice),
                     ) {
-                        // Defer freeing displaced uncompacted BLAS slice across +4 frames AND >= max(2, live_tlas) TLAS rebuilds!
+                        // Defer freeing displaced uncompacted BLAS slice behind `q0_retire_fence`
+                        // (so already-submitted Q[0] TLAS/RayQuery flights MUST land first!) plus
+                        // `+4` frames AND `>= max(2, live_tlas)` TLAS rebuilds.
                         self.retirer.retire_committed(
                             old_slice,
                             true,
                             live_tlas,
                             None,
-                            completed_fence,
+                            q0_retire_fence,
                             current_frame,
                         );
                     }
