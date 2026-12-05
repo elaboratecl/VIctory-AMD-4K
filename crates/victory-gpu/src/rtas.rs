@@ -314,22 +314,23 @@ pub const fn tlas_stagger_retirer_urgent(
         || retired_blas_backlog > backlog_threshold
 }
 
-/// Parses `VICTORY_RT_COMPACT` (`1`/`true`/`on` = enabled [default]; `0`/`false`/`off`/`no` = disabled).
+/// Parses `VICTORY_RT_COMPACT` (`1`/`true`/`on`/`yes` = enabled; default `false` so RDNA2/PC
+/// avoids AMD GPURT `CopyRaytracingAccelerationStructure(COMPACT)` page faults on sub-allocated heaps).
 pub fn parse_rt_compact(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         Some(v)
-            if v.eq_ignore_ascii_case("0")
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("no") =>
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes") =>
         {
-            false
+            true
         }
-        _ => true,
+        _ => false,
     }
 }
 
-/// Cached process-wide `VICTORY_RT_COMPACT=0|1` switch (default `true`).
+/// Cached process-wide `VICTORY_RT_COMPACT=0|1` switch (default `false`; opt-in `1`).
 pub fn rt_compact_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -2490,9 +2491,14 @@ impl RtasRegistry {
         self.geom_slots.allocate(num_geoms)
     }
 
-    /// Returns a retired `(geom_base, geom_count)` range back to the `t252` slot allocator.
+    /// Returns a retired `(geom_base, geom_count)` range back to the `t252` slot allocator
+    /// and schedules refcount release of any pinned `SHADOW_SRV_SLOTS` owned by `base`.
     pub fn free_geom_range(&mut self, base: u32, count: u32) {
         let _ = self.geom_slots.free(base, count);
+        #[cfg(windows)]
+        if base != 0 {
+            release_geom_pins_deferred(base);
+        }
     }
 
     /// Inserts or replaces the mapping for `title_va`, advancing its generation counter.
@@ -3314,6 +3320,10 @@ pub fn line(frames: f64) {
         .unwrap_or(0);
     #[cfg(not(windows))]
     let retired_pending = 0usize;
+    #[cfg(windows)]
+    let srv_pins = shadow_srv_pin_count();
+    #[cfg(not(windows))]
+    let srv_pins = 0usize;
     let rej_suffix = if rej_nosig + rej_gpu + rej_vq + rej_ret + rej_gen + rej_cnt + rej_hash > 0 {
         format!(
             " rej(nosig={rej_nosig},gpu={rej_gpu},vq={rej_vq},ret={rej_ret},gen={rej_gen},cnt={rej_cnt},hash={rej_hash})"
@@ -3322,7 +3332,7 @@ pub fn line(frames: f64) {
         String::new()
     };
     tracing::info!(
-        "DXR 1.1 ({:?}, preset={:?}, tier={}, cap={}/f, compact_cap={}/f, async_q3={}, tlas_stride={}, backlog_cap={}): per frame prebuild={:.1}, BLAS={:.1} (unpack={:.1}, empty={:.1}, defer={:.1}, compact={:.1}), TLAS={:.1} (tlas_skipped={:.1}/f, tlas_staggered={:.1}/f{}), vq_calls={:.2}/f, async_q3_submits={:.1}/f, copy={:.1}, geoms={:.1}; live BLAS={} TLAS={}, bank={}/63 (free={}), retired={}, subheap={:.1}/{:.1} MiB (0 B Host RAM)",
+        "DXR 1.1 ({:?}, preset={:?}, tier={}, cap={}/f, compact_cap={}/f, async_q3={}, tlas_stride={}, backlog_cap={}): per frame prebuild={:.1}, BLAS={:.1} (unpack={:.1}, empty={:.1}, defer={:.1}, compact={:.1}), TLAS={:.1} (tlas_skipped={:.1}/f, tlas_staggered={:.1}/f{}), vq_calls={:.2}/f, async_q3_submits={:.1}/f, copy={:.1}, geoms={:.1}; live BLAS={} TLAS={}, bank={}/63 (free={}), retired={}, srv_pins={}, subheap={:.1}/{:.1} MiB (0 B Host RAM)",
         mode,
         rt_preset(),
         rt_tier(),
@@ -3350,6 +3360,7 @@ pub fn line(frames: f64) {
         bank_active,
         bank_free,
         retired_pending,
+        srv_pins,
         subheap_live_mb,
         subheap_commit_mb,
     );
@@ -5179,6 +5190,20 @@ impl DxrRuntime {
 
         if validated.is_empty() {
             self.scratch_prebuild_geoms = prebuild_geoms;
+            let (_, live_tlas) = reg.counts();
+            if let Some((old_entry, old_slice)) = reg.remove_deferred(title_blas_va) {
+                let prev_geom = (old_entry.geom_base != 0 && old_entry.geom_count != 0)
+                    .then_some((old_entry.geom_base, old_entry.geom_count));
+                if let Some(old_slice) = old_slice {
+                    if let Some(f) = flight.as_deref_mut() {
+                        f.retired_slices.push((old_slice, true, live_tlas, prev_geom));
+                    } else {
+                        self.retirer.retire_slice(old_slice, true, live_tlas, prev_geom);
+                    }
+                } else if let Some((gb, gc)) = prev_geom {
+                    reg.free_geom_range(gb, gc);
+                }
+            }
             let entry = reg.insert(title_blas_va, 0, 0, true, 0, false);
             return (Some(entry), false);
         }
@@ -5207,6 +5232,20 @@ impl DxrRuntime {
         }
         self.scratch_prebuild_geoms = prebuild_geoms;
         if prebuild.ResultDataMaxSizeInBytes == 0 {
+            let (_, live_tlas) = reg.counts();
+            if let Some((old_entry, old_slice)) = reg.remove_deferred(title_blas_va) {
+                let prev_geom = (old_entry.geom_base != 0 && old_entry.geom_count != 0)
+                    .then_some((old_entry.geom_base, old_entry.geom_count));
+                if let Some(old_slice) = old_slice {
+                    if let Some(f) = flight.as_deref_mut() {
+                        f.retired_slices.push((old_slice, true, live_tlas, prev_geom));
+                    } else {
+                        self.retirer.retire_slice(old_slice, true, live_tlas, prev_geom);
+                    }
+                } else if let Some((gb, gc)) = prev_geom {
+                    reg.free_geom_range(gb, gc);
+                }
+            }
             let entry = reg.insert(title_blas_va, 0, 0, true, 0, false);
             return (Some(entry), false);
         }
@@ -7015,20 +7054,246 @@ static DXR_RUNTIME: Mutex<Option<DxrRuntime>> = Mutex::new(None);
 #[cfg(windows)]
 static DXR_RUNTIME_TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Cache of permanent `HostHeap` raw SRV slots per resident `(heap_id, shadow_id)` for `RtGeomRecord`,
-/// pinning each backing `ID3D12Resource` alive so host sweeps NEVER destroy a VB/IB referenced by `t252`!
-#[cfg(windows)]
-struct PinnedSrvSlot {
+/// Refcounted `HostHeap` raw SRV slot + pinned backing resource per resident `(heap_id, shadow_id)`
+/// for `RtGeomRecord` (`t252`).
+struct PinnedSrvSlot<R> {
     slot: u32,
-    _buffer: ID3D12Resource,
+    /// Number of active/retired-in-flight `t252` `geom_base` owners plus in-progress BLAS resolves.
+    refs: u32,
+    resource: R,
 }
 
-// SAFETY: `ID3D12Resource` is free-threaded COM; map access is serialized by Mutex.
+// SAFETY: `ID3D12Resource` is free-threaded COM; tracker access is serialized by Mutex.
 #[cfg(windows)]
-unsafe impl Send for PinnedSrvSlot {}
+unsafe impl Send for PinnedSrvSlot<ID3D12Resource> {}
+
+/// Refcounted pin table linking `(heap_id, shadow_id)` SRV slots and backing `Shadow.buffer`
+/// resources strictly to live and retired-in-flight `t252` `geom_base` allocations.
+///
+/// - **Zero GPU UAF**: a slot/resource stays pinned until ALL owning `geom_base` ranges pass
+///   GPU fence + `+4` frame + TLAS rebuild retirement and call `RtasRegistry::free_geom_range`.
+/// - **Zero Shared-RAM / dynamic-slot leak**: once `refs` reaches `0`, `(heap_id, slot, resource)`
+///   moves to `pending_releases` so `HostHeap::null_raw_at` + `HostHeap::release_batch` and
+///   `host::retire` run outside all RTAS locks.
+pub(crate) struct ShadowSrvPinTracker<R> {
+    slots: HashMap<(u64, u64), PinnedSrvSlot<R>>,
+    geom_owners: HashMap<u32, Vec<(u64, u64)>>,
+    pending_releases: Vec<(u64, u32, R)>,
+}
+
+impl<R> ShadowSrvPinTracker<R> {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: HashMap::new(),
+            geom_owners: HashMap::new(),
+            pending_releases: Vec::new(),
+        }
+    }
+
+    /// Looks up `key` without modifying its refcount (used when the caller already holds a pin).
+    pub(crate) fn peek_slot(&self, key: (u64, u64)) -> Option<u32> {
+        self.slots.get(&key).map(|e| e.slot)
+    }
+
+    /// Increments `refs` for an existing `(heap_id, shadow_id)` entry and returns its slot.
+    pub(crate) fn try_acquire_existing(&mut self, key: (u64, u64)) -> Option<u32> {
+        let entry = self.slots.get_mut(&key)?;
+        entry.refs = entry.refs.saturating_add(1);
+        Some(entry.slot)
+    }
+
+    /// Inserts a newly-allocated `slot` + `resource` with `refs = 1`, or acquires the winner if
+    /// another thread inserted `key` concurrently. Returns `(slot_to_use, duplicate_slot_to_release)`.
+    pub(crate) fn insert_or_acquire(
+        &mut self,
+        key: (u64, u64),
+        slot: u32,
+        resource: R,
+    ) -> (u32, Option<u32>) {
+        if let Some(existing) = self.slots.get_mut(&key) {
+            existing.refs = existing.refs.saturating_add(1);
+            return (existing.slot, Some(slot));
+        }
+        self.slots.insert(
+            key,
+            PinnedSrvSlot {
+                slot,
+                refs: 1,
+                resource,
+            },
+        );
+        (slot, None)
+    }
+
+    /// Transfers ownership of `keys` (each holding `+1` ref) to `geom_base`.
+    pub(crate) fn attach_geom_pins(&mut self, geom_base: u32, keys: Vec<(u64, u64)>) {
+        if keys.is_empty() {
+            return;
+        }
+        if geom_base == 0 {
+            self.release_keys(&keys);
+            return;
+        }
+        if let Some(old_keys) = self.geom_owners.insert(geom_base, keys) {
+            self.release_keys(&old_keys);
+        }
+    }
+
+    /// Releases all pins owned by `geom_base`, queueing any `refs == 0` entries for host cleanup.
+    pub(crate) fn release_geom_pins(&mut self, geom_base: u32) {
+        if geom_base == 0 {
+            return;
+        }
+        if let Some(keys) = self.geom_owners.remove(&geom_base) {
+            self.release_keys(&keys);
+        }
+    }
+
+    /// Decrements `refs` for each key in `keys`, queueing any `refs == 0` entries for host cleanup.
+    pub(crate) fn release_keys(&mut self, keys: &[(u64, u64)]) {
+        for &key in keys {
+            let became_zero = if let Some(entry) = self.slots.get_mut(&key) {
+                entry.refs = entry.refs.saturating_sub(1);
+                entry.refs == 0
+            } else {
+                false
+            };
+            if became_zero
+                && let Some(removed) = self.slots.remove(&key)
+            {
+                self.pending_releases
+                    .push((key.0, removed.slot, removed.resource));
+            }
+        }
+    }
+
+    pub(crate) fn drain_pending_releases(&mut self) -> Vec<(u64, u32, R)> {
+        std::mem::take(&mut self.pending_releases)
+    }
+
+    pub(crate) fn live_slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_owner_count(&self) -> usize {
+        self.geom_owners.len()
+    }
+}
 
 #[cfg(windows)]
-static SHADOW_SRV_SLOTS: OnceLock<RwLock<HashMap<(u64, u64), PinnedSrvSlot>>> = OnceLock::new();
+static SHADOW_SRV_SLOTS: OnceLock<Mutex<ShadowSrvPinTracker<ID3D12Resource>>> = OnceLock::new();
+
+/// RAII guard holding per-BLAS deduplicated `(heap_id, shadow_id)` pin acquisitions until either
+/// transferred to `attach_geom_pins(geom_base, ...)` on successful upload or released on drop.
+#[cfg(windows)]
+struct OwnedShadowPins {
+    keys: Vec<(u64, u64)>,
+}
+
+#[cfg(windows)]
+impl OwnedShadowPins {
+    fn new() -> Self {
+        Self { keys: Vec::new() }
+    }
+
+    #[inline]
+    fn contains(&self, key: (u64, u64)) -> bool {
+        self.keys.contains(&key)
+    }
+
+    #[inline]
+    fn push(&mut self, key: (u64, u64)) {
+        self.keys.push(key);
+    }
+
+    #[inline]
+    fn take_keys(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.keys)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedShadowPins {
+    fn drop(&mut self) {
+        if !self.keys.is_empty() {
+            let keys = std::mem::take(&mut self.keys);
+            release_shadow_srv_keys_deferred(&keys);
+            drain_pending_srv_releases();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_geom_pins(geom_base: u32, keys: Vec<(u64, u64)>) {
+    if keys.is_empty() {
+        return;
+    }
+    let cache = SHADOW_SRV_SLOTS.get_or_init(|| Mutex::new(ShadowSrvPinTracker::new()));
+    let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.attach_geom_pins(geom_base, keys);
+}
+
+#[cfg(windows)]
+fn release_geom_pins_deferred(geom_base: u32) {
+    let Some(cache) = SHADOW_SRV_SLOTS.get() else {
+        return;
+    };
+    let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.release_geom_pins(geom_base);
+}
+
+#[cfg(windows)]
+fn release_shadow_srv_keys_deferred(keys: &[(u64, u64)]) {
+    if keys.is_empty() {
+        return;
+    }
+    let Some(cache) = SHADOW_SRV_SLOTS.get() else {
+        return;
+    };
+    let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.release_keys(keys);
+}
+
+/// Releases zero-ref dynamic SRV slots back to `HostHeap` and retires their backing `ID3D12Resource`s.
+/// MUST be called strictly outside `DXR_RUNTIME`, `REGISTRY`, and `RTAS_BANK` locks.
+#[cfg(windows)]
+fn drain_pending_srv_releases() {
+    let Some(cache) = SHADOW_SRV_SLOTS.get() else {
+        return;
+    };
+    let batch = {
+        let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.drain_pending_releases()
+    };
+    if batch.is_empty() {
+        return;
+    }
+    crate::descriptor::with_view_heap(|h| {
+        let cur_id = h.id();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for &(hid, slot, _) in &batch {
+            if hid == cur_id {
+                h.null_raw_at(slot);
+                ranges.push((slot, 1));
+            }
+        }
+        if !ranges.is_empty() {
+            h.release_batch(&ranges);
+        }
+    });
+    for (_, _, buf) in batch {
+        crate::host::retire(buf);
+    }
+}
+
+#[cfg(windows)]
+fn shadow_srv_pin_count() -> usize {
+    SHADOW_SRV_SLOTS
+        .get()
+        .and_then(|c| c.lock().ok().map(|t| t.live_slot_count()))
+        .unwrap_or(0)
+}
 
 /// Fast-path atomic hint: frame index on which the per-frame BLAS burst governor reached `max_blas_per_frame()`
 /// (`u64::MAX` = none). Allows overflow BLASes in burst frames to skip `resolve_geom_for_host` completely.
@@ -7045,6 +7310,7 @@ fn ensure_shadow_srv_slot_for_heap(
     shadow: &std::sync::Arc<crate::shadow::Shadow>,
     heap_id: u64,
     last_slot: &mut (u64, u32),
+    owned_pins: &mut OwnedShadowPins,
 ) -> u32 {
     if heap_id == 0 {
         return 0;
@@ -7053,12 +7319,24 @@ fn ensure_shadow_srv_slot_for_heap(
     if last_slot.0 == shadow_id && last_slot.1 != 0 {
         return last_slot.1;
     }
-    let cache = SHADOW_SRV_SLOTS.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (heap_id, shadow_id);
+    let cache = SHADOW_SRV_SLOTS.get_or_init(|| Mutex::new(ShadowSrvPinTracker::new()));
+    if owned_pins.contains(key) {
+        let slot = {
+            let tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.peek_slot(key).unwrap_or(0)
+        };
+        if slot != 0 {
+            *last_slot = (shadow_id, slot);
+            return slot;
+        }
+    }
     {
-        let map = cache.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&(heap_id, shadow_id)) {
-            *last_slot = (shadow_id, entry.slot);
-            return entry.slot;
+        let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = tracker.try_acquire_existing(key) {
+            owned_pins.push(key);
+            *last_slot = (shadow_id, slot);
+            return slot;
         }
     }
     let allocated = crate::descriptor::with_view_heap(|h| {
@@ -7070,19 +7348,20 @@ fn ensure_shadow_srv_slot_for_heap(
         Some(slot)
     })
     .flatten();
-    if let Some(slot) = allocated {
-        let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
-        // Drop pins belonging to obsolete view heaps if the heap rotated.
-        if map.len() > 2048 {
-            map.retain(|&(hid, _), _| hid == heap_id);
+    if let Some(allocated_slot) = allocated {
+        let (slot, dup_slot) = {
+            let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.insert_or_acquire(key, allocated_slot, shadow.buffer.clone())
+        };
+        if let Some(dup) = dup_slot {
+            crate::descriptor::with_view_heap(|h| {
+                if h.id() == heap_id {
+                    h.null_raw_at(dup);
+                    h.release(dup, 1);
+                }
+            });
         }
-        map.insert(
-            (heap_id, shadow_id),
-            PinnedSrvSlot {
-                slot,
-                _buffer: shadow.buffer.clone(),
-            },
-        );
+        owned_pins.push(key);
         *last_slot = (shadow_id, slot);
         slot
     } else {
@@ -7236,6 +7515,7 @@ fn resolve_geom_for_host(
     raw: &RawGeometryDesc,
     heap_id: u64,
     last_srv_slot: &mut (u64, u32),
+    owned_pins: &mut OwnedShadowPins,
     mut q3_pins: Option<&mut Vec<ID3D12Resource>>,
     intra_list_gpu_dep: &mut bool,
 ) -> ResolvedGeomInput {
@@ -7319,7 +7599,7 @@ fn resolve_geom_for_host(
                 {
                     push_q3_pin_dedup(pins, &sh.buffer);
                 }
-                let slot = ensure_shadow_srv_slot_for_heap(&sh, heap_id, last_srv_slot);
+                let slot = ensure_shadow_srv_slot_for_heap(&sh, heap_id, last_srv_slot, owned_pins);
                 let width = sh.width().min(u64::from(u32::MAX)) as u32;
                 (sh.buffer_gpu(), sh.offset(raw.vertex_buffer) as u32, width, slot)
             } else {
@@ -7380,7 +7660,7 @@ fn resolve_geom_for_host(
                 {
                     push_q3_pin_dedup(pins, &sh.buffer);
                 }
-                let slot = ensure_shadow_srv_slot_for_heap(&sh, heap_id, last_srv_slot);
+                let slot = ensure_shadow_srv_slot_for_heap(&sh, heap_id, last_srv_slot, owned_pins);
                 let width = sh.width().min(u64::from(u32::MAX)) as u32;
                 (sh.buffer_gpu(), sh.offset(raw.index_buffer) as u32, width, slot)
             } else {
@@ -7463,10 +7743,33 @@ pub(crate) fn execute_build_rtas(
     }
 
     if hdr.kind == 1 {
-        // Empty BLAS -> immediate null PC GPUVA (`0`).
+        // Empty BLAS -> immediate null PC GPUVA (`0`), safely retiring any prior slice/geom range.
         if hdr.num_descs == 0 || geoms.is_empty() {
-            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            reg.insert(hdr.dest_va, 0, 0, true, 0, false);
+            let mut flight = hl.take_rtas_flight().unwrap_or_default();
+            let handled = with_runtime(|rt| {
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                let (_, live_tlas) = reg.counts();
+                if let Some((old_entry, old_slice)) = reg.remove_deferred(hdr.dest_va) {
+                    let prev_geom = (old_entry.geom_base != 0 && old_entry.geom_count != 0)
+                        .then_some((old_entry.geom_base, old_entry.geom_count));
+                    if let Some(s) = old_slice {
+                        flight.retired_slices.push((s, true, live_tlas, prev_geom));
+                    } else if let Some((gb, gc)) = prev_geom {
+                        reg.free_geom_range(gb, gc);
+                    }
+                }
+                reg.insert(hdr.dest_va, 0, 0, true, 0, false);
+                let _ = rt;
+            })
+            .is_some();
+            if !handled {
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                reg.insert(hdr.dest_va, 0, 0, true, 0, false);
+            }
+            if !flight.is_empty() {
+                hl.append_rtas_flight(flight);
+            }
+            drain_pending_srv_releases();
             HOOK_COUNTS[6].fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -7503,6 +7806,7 @@ pub(crate) fn execute_build_rtas(
         // Fetch `heap_id` once per BLAS and store `<= 8` geoms inline on the stack (0 heap allocs!).
         let heap_id = crate::descriptor::with_view_heap(|h| h.id()).unwrap_or(0);
         let mut last_srv_slot = (0u64, 0u32);
+        let mut owned_pins = OwnedShadowPins::new();
         let use_q3_pins = rt_async_q_enabled();
         let mut q3_pins = if use_q3_pins {
             Vec::with_capacity(geoms.len().min(16) * 2)
@@ -7518,6 +7822,7 @@ pub(crate) fn execute_build_rtas(
                     g,
                     heap_id,
                     &mut last_srv_slot,
+                    &mut owned_pins,
                     if use_q3_pins {
                         Some(&mut q3_pins)
                     } else {
@@ -7535,6 +7840,7 @@ pub(crate) fn execute_build_rtas(
                     g,
                     heap_id,
                     &mut last_srv_slot,
+                    &mut owned_pins,
                     if use_q3_pins {
                         Some(&mut q3_pins)
                     } else {
@@ -7599,7 +7905,7 @@ pub(crate) fn execute_build_rtas(
             if allow_q3 && rt.has_async_q() && !q3_pins.is_empty() {
                 flight.q3_kept_resources.extend(q3_pins.drain(..));
             }
-            let (_, did_dispatch) = rt.build_blas_resolved_with_flight_ex(
+            let (entry_opt, did_dispatch) = rt.build_blas_resolved_with_flight_ex(
                 &mut reg,
                 mode,
                 raw_list,
@@ -7609,9 +7915,19 @@ pub(crate) fn execute_build_rtas(
                 Some(&mut flight),
                 allow_q3,
             );
+            // Transfer pin ownership while `reg` is still locked so `free_geom_range` cannot race ahead.
+            if let Some(entry) = entry_opt
+                && entry.geom_base != 0
+            {
+                attach_geom_pins(entry.geom_base, owned_pins.take_keys());
+            }
             did_dispatch
         })
         .unwrap_or(false);
+
+        // Drop any unattached pins (deferred/early-bail) and drain any pending releases outside RTAS locks.
+        drop(owned_pins);
+        drain_pending_srv_releases();
 
         for tb in flight.temp_bufs.drain(..) {
             hl.keep(&tb);
@@ -7937,6 +8253,7 @@ pub(crate) fn cancel_flight(flight: ListRtasFlight) {
         let mut bank = rtas_bank().write().unwrap_or_else(|e| e.into_inner());
         rt.cancel_list_flight(flight, &mut reg, &mut bank);
     }
+    drain_pending_srv_releases();
 }
 
 /// Called from `host.rs::land()` once GPU submissions up to `completed_fence` have finished.
@@ -7959,6 +8276,7 @@ pub(crate) fn reclaim(completed_fence: u64) {
     } else {
         Vec::new()
     };
+    drain_pending_srv_releases();
     if !refreshes.is_empty() {
         bump_tlas_view_epoch();
     }
@@ -8880,9 +9198,11 @@ mod tests {
         assert_eq!(parse_max_compacts_per_frame(Some("0"), RtPreset::Rt30), 0);
         assert_eq!(parse_max_compacts_per_frame(Some("999"), RtPreset::Rt30), 64);
 
-        assert!(parse_rt_compact(None));
+        assert!(!parse_rt_compact(None));
         assert!(parse_rt_compact(Some("1")));
         assert!(parse_rt_compact(Some("true")));
+        assert!(parse_rt_compact(Some("on")));
+        assert!(parse_rt_compact(Some("yes")));
         assert!(!parse_rt_compact(Some("0")));
         assert!(!parse_rt_compact(Some("false")));
         assert!(!parse_rt_compact(Some("off")));
@@ -11480,5 +11800,48 @@ mod tests {
         assert_eq!(d3, Some(s2));
         let e3 = tlas_view_epoch();
         assert!(e3 > e2, "clearing TLAS must bump tlas_view_epoch");
+    }
+
+    #[test]
+    fn shadow_srv_pin_tracker_reclaims_slots_and_resources_on_geom_free() {
+        let mut tracker = ShadowSrvPinTracker::<&'static str>::new();
+        let k_vb = (1u64, 100u64);
+        let k_ib = (1u64, 200u64);
+
+        // BLAS 1 acquires VB + IB slots (refs = 1 each) and attaches to geom_base = 10.
+        assert_eq!(tracker.insert_or_acquire(k_vb, 500, "vb_buf"), (500, None));
+        assert_eq!(tracker.insert_or_acquire(k_ib, 501, "ib_buf"), (501, None));
+        tracker.attach_geom_pins(10, vec![k_vb, k_ib]);
+        assert_eq!(tracker.live_slot_count(), 2);
+        assert_eq!(tracker.live_owner_count(), 1);
+
+        // Concurrent-insert race on k_vb must reuse winning slot 500 and report dup 999 for cleanup.
+        assert_eq!(tracker.insert_or_acquire(k_vb, 999, "dup_buf"), (500, Some(999)));
+        // BLAS 2 attaches k_vb (refs = 2) to geom_base = 20.
+        tracker.attach_geom_pins(20, vec![k_vb]);
+        assert_eq!(tracker.live_slot_count(), 2);
+        assert_eq!(tracker.live_owner_count(), 2);
+
+        // Releasing BLAS 1 (geom_base = 10) frees k_ib (refs -> 0) while keeping k_vb pinned (refs = 1)!
+        tracker.release_geom_pins(10);
+        let rel1 = tracker.drain_pending_releases();
+        assert_eq!(rel1, vec![(1, 501, "ib_buf")]);
+        assert_eq!(tracker.live_slot_count(), 1);
+        assert_eq!(tracker.peek_slot(k_vb), Some(500));
+        assert_eq!(tracker.peek_slot(k_ib), None);
+
+        // Deferred / early-bail BLAS 3 acquires k_vb (refs -> 2) then drops without attaching:
+        // k_vb must stay pinned for BLAS 2 (refs -> 1), zero premature release!
+        assert_eq!(tracker.try_acquire_existing(k_vb), Some(500));
+        tracker.release_keys(&[k_vb]);
+        assert!(tracker.drain_pending_releases().is_empty());
+        assert_eq!(tracker.live_slot_count(), 1);
+
+        // Releasing BLAS 2 (geom_base = 20) drops k_vb refs to 0 and releases slot 500 + vb_buf!
+        tracker.release_geom_pins(20);
+        let rel2 = tracker.drain_pending_releases();
+        assert_eq!(rel2, vec![(1, 500, "vb_buf")]);
+        assert_eq!(tracker.live_slot_count(), 0);
+        assert_eq!(tracker.live_owner_count(), 0);
     }
 }
