@@ -164,7 +164,9 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    victory_shader::bvh_lift::with_shader_hash(&self.hash, || {
+                        translate(&self.container)
+                    })
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with

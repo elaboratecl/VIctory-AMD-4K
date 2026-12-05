@@ -5001,9 +5001,15 @@ impl HostHeap {
     }
 
     /// True when startup-verified AMD direct GPU-BAR descriptor writes are active.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn has_amd_direct(&self) -> bool {
         self.amd_direct.is_some()
+    }
+
+    /// True when raw twin slots exist for the entire contiguous range `first..first+n`.
+    #[inline(always)]
+    pub(crate) fn has_raw_twins_for(&self, first: u32, n: u32) -> bool {
+        self.raw != 0 && first.saturating_add(n) <= self.twin_count
     }
 
     /// Zero-COM, zero-`ListViews`-HashMap direct GPU-BAR path for an ephemeral
@@ -5012,33 +5018,33 @@ impl HostHeap {
     /// `ListViews` (`placed_mru` 16384×64B + `cbv_mru` 8192×64B) so repeated
     /// bindings skip `shadow::find`, `shadow::loose`, `inline_placed_buffer_meta`,
     /// `srv_desc`, and `twin_window` completely.
+    ///
+    /// `cbv_mode` encodes the hoisted per-table CBV mode:
+    /// - `0`: `PORT_CBV=0` (and `VICTORY_NATIVE_CBV_256=0`)
+    /// - `1`: `PORT_CBV=1`, `in_place_on() == false`
+    /// - `2..=4`: `PORT_CBV=1`, `in_place_on() == true`, `shadow_mode = cbv_mode - 2`
+    /// - `5`: `PORT_CBV=0` + `VICTORY_NATIVE_CBV_256=1` (single 32B native CBV write, 0 twin writes)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_ephemeral_direct(
         &self,
         session: &mut ListViewsSession<'_>,
         list: &crate::host::HostList,
         words: [u32; 3],
+        kind_bits: u32,
         index: u32,
-        port_cbv_on: bool,
-        allow_placed_srv: bool,
-        needs_read: bool,
+        cbv_mode: u8,
+        has_twins: bool,
         recording: u64,
         write_epoch: u64,
         wgen: u64,
         table_sec_dirty: bool,
+        table_twins_dirty: bool,
         batch: &mut CopyBatch,
         shadows: &mut TableShadowCollector,
     ) -> EphemeralDirect {
         let Some(amd) = self.amd_direct else {
             return EphemeralDirect::Fallback;
         };
-        if self.raw == 0 || !self.has_twin_slot(index) {
-            return EphemeralDirect::Fallback;
-        }
-        let kind_bits = words[2] >> super::KIND_SHIFT;
-        if kind_bits != super::CONSTANT && !(allow_placed_srv && needs_read && kind_bits == super::PLACED) {
-            return EphemeralDirect::Fallback;
-        }
         let key = ListViews::key(words);
         let cur_sg = session.cur_sg as u32;
         let write_epoch_u32 = write_epoch as u32;
@@ -5046,125 +5052,197 @@ impl HostHeap {
         let list_epoch = list.epoch();
 
         if kind_bits == super::CONSTANT {
-            if !port_cbv_on {
+            let native_256 = cbv_mode == 5;
+            if cbv_mode < 2 || (!native_256 && !has_twins) {
                 return EphemeralDirect::Fallback;
             }
+            let smode = if native_256 { 0 } else { cbv_mode - 2 };
+            let want_native_bit = if native_256 { CBV_KIND_NATIVE_256 } else { 0 };
             let set = ListViews::cbv_set(key);
             let base = set * 2;
-            for way in 0..2usize {
-                let slot_idx = base + way;
-                let (hit_kind, hit_key) = {
-                    let mru = &session.views.cbv_mru[slot_idx];
-                    (mru.kind, mru.key)
-                };
-                if hit_kind == CBV_KIND_EMPTY || hit_key != key {
-                    continue;
+            let hit_way = {
+                let m0 = &session.views.cbv_mru[base];
+                if m0.kind != CBV_KIND_EMPTY
+                    && (m0.kind & CBV_KIND_NATIVE_256) == want_native_bit
+                    && m0.key == key
+                {
+                    0usize
+                } else {
+                    let m1 = &session.views.cbv_mru[base + 1];
+                    if m1.kind != CBV_KIND_EMPTY
+                        && (m1.kind & CBV_KIND_NATIVE_256) == want_native_bit
+                        && m1.key == key
+                    {
+                        1usize
+                    } else {
+                        2usize
+                    }
                 }
+            };
+            if hit_way < 2 {
+                let slot_idx = base + hit_way;
+                let hit_kind = session.views.cbv_mru[slot_idx].kind & !CBV_KIND_NATIVE_256;
                 if hit_kind == (CBV_KIND_IN_PLACE | CBV_KIND_IS_PRIMARY) {
                     if session.views.primary_in_place.is_none() {
                         session.views.cbv_mru[slot_idx].clear();
-                        break;
-                    }
-                    if session.views.primary_checked_sg != cur_sg {
-                        if session.views.primary_in_place.as_ref().is_some_and(|p| p.is_removed()) {
-                            session.views.clear_ephemeral_mru();
-                            break;
-                        }
-                        session.views.primary_checked_sg = cur_sg;
-                    }
-                    if session.views.primary_kept_rec != recording
-                        || session.views.primary_kept_epoch != list_epoch
+                    } else if session.views.primary_checked_sg != cur_sg
+                        && session.views.primary_in_place.as_ref().is_some_and(|p| p.is_removed())
                     {
-                        if let Some(ref primary) = session.views.primary_in_place {
-                            list.keep_in_place(primary);
-                        }
-                        session.views.primary_kept_rec = recording;
-                        session.views.primary_kept_epoch = list_epoch;
-                    }
-                    let mru = &session.views.cbv_mru[slot_idx];
-                    let cbv_size = mru.cbv_size;
-                    batch.push_amd_main_bytes(self, index, mru.main_rec(&amd.driver));
-                    if table_sec_dirty {
-                        self.clear_sec_if_dirty(amd, index);
-                    }
-                    batch.push_amd_twin_bytes(self, self.raw + index, mru.twin_rec(&amd.driver));
-                    batch.push_twin_set(self, index);
-                    session.views.cbv_lru[set] = way as u8;
-                    session.views.bump_eph(0);
-                    if let Some(ref primary) = session.views.primary_in_place {
-                        shadows.note(primary);
+                        session.views.clear_ephemeral_mru();
                     } else {
-                        shadows.mark_strict();
+                        session.views.primary_checked_sg = cur_sg;
+                        if session.views.primary_kept_rec != recording
+                            || session.views.primary_kept_epoch != list_epoch
+                        {
+                            if let Some(ref primary) = session.views.primary_in_place {
+                                list.keep_in_place(primary);
+                            }
+                            session.views.primary_kept_rec = recording;
+                            session.views.primary_kept_epoch = list_epoch;
+                        }
+                        let mru = &session.views.cbv_mru[slot_idx];
+                        let cbv_size = mru.cbv_size;
+                        if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
+                            batch.push_amd_main_qwords(self, index, mq0, mq1);
+                        } else {
+                            batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                        }
+                        if table_sec_dirty {
+                            self.clear_sec_if_dirty(amd, index);
+                        }
+                        if native_256 {
+                            if table_twins_dirty {
+                                self.clear_twin_into(index, batch, true);
+                            }
+                        } else {
+                            let (tq0, tq1) = mru.twin_qwords(&amd.driver);
+                            batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                            batch.push_twin_set(self, index);
+                        }
+                        if session.views.cbv_lru[set] != hit_way as u8 {
+                            session.views.cbv_lru[set] = hit_way as u8;
+                        }
+                        session.views.bump_eph(0);
+                        if shadows.is_enabled() {
+                            if let Some(ref primary) = session.views.primary_in_place {
+                                shadows.note(primary);
+                            } else {
+                                shadows.mark_strict();
+                            }
+                        }
+                        return if native_256 {
+                            EphemeralDirect::CbvNative256Primary(cbv_size)
+                        } else {
+                            EphemeralDirect::CbvInPlacePrimary(cbv_size)
+                        };
                     }
-                    return EphemeralDirect::CbvInPlacePrimary(cbv_size);
-                }
-                let mru = &mut session.views.cbv_mru[slot_idx];
-                if hit_kind == CBV_KIND_IN_PLACE {
-                    if mru.checked_sg != cur_sg {
+                } else if hit_kind == CBV_KIND_IN_PLACE {
+                    let mru = &mut session.views.cbv_mru[slot_idx];
+                    let valid = if mru.checked_sg != cur_sg {
                         if mru.shadow.as_ref().is_some_and(|s| s.is_removed()) {
                             mru.clear();
-                            break;
+                            false
+                        } else {
+                            mru.checked_sg = cur_sg;
+                            true
                         }
-                        mru.checked_sg = cur_sg;
-                    }
-                    let Some(ref shadow) = mru.shadow else {
-                        mru.clear();
-                        break;
+                    } else {
+                        true
                     };
-                    list.keep_in_place(shadow);
-                    shadows.note(shadow);
-                    let cbv_size = mru.cbv_size;
-                    batch.push_amd_main_bytes(self, index, mru.main_rec(&amd.driver));
-                    if table_sec_dirty {
-                        self.clear_sec_if_dirty(amd, index);
-                    }
-                    batch.push_amd_twin_bytes(self, self.raw + index, mru.twin_rec(&amd.driver));
-                    batch.push_twin_set(self, index);
-                    session.views.cbv_lru[set] = way as u8;
-                    session.views.bump_eph(0);
-                    return EphemeralDirect::CbvInPlace(cbv_size);
-                }
-                if mru.checked_sg != cur_sg {
-                    if mru.shadow.as_ref().is_some_and(|s| s.is_removed()) {
+                    if valid {
+                        if let Some(ref shadow) = mru.shadow {
+                            list.keep_in_place(shadow);
+                            if shadows.is_enabled() {
+                                shadows.note(shadow);
+                            }
+                            let cbv_size = mru.cbv_size;
+                            if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
+                                batch.push_amd_main_qwords(self, index, mq0, mq1);
+                            } else {
+                                batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                            }
+                            if table_sec_dirty {
+                                self.clear_sec_if_dirty(amd, index);
+                            }
+                            if native_256 {
+                                if table_twins_dirty {
+                                    self.clear_twin_into(index, batch, true);
+                                }
+                            } else {
+                                let (tq0, tq1) = mru.twin_qwords(&amd.driver);
+                                batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                                batch.push_twin_set(self, index);
+                            }
+                            if session.views.cbv_lru[set] != hit_way as u8 {
+                                session.views.cbv_lru[set] = hit_way as u8;
+                            }
+                            session.views.bump_eph(0);
+                            return if native_256 {
+                                EphemeralDirect::CbvNative256(cbv_size)
+                            } else {
+                                EphemeralDirect::CbvInPlace(cbv_size)
+                            };
+                        }
                         mru.clear();
-                        break;
                     }
-                    mru.checked_sg = cur_sg;
-                }
-                if let Some(ref shadow) = mru.shadow {
-                    if crate::port_cbv::shadow_mode() == 2
-                        && shadow.is_gpu_written_in(mru.address, u64::from(mru.cbv_size))
-                    {
-                        mru.clear();
-                        session.views.bump_eph(1);
-                        return EphemeralDirect::Fallback;
-                    }
-                    shadows.note(shadow);
-                    let cbv_size = mru.cbv_size;
-                    batch.push_amd_main_bytes(self, index, mru.main_rec(&amd.driver));
-                    if table_sec_dirty {
-                        self.clear_sec_if_dirty(amd, index);
-                    }
-                    batch.push_amd_twin_bytes(self, self.raw + index, mru.twin_rec(&amd.driver));
-                    batch.push_twin_set(self, index);
-                    if mru.ready_recording == recording
-                        && mru.ready_epoch == write_epoch_u32
-                        && mru.ready_wgen == wgen_u32
-                    {
-                        session.views.cbv_lru[set] = way as u8;
+                } else {
+                    let mru = &mut session.views.cbv_mru[slot_idx];
+                    let valid = if mru.checked_sg != cur_sg {
+                        if mru.shadow.as_ref().is_some_and(|s| s.is_removed()) {
+                            mru.clear();
+                            false
+                        } else {
+                            mru.checked_sg = cur_sg;
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    if valid && let Some(ref shadow) = mru.shadow {
+                        if smode == 2
+                            && shadow.is_gpu_written_in(mru.address, u64::from(mru.cbv_size))
+                        {
+                            mru.clear();
+                            session.views.bump_eph(1);
+                            return EphemeralDirect::Fallback;
+                        }
+                        if shadows.is_enabled() {
+                            shadows.note(shadow);
+                        }
+                        let cbv_size = mru.cbv_size;
+                        if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
+                            batch.push_amd_main_qwords(self, index, mq0, mq1);
+                        } else {
+                            batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                        }
+                        if table_sec_dirty {
+                            self.clear_sec_if_dirty(amd, index);
+                        }
+                        let (tq0, tq1) = mru.twin_qwords(&amd.driver);
+                        batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                        batch.push_twin_set(self, index);
+                        if mru.ready_recording == recording
+                            && mru.ready_epoch == write_epoch_u32
+                            && mru.ready_wgen == wgen_u32
+                        {
+                            if session.views.cbv_lru[set] != hit_way as u8 {
+                                session.views.cbv_lru[set] = hit_way as u8;
+                            }
+                            session.views.bump_eph(0);
+                            return EphemeralDirect::CbvShadowReady(cbv_size);
+                        }
+                        mru.ready_recording = recording;
+                        mru.ready_epoch = write_epoch_u32;
+                        mru.ready_wgen = wgen_u32;
+                        let addr = mru.address;
+                        let cloned = shadow.clone();
+                        if session.views.cbv_lru[set] != hit_way as u8 {
+                            session.views.cbv_lru[set] = hit_way as u8;
+                        }
                         session.views.bump_eph(0);
-                        return EphemeralDirect::CbvShadowReady(cbv_size);
+                        return EphemeralDirect::CbvShadow(cloned, addr, cbv_size);
                     }
-                    mru.ready_recording = recording;
-                    mru.ready_epoch = write_epoch_u32;
-                    mru.ready_wgen = wgen_u32;
-                    let addr = mru.address;
-                    let cloned = shadow.clone();
-                    session.views.cbv_lru[set] = way as u8;
-                    session.views.bump_eph(0);
-                    return EphemeralDirect::CbvShadow(cloned, addr, cbv_size);
                 }
-                break;
             }
             session.views.bump_eph(1);
             let Some((address, size)) = super::inline_constant(words) else {
@@ -5175,12 +5253,15 @@ impl HostHeap {
                 if table_sec_dirty {
                     self.clear_sec_if_dirty(amd, index);
                 }
-                batch.push_amd_twin_bytes(self, self.raw + index, amd.driver.null_raw_rec);
-                batch.push_twin_set(self, index);
+                if native_256 {
+                    if table_twins_dirty {
+                        self.clear_twin_into(index, batch, true);
+                    }
+                } else {
+                    batch.push_amd_twin_bytes(self, self.raw + index, amd.driver.null_raw_rec);
+                    batch.push_twin_set(self, index);
+                }
                 return EphemeralDirect::NullCbv;
-            }
-            if !crate::port_cbv::in_place_on() {
-                return EphemeralDirect::Fallback;
             }
             enum ShadowSource {
                 Primary,
@@ -5203,37 +5284,146 @@ impl HostHeap {
                 ShadowSource::Recent(i) => session.views.recent_shadows[*i as usize].shadow.as_deref().unwrap(),
                 ShadowSource::Found(s) => s,
             };
-            let smode = crate::port_cbv::shadow_mode();
             let in_place = shadow_ref.in_place();
-            if !in_place && !shadow_ref.cbv_shadow_ok(smode, address, u64::from(size)) {
+            if native_256 {
+                if !in_place {
+                    return EphemeralDirect::Fallback;
+                }
+            } else if !in_place && !shadow_ref.cbv_shadow_ok(smode, address, u64::from(size)) {
                 return EphemeralDirect::Fallback;
             }
             let offset = shadow_ref.offset(address);
             let width = shadow_ref.width();
-            let raw_aligned = if amd.driver.raw_4b_ok {
-                offset.is_multiple_of(4)
-            } else {
-                crate::port_cbv::raw_ok(offset)
-            };
-            if offset >= width || !raw_aligned {
-                return EphemeralDirect::Fallback;
-            }
-            let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
-            let Ok(bytes_u32) = u32::try_from(bytes) else {
-                return EphemeralDirect::Fallback;
-            };
-            if bytes_u32 == 0 {
+            if offset >= width {
                 return EphemeralDirect::Fallback;
             }
             let gpu = shadow_ref.gpu(address);
             if gpu >> 48 != 0 {
                 return EphemeralDirect::Fallback;
             }
+            let want_cbv_bytes = constant_bytes(size);
             let cbv_size = if gpu.is_multiple_of(256) {
-                constant_bytes(size).min(((width - offset) & !255) as u32)
+                want_cbv_bytes.min(((width - offset) & !255) as u32)
             } else {
                 0
             };
+            if native_256 {
+                // Opt-in native 256B mode (`PORT_CBV=0`): require full 256B-aligned
+                // CBV coverage + verified AMD CBV descriptor flags; write ONLY main_rec.
+                if cbv_size < want_cbv_bytes || cbv_size == 0 {
+                    return EphemeralDirect::Fallback;
+                }
+                let Some((stride_hi, cbv_flags)) = amd.driver.cbv_flags else {
+                    return EphemeralDirect::Fallback;
+                };
+                let Ok(main_cbv_blocks) = u16::try_from(cbv_size / 16) else {
+                    return EphemeralDirect::Fallback;
+                };
+                batch.push_amd_main_qwords(
+                    self,
+                    index,
+                    gpu | stride_hi,
+                    u64::from(main_cbv_blocks) | (u64::from(cbv_flags) << 32),
+                );
+                if table_sec_dirty {
+                    self.clear_sec_if_dirty(amd, index);
+                }
+                if table_twins_dirty {
+                    self.clear_twin_into(index, batch, true);
+                }
+                let (res, mru_shadow, mru_kind) = match source {
+                    ShadowSource::Primary => {
+                        if session.views.primary_kept_rec != recording
+                            || session.views.primary_kept_epoch != list_epoch
+                        {
+                            if let Some(ref primary) = session.views.primary_in_place {
+                                list.keep_in_place(primary);
+                            }
+                            session.views.primary_kept_rec = recording;
+                            session.views.primary_kept_epoch = list_epoch;
+                        }
+                        (
+                            EphemeralDirect::CbvNative256Primary(size),
+                            None,
+                            CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE | CBV_KIND_IS_PRIMARY,
+                        )
+                    }
+                    ShadowSource::Recent(i) => {
+                        let shadow = session.views.recent_shadows[i as usize]
+                            .shadow
+                            .as_ref()
+                            .unwrap()
+                            .clone();
+                        list.keep_in_place(&shadow);
+                        (
+                            EphemeralDirect::CbvNative256(size),
+                            Some(shadow),
+                            CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE,
+                        )
+                    }
+                    ShadowSource::Found(shadow) => {
+                        let is_primary = session.views.note_in_place_shadow(&shadow, cur_sg, recording, list);
+                        if is_primary {
+                            (
+                                EphemeralDirect::CbvNative256Primary(size),
+                                None,
+                                CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE | CBV_KIND_IS_PRIMARY,
+                            )
+                        } else {
+                            (
+                                EphemeralDirect::CbvNative256(size),
+                                Some(shadow),
+                                CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE,
+                            )
+                        }
+                    }
+                };
+                if shadows.is_enabled() {
+                    if let Some(s) = mru_shadow.as_ref().or(session.views.primary_in_place.as_ref()) {
+                        shadows.note(s);
+                    } else {
+                        shadows.mark_strict();
+                    }
+                }
+                let victim = if session.views.cbv_mru[base].kind == CBV_KIND_EMPTY {
+                    0
+                } else if session.views.cbv_mru[base + 1].kind == CBV_KIND_EMPTY {
+                    1
+                } else {
+                    usize::from(session.views.cbv_lru[set] ^ 1)
+                };
+                session.views.cbv_mru[base + victim] = CbvMruEntry {
+                    key,
+                    ready_recording: 0,
+                    address,
+                    gpu,
+                    shadow: mru_shadow,
+                    checked_sg: cur_sg,
+                    ready_epoch: 0,
+                    ready_wgen: 0,
+                    cbv_size: size,
+                    twin_bytes: 0,
+                    main_cbv_blocks,
+                    kind: mru_kind,
+                };
+                session.views.cbv_lru[set] = victim as u8;
+                return res;
+            }
+            let raw_aligned = if amd.driver.raw_4b_ok {
+                offset.is_multiple_of(4)
+            } else {
+                crate::port_cbv::raw_ok(offset)
+            };
+            if !raw_aligned {
+                return EphemeralDirect::Fallback;
+            }
+            let bytes = u64::from(want_cbv_bytes).min(width - offset) & !3;
+            let Ok(bytes_u32) = u32::try_from(bytes) else {
+                return EphemeralDirect::Fallback;
+            };
+            if bytes_u32 == 0 {
+                return EphemeralDirect::Fallback;
+            }
             debug_assert!(cbv_size <= 64 * 1024);
             let Ok(main_cbv_blocks) = u16::try_from(cbv_size / 16) else {
                 return EphemeralDirect::Fallback;
@@ -5241,19 +5431,27 @@ impl HostHeap {
             if main_cbv_blocks > 0 && amd.driver.cbv_flags.is_none() {
                 return EphemeralDirect::Fallback;
             }
-            let main_rec = if let Some((stride_hi, cbv_flags)) =
+            if let Some((stride_hi, cbv_flags)) =
                 (main_cbv_blocks > 0).then_some(amd.driver.cbv_flags).flatten()
             {
-                make_amd_buffer_rec(gpu | stride_hi, u32::from(main_cbv_blocks), cbv_flags)
+                batch.push_amd_main_qwords(
+                    self,
+                    index,
+                    gpu | stride_hi,
+                    u64::from(main_cbv_blocks) | (u64::from(cbv_flags) << 32),
+                );
             } else {
-                amd.driver.null_cbv_rec
-            };
-            let twin_rec = make_amd_buffer_rec(gpu, bytes_u32, amd.driver.raw_srv_flags);
-            batch.push_amd_main_bytes(self, index, main_rec);
+                batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+            }
             if table_sec_dirty {
                 self.clear_sec_if_dirty(amd, index);
             }
-            batch.push_amd_twin_bytes(self, self.raw + index, twin_rec);
+            batch.push_amd_twin_qwords(
+                self,
+                self.raw + index,
+                gpu,
+                u64::from(bytes_u32) | (u64::from(amd.driver.raw_srv_flags) << 32),
+            );
             batch.push_twin_set(self, index);
             let (res, mru_shadow, mru_kind) = match source {
                 ShadowSource::Primary => {
@@ -5311,10 +5509,12 @@ impl HostHeap {
                     }
                 }
             };
-            if let Some(s) = mru_shadow.as_ref().or(session.views.primary_in_place.as_ref()) {
-                shadows.note(s);
-            } else {
-                shadows.mark_strict();
+            if shadows.is_enabled() {
+                if let Some(s) = mru_shadow.as_ref().or(session.views.primary_in_place.as_ref()) {
+                    shadows.note(s);
+                } else {
+                    shadows.mark_strict();
+                }
             }
             let victim = if session.views.cbv_mru[base].kind == CBV_KIND_EMPTY {
                 0
@@ -5341,105 +5541,127 @@ impl HostHeap {
             return res;
         }
 
-        // `kind_bits == super::PLACED` && `allow_placed_srv` && `needs_read`
+        // `kind_bits == super::PLACED` (caller already verified `allow_placed_srv && needs_read`).
+        if !has_twins {
+            return EphemeralDirect::Fallback;
+        }
         let set = ListViews::placed_set(key);
         let base = set * 2;
-        for way in 0..2usize {
-            let slot_idx = base + way;
-            let (hit_key, is_primary, in_place) = {
+        let hit_way = if session.views.placed_mru[base].key == key {
+            0usize
+        } else if session.views.placed_mru[base + 1].key == key {
+            1usize
+        } else {
+            2usize
+        };
+        if hit_way < 2 {
+            let slot_idx = base + hit_way;
+            let (is_primary, in_place) = {
                 let entry = &session.views.placed_mru[slot_idx];
-                (entry.key, entry.is_primary(), (entry.len_u32 & PLACED_LEN_IN_PLACE) != 0)
+                (entry.is_primary(), (entry.len_u32 & PLACED_LEN_IN_PLACE) != 0)
             };
-            if hit_key != key {
-                continue;
-            }
-            if is_primary {
+            let hit_ok = if is_primary {
                 if session.views.primary_in_place.is_none() {
                     session.views.placed_mru[slot_idx].clear();
-                    break;
-                }
-                if session.views.primary_checked_sg != cur_sg {
-                    if session.views.primary_in_place.as_ref().is_some_and(|p| p.is_removed()) {
-                        session.views.clear_ephemeral_mru();
-                        break;
-                    }
-                    session.views.primary_checked_sg = cur_sg;
-                }
-                if session.views.primary_kept_rec != recording
-                    || session.views.primary_kept_epoch != list_epoch
+                    false
+                } else if session.views.primary_checked_sg != cur_sg
+                    && session.views.primary_in_place.as_ref().is_some_and(|p| p.is_removed())
                 {
-                    if let Some(ref primary) = session.views.primary_in_place {
-                        list.keep_in_place(primary);
+                    session.views.clear_ephemeral_mru();
+                    false
+                } else {
+                    session.views.primary_checked_sg = cur_sg;
+                    if session.views.primary_kept_rec != recording
+                        || session.views.primary_kept_epoch != list_epoch
+                    {
+                        if let Some(ref primary) = session.views.primary_in_place {
+                            list.keep_in_place(primary);
+                        }
+                        session.views.primary_kept_rec = recording;
+                        session.views.primary_kept_epoch = list_epoch;
                     }
-                    session.views.primary_kept_rec = recording;
-                    session.views.primary_kept_epoch = list_epoch;
+                    true
                 }
             } else if in_place {
                 let entry = &mut session.views.placed_mru[slot_idx];
                 if entry.shadow.is_none() {
                     entry.clear();
-                    break;
-                }
-                if entry.checked_sg != cur_sg {
-                    if entry.shadow.as_ref().is_some_and(|s| s.is_removed()) {
-                        entry.clear();
-                        break;
-                    }
+                    false
+                } else if entry.checked_sg != cur_sg
+                    && entry.shadow.as_ref().is_some_and(|s| s.is_removed())
+                {
+                    entry.clear();
+                    false
+                } else {
                     entry.checked_sg = cur_sg;
-                }
-                if entry.ready_recording != recording {
-                    if let Some(ref shadow) = entry.shadow {
-                        list.keep_in_place(shadow);
+                    if entry.ready_recording != recording {
+                        if let Some(ref shadow) = entry.shadow {
+                            list.keep_in_place(shadow);
+                        }
+                        entry.ready_recording = recording;
+                        entry.ready_epoch = write_epoch_u32;
                     }
-                    entry.ready_recording = recording;
-                    entry.ready_epoch = write_epoch_u32;
+                    true
                 }
             } else {
                 let entry = &mut session.views.placed_mru[slot_idx];
                 if entry.shadow.is_none() {
                     entry.clear();
-                    break;
-                }
-                if entry.checked_sg != cur_sg {
-                    if entry.shadow.as_ref().is_some_and(|s| s.is_removed()) {
-                        entry.clear();
-                        break;
-                    }
-                    entry.checked_sg = cur_sg;
-                }
-                if entry.ready_recording != recording || entry.ready_epoch != write_epoch_u32 {
-                    if let Some(ref shadow) = entry.shadow {
-                        shadow.refresh(list, entry.address, u64::from(entry.len_u32 & PLACED_LEN_MASK));
-                    }
-                    entry.ready_recording = recording;
-                    entry.ready_epoch = write_epoch_u32;
-                }
-            }
-            let main_rec16 = session.views.placed_mru[slot_idx].main_rec16;
-            batch.push_amd_pair16(self, index, main_rec16);
-            if table_sec_dirty {
-                self.clear_sec_if_dirty(amd, index);
-            }
-            batch.push_twin_set(self, index);
-            session.views.placed_lru[set] = way as u8;
-            session.views.bump_eph(2);
-            if is_primary {
-                if let Some(ref primary) = session.views.primary_in_place {
-                    shadows.note(primary);
+                    false
+                } else if entry.checked_sg != cur_sg
+                    && entry.shadow.as_ref().is_some_and(|s| s.is_removed())
+                {
+                    entry.clear();
+                    false
                 } else {
-                    shadows.mark_strict();
+                    entry.checked_sg = cur_sg;
+                    if entry.ready_recording != recording || entry.ready_epoch != write_epoch_u32 {
+                        if let Some(ref shadow) = entry.shadow {
+                            shadow.refresh(list, entry.address, u64::from(entry.len_u32 & PLACED_LEN_MASK));
+                        }
+                        entry.ready_recording = recording;
+                        entry.ready_epoch = write_epoch_u32;
+                    }
+                    true
                 }
-            } else if let Some(ref s) = session.views.placed_mru[slot_idx].shadow {
-                shadows.note(s);
-            } else {
-                shadows.mark_strict();
+            };
+            if hit_ok {
+                let q = session.views.placed_mru[slot_idx].main_rec_q;
+                batch.push_amd_pair_qwords(self, index, q[0], q[1]);
+                if table_sec_dirty {
+                    self.clear_sec_if_dirty(amd, index);
+                }
+                batch.push_twin_set(self, index);
+                if session.views.placed_lru[set] != hit_way as u8 {
+                    session.views.placed_lru[set] = hit_way as u8;
+                }
+                session.views.bump_eph(2);
+                if shadows.is_enabled() {
+                    if is_primary {
+                        if let Some(ref primary) = session.views.primary_in_place {
+                            shadows.note(primary);
+                        } else {
+                            shadows.mark_strict();
+                        }
+                    } else if let Some(ref s) = session.views.placed_mru[slot_idx].shadow {
+                        shadows.note(s);
+                    } else {
+                        shadows.mark_strict();
+                    }
+                }
+                return EphemeralDirect::PlacedSrv;
             }
-            return EphemeralDirect::PlacedSrv;
         }
-        session.views.bump_eph(3);
+        // Lock-free bitset guard on `placed_mru` miss: placed *textures* (~20k/f)
+        // must exit BEFORE `inline_placed_buffer_meta(words)` so their shape IDs
+        // never thrash the 4,096-slot `TLS_VIEWS` cache or acquire `VIEWS` `RwLock::read()`.
+        if !super::is_placed_buffer_srv_words(words) {
+            return EphemeralDirect::Fallback;
+        }
         let Some((address, meta)) = super::inline_placed_buffer_meta(words) else {
             return EphemeralDirect::Fallback;
         };
+        session.views.bump_eph(3);
         enum PlacedShadowSource {
             Primary,
             Recent(u8),
@@ -5496,10 +5718,10 @@ impl HostHeap {
         let main_bytes = meta.view_len as u32;
         let view_len = meta.view_len;
         let in_place = shadow_ref.in_place();
-        let main_rec16 = make_amd_buffer_rec16(main_gpu, main_bytes, amd.driver.raw_srv_flags);
-        // `PlacedBufMeta` + `byte_off & 15 == 0` + `byte_off + view_len <= width`
+        let main_rec_q = [main_gpu, u64::from(main_bytes) | (u64::from(amd.driver.raw_srv_flags) << 32)];
+        // `PlacedBufMeta` + alignment + `byte_off + view_len <= width`
         // prove the raw twin descriptor is identical to `main_rec`.
-        batch.push_amd_pair16(self, index, main_rec16);
+        batch.push_amd_pair_qwords(self, index, main_rec_q[0], main_rec_q[1]);
         if table_sec_dirty {
             self.clear_sec_if_dirty(amd, index);
         }
@@ -5515,10 +5737,12 @@ impl HostHeap {
                     session.views.primary_kept_rec = recording;
                     session.views.primary_kept_epoch = list_epoch;
                 }
-                if let Some(ref primary) = session.views.primary_in_place {
-                    shadows.note(primary);
-                } else {
-                    shadows.mark_strict();
+                if shadows.is_enabled() {
+                    if let Some(ref primary) = session.views.primary_in_place {
+                        shadows.note(primary);
+                    } else {
+                        shadows.mark_strict();
+                    }
                 }
                 (true, None)
             }
@@ -5529,12 +5753,16 @@ impl HostHeap {
                 } else {
                     s_ref.refresh(list, start, view_len);
                 }
-                shadows.note(s_ref);
+                if shadows.is_enabled() {
+                    shadows.note(s_ref);
+                }
                 let mru = (view_len <= u64::from(PLACED_LEN_MASK)).then(|| s_ref.clone());
                 (false, mru)
             }
             PlacedShadowSource::Found(shadow) => {
-                shadows.note(&shadow);
+                if shadows.is_enabled() {
+                    shadows.note(&shadow);
+                }
                 if in_place {
                     let is_primary = session.views.note_in_place_shadow(&shadow, cur_sg, recording, list);
                     (is_primary, if is_primary { None } else { Some(shadow) })
@@ -5562,10 +5790,10 @@ impl HostHeap {
                 address: start,
                 ready_recording: recording,
                 shadow: mru_shadow,
+                main_rec_q,
                 checked_sg: cur_sg,
                 ready_epoch: write_epoch_u32,
                 len_u32,
-                main_rec16,
             };
             session.views.placed_lru[set] = victim as u8;
         }
@@ -10117,17 +10345,89 @@ mod tests {
 /// In `amd_direct` mode, both `amd_main` and `amd_twin` stage 32-byte hardware
 /// descriptors in L1d so `flush` streams `amd_main` then `amd_twin` via single
 /// batched AVX2 WC passes without interleaving WC stores with MRU/shadow loads.
+/// 32-byte-aligned Struct-of-Arrays staging buffer for AMD direct GPU-BAR
+/// descriptor writes (`amd_main` and `amd_twin`): eliminates 4B/slot padding
+/// from AoS `(u32, [u8; 32])`, enables aligned 32B AVX2 loads, and unifies
+/// `CBV` + `PlacedSrv` + `Texture` + `Null` into one contiguous 64B WC stream.
+#[repr(align(32))]
+struct AmdRecBuf {
+    data: [std::mem::MaybeUninit<[u8; 32]>; CopyBatch::CAP],
+    dst: [std::mem::MaybeUninit<u32>; CopyBatch::CAP],
+    len: usize,
+}
+
+impl AmdRecBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            data: [const { std::mem::MaybeUninit::uninit() }; CopyBatch::CAP],
+            dst: [const { std::mem::MaybeUninit::uninit() }; CopyBatch::CAP],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push_qwords(&mut self, dst: u32, q0: u64, q1: u64) {
+        debug_assert!(self.len < CopyBatch::CAP);
+        let idx = self.len;
+        self.dst[idx].write(dst);
+        // SAFETY: `self.data[idx]` is 32-byte aligned (`#[repr(align(32))]`).
+        unsafe {
+            let p = self.data[idx].as_mut_ptr().cast::<u64>();
+            p.write(q0);
+            p.add(1).write(q1);
+            p.add(2).write(0);
+            p.add(3).write(0);
+        }
+        self.len = idx + 1;
+    }
+
+    #[inline(always)]
+    fn push_bytes(&mut self, dst: u32, rec: [u8; 32]) {
+        debug_assert!(self.len < CopyBatch::CAP);
+        let idx = self.len;
+        self.dst[idx].write(dst);
+        self.data[idx].write(rec);
+        self.len = idx + 1;
+    }
+
+    #[inline(always)]
+    unsafe fn push_from(&mut self, dst: u32, src_rec: usize) {
+        debug_assert!(self.len < CopyBatch::CAP);
+        let idx = self.len;
+        self.dst[idx].write(dst);
+        // SAFETY: `src_rec` is a valid 32B CPU descriptor slot and `self.data[idx]` is valid.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src_rec as *const u8,
+                self.data[idx].as_mut_ptr().cast::<u8>(),
+                32,
+            );
+        }
+        self.len = idx + 1;
+    }
+
+    #[inline]
+    fn flush_to(&mut self, rec_base: usize) {
+        let len = self.len;
+        if len == 0 {
+            return;
+        }
+        // SAFETY: indices `0..len` were initialized via `push_*`.
+        let dsts: &[u32] = unsafe { std::slice::from_raw_parts(self.dst.as_ptr().cast(), len) };
+        let recs: &[[u8; 32]] = unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast(), len) };
+        CopyBatch::flush_amd_soa(rec_base, dsts, recs);
+        self.len = 0;
+    }
+}
+
 pub(crate) struct CopyBatch {
+    amd_main: AmdRecBuf,
+    amd_twin: AmdRecBuf,
     main: [std::mem::MaybeUninit<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)>; Self::CAP],
     main_len: usize,
     twins: [std::mem::MaybeUninit<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)>; Self::CAP],
     twin_len: usize,
-    amd_main: [std::mem::MaybeUninit<(u32, [u8; 32])>; Self::CAP],
-    amd_main_len: usize,
-    amd_twin: [std::mem::MaybeUninit<(u32, [u8; 32])>; Self::CAP],
-    amd_twin_len: usize,
-    amd_pair16: [std::mem::MaybeUninit<(u32, [u8; 16])>; Self::CAP],
-    amd_pair16_len: usize,
     twin_set_words: [(u32, u64); 4],
     twin_set_len: usize,
     twin_clear_words: [(u32, u64); 4],
@@ -10148,22 +10448,27 @@ fn has_avx2_fast() -> bool {
     yes
 }
 
+/// Env toggle (`VICTORY_SLICE4_SOA=0|1`, default `1`) for 64B paired AVX2 WC
+/// coalescing in `CopyBatch::flush_amd_soa`; `=0` uses single-slot 32B streams.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn slice4_soa_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLICE4_SOA").is_none_or(|v| v != "0"))
+}
+
 impl CopyBatch {
     const CAP: usize = 64;
 
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
+            amd_main: AmdRecBuf::new(),
+            amd_twin: AmdRecBuf::new(),
             main: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
             main_len: 0,
             twins: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
             twin_len: 0,
-            amd_main: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
-            amd_main_len: 0,
-            amd_twin: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
-            amd_twin_len: 0,
-            amd_pair16: [const { std::mem::MaybeUninit::uninit() }; Self::CAP],
-            amd_pair16_len: 0,
             twin_set_words: [(0, 0); 4],
             twin_set_len: 0,
             twin_clear_words: [(0, 0); 4],
@@ -10203,30 +10508,70 @@ impl CopyBatch {
         self.twin_len += 1;
     }
 
+    /// Streams 32B-aligned SoA descriptors to GPU-BAR using aligned AVX2 loads
+    /// and 64-byte paired non-temporal WC stores on contiguous slot pairs.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn flush_amd_buf_avx2(rec_base: usize, entries: &[(u32, [u8; 32])]) {
-        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
-        for &(dst, ref rec) in entries {
-            // SAFETY: `rec_base` is 32-byte aligned, `dst * 32` preserves 32-byte alignment;
-            // non-temporal WC stores bypass L1d/L2 (keeping caches hot for MRU/ListViews)
-            // and are fenced once on `HostList::close()` / end of `unpin_resources`.
+    unsafe fn flush_amd_soa_avx2(rec_base: usize, dsts: &[u32], recs: &[[u8; 32]]) {
+        use std::arch::x86_64::{__m256i, _mm256_load_si256, _mm256_stream_si256};
+        let len = dsts.len();
+        let mut i = 0usize;
+        while i < len {
+            let d0 = dsts[i];
+            if i + 1 < len && dsts[i + 1] == d0 + 1 {
+                // Contiguous pair: emit 64-byte full WC cache-line burst.
+                // SAFETY: `recs` is 32B-aligned (`AmdRecBuf`) and `rec_base` is 32B-aligned.
+                unsafe {
+                    let v0 = _mm256_load_si256(recs.as_ptr().add(i).cast::<__m256i>());
+                    let v1 = _mm256_load_si256(recs.as_ptr().add(i + 1).cast::<__m256i>());
+                    let p = (rec_base + d0 as usize * 32) as *mut __m256i;
+                    _mm256_stream_si256(p, v0);
+                    _mm256_stream_si256(p.add(1), v1);
+                }
+                i += 2;
+            } else {
+                // SAFETY: `recs` and `rec_base` are 32B-aligned.
+                unsafe {
+                    let v0 = _mm256_load_si256(recs.as_ptr().add(i).cast::<__m256i>());
+                    _mm256_stream_si256((rec_base + d0 as usize * 32) as *mut __m256i, v0);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// Streams 32B-aligned SoA descriptors to GPU-BAR one 32-byte slot at a time
+    /// (`VICTORY_SLICE4_SOA=0` fallback, matching W30 single-slot WC streaming).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn flush_amd_soa_avx2_single(rec_base: usize, dsts: &[u32], recs: &[[u8; 32]]) {
+        use std::arch::x86_64::{__m256i, _mm256_load_si256, _mm256_stream_si256};
+        for (&dst, rec) in dsts.iter().zip(recs.iter()) {
+            // SAFETY: `recs` and `rec_base` are 32B-aligned.
             unsafe {
-                let v = _mm256_loadu_si256(rec.as_ptr().cast::<__m256i>());
+                let v = _mm256_load_si256(rec.as_ptr().cast::<__m256i>());
                 _mm256_stream_si256((rec_base + dst as usize * 32) as *mut __m256i, v);
             }
         }
     }
 
     #[inline]
-    fn flush_amd_buf(rec_base: usize, entries: &[(u32, [u8; 32])]) {
+    fn flush_amd_soa(rec_base: usize, dsts: &[u32], recs: &[[u8; 32]]) {
         #[cfg(target_arch = "x86_64")]
-        if rec_base.is_multiple_of(32) && has_avx2_fast() {
-            // SAFETY: runtime verified AVX2 and 32-byte alignment of `rec_base`.
-            unsafe { Self::flush_amd_buf_avx2(rec_base, entries) };
+        if rec_base.is_multiple_of(32)
+            && (recs.as_ptr() as usize).is_multiple_of(32)
+            && has_avx2_fast()
+        {
+            if slice4_soa_on() {
+                // SAFETY: runtime verified AVX2 and 32-byte alignment of `rec_base` and `recs`.
+                unsafe { Self::flush_amd_soa_avx2(rec_base, dsts, recs) };
+            } else {
+                // SAFETY: runtime verified AVX2 and 32-byte alignment of `rec_base` and `recs`.
+                unsafe { Self::flush_amd_soa_avx2_single(rec_base, dsts, recs) };
+            }
             return;
         }
-        for &(dst, ref rec) in entries {
+        for (&dst, rec) in dsts.iter().zip(recs.iter()) {
             // SAFETY: `rec_base + dst * 32` is a verified 32-byte GPU-BAR slot.
             unsafe {
                 std::ptr::copy_nonoverlapping(rec.as_ptr(), (rec_base + dst as usize * 32) as *mut u8, 32);
@@ -10236,138 +10581,84 @@ impl CopyBatch {
 
     #[inline]
     fn flush_amd_main(&mut self, heap: &HostHeap) {
-        if self.amd_main_len > 0 {
+        if self.amd_main.len > 0 {
             if let Some(amd) = heap.amd_direct {
-                // SAFETY: indices `0..self.amd_main_len` were initialized via `.write(...)`.
-                let slice: &[(u32, [u8; 32])] =
-                    unsafe { std::slice::from_raw_parts(self.amd_main.as_ptr().cast(), self.amd_main_len) };
-                Self::flush_amd_buf(amd.rec_base, slice);
+                self.amd_main.flush_to(amd.rec_base);
+            } else {
+                self.amd_main.len = 0;
             }
-            self.amd_main_len = 0;
         }
     }
 
     #[inline]
     fn flush_amd_twin(&mut self, heap: &HostHeap) {
-        if self.amd_twin_len > 0 {
+        if self.amd_twin.len > 0 {
             if let Some(amd) = heap.amd_direct {
-                // SAFETY: indices `0..self.amd_twin_len` were initialized via `.write(...)`.
-                let slice: &[(u32, [u8; 32])] =
-                    unsafe { std::slice::from_raw_parts(self.amd_twin.as_ptr().cast(), self.amd_twin_len) };
-                Self::flush_amd_buf(amd.rec_base, slice);
+                self.amd_twin.flush_to(amd.rec_base);
+            } else {
+                self.amd_twin.len = 0;
             }
-            self.amd_twin_len = 0;
         }
     }
 
-    #[inline]
-    fn push_amd_main_bytes(&mut self, heap: &HostHeap, dst: u32, rec: [u8; 32]) {
-        if self.amd_main_len == Self::CAP {
+    #[inline(always)]
+    fn push_amd_main_qwords(&mut self, heap: &HostHeap, dst: u32, q0: u64, q1: u64) {
+        if self.amd_main.len == Self::CAP {
             self.flush_amd_main(heap);
         }
-        self.amd_main[self.amd_main_len].write((dst, rec));
-        self.amd_main_len += 1;
+        self.amd_main.push_qwords(dst, q0, q1);
     }
 
-    #[inline]
-    fn push_amd_main_from(&mut self, heap: &HostHeap, dst: u32, src_rec: usize) {
-        // SAFETY: `src_rec` is a valid 32-byte CPU `ListViews` descriptor slot.
-        let rec = unsafe { (src_rec as *const [u8; 32]).read_unaligned() };
-        self.push_amd_main_bytes(heap, dst, rec);
-    }
-
-    #[inline]
-    fn push_amd_twin_bytes(&mut self, heap: &HostHeap, dst: u32, rec: [u8; 32]) {
-        if self.amd_twin_len == Self::CAP {
+    #[inline(always)]
+    fn push_amd_twin_qwords(&mut self, heap: &HostHeap, dst: u32, q0: u64, q1: u64) {
+        if self.amd_twin.len == Self::CAP {
             self.flush_amd_twin(heap);
         }
-        self.amd_twin[self.amd_twin_len].write((dst, rec));
-        self.amd_twin_len += 1;
+        self.amd_twin.push_qwords(dst, q0, q1);
     }
 
-    #[inline]
-    fn push_amd_twin_from(&mut self, heap: &HostHeap, dst: u32, src_rec: usize) {
+    #[inline(always)]
+    fn push_amd_main_bytes(&mut self, heap: &HostHeap, dst: u32, rec: [u8; 32]) {
+        if self.amd_main.len == Self::CAP {
+            self.flush_amd_main(heap);
+        }
+        self.amd_main.push_bytes(dst, rec);
+    }
+
+    #[inline(always)]
+    fn push_amd_main_from(&mut self, heap: &HostHeap, dst: u32, src_rec: usize) {
+        if self.amd_main.len == Self::CAP {
+            self.flush_amd_main(heap);
+        }
         // SAFETY: `src_rec` is a valid 32-byte CPU `ListViews` descriptor slot.
-        let rec = unsafe { (src_rec as *const [u8; 32]).read_unaligned() };
-        self.push_amd_twin_bytes(heap, dst, rec);
+        unsafe { self.amd_main.push_from(dst, src_rec) };
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn flush_amd_pair16_avx2(rec_base: usize, raw: u32, entries: &[(u32, [u8; 16])]) {
-        use std::arch::x86_64::{
-            __m128i, __m256i, _mm256_set_m128i, _mm256_stream_si256, _mm_loadu_si128, _mm_setzero_si128,
-        };
-        let zero = _mm_setzero_si128();
-        for &(dst, ref rec16) in entries {
-            // SAFETY: `rec_base` is 32-byte aligned, `dst * 32` preserves 32-byte alignment;
-            // upper 16 bytes are zeroed, matching `expand_amd_buffer_rec`.
-            unsafe {
-                let lo = _mm_loadu_si128(rec16.as_ptr().cast::<__m128i>());
-                let v = _mm256_set_m128i(zero, lo);
-                _mm256_stream_si256((rec_base + dst as usize * 32) as *mut __m256i, v);
-            }
+    #[inline(always)]
+    fn push_amd_twin_bytes(&mut self, heap: &HostHeap, dst: u32, rec: [u8; 32]) {
+        if self.amd_twin.len == Self::CAP {
+            self.flush_amd_twin(heap);
         }
-        let raw_usize = raw as usize;
-        for &(dst, ref rec16) in entries {
-            // SAFETY: `(raw + dst) * 32` is a verified 32-byte aligned twin slot in GPU-BAR.
-            unsafe {
-                let lo = _mm_loadu_si128(rec16.as_ptr().cast::<__m128i>());
-                let v = _mm256_set_m128i(zero, lo);
-                _mm256_stream_si256((rec_base + (raw_usize + dst as usize) * 32) as *mut __m256i, v);
-            }
-        }
+        self.amd_twin.push_bytes(dst, rec);
     }
 
-    #[inline]
-    fn flush_amd_pair16(&mut self, heap: &HostHeap) {
-        if self.amd_pair16_len > 0 {
-            if let Some(amd) = heap.amd_direct {
-                // SAFETY: indices `0..self.amd_pair16_len` were initialized via `.write(...)`.
-                let slice: &[(u32, [u8; 16])] = unsafe {
-                    std::slice::from_raw_parts(self.amd_pair16.as_ptr().cast(), self.amd_pair16_len)
-                };
-                #[cfg(target_arch = "x86_64")]
-                if amd.rec_base.is_multiple_of(32) && has_avx2_fast() {
-                    // SAFETY: runtime verified AVX2 and 32-byte alignment of `amd.rec_base`.
-                    unsafe { Self::flush_amd_pair16_avx2(amd.rec_base, heap.raw, slice) };
-                    self.amd_pair16_len = 0;
-                    return;
-                }
-                let raw_usize = heap.raw as usize;
-                for &(dst, ref rec16) in slice {
-                    let rec = expand_amd_buffer_rec(*rec16);
-                    // SAFETY: `amd.rec_base + dst * 32` is a verified 32-byte GPU-BAR slot.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(rec.as_ptr(), (amd.rec_base + dst as usize * 32) as *mut u8, 32);
-                    }
-                }
-                for &(dst, ref rec16) in slice {
-                    let rec = expand_amd_buffer_rec(*rec16);
-                    // SAFETY: `amd.rec_base + (raw + dst) * 32` is a verified 32-byte GPU-BAR twin slot.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            rec.as_ptr(),
-                            (amd.rec_base + (raw_usize + dst as usize) * 32) as *mut u8,
-                            32,
-                        );
-                    }
-                }
-            }
-            self.amd_pair16_len = 0;
+    #[inline(always)]
+    fn push_amd_twin_from(&mut self, heap: &HostHeap, dst: u32, src_rec: usize) {
+        if self.amd_twin.len == Self::CAP {
+            self.flush_amd_twin(heap);
         }
+        // SAFETY: `src_rec` is a valid 32-byte CPU `ListViews` descriptor slot.
+        unsafe { self.amd_twin.push_from(dst, src_rec) };
     }
 
-    /// Paired 16B write fast path for `PlacedSrv` where `main_rec == twin_rec`
-    /// and bytes `16..32` are zero: stages 20B once and flushes main then twin
-    /// in two contiguous WC-coalesced AVX2 passes.
-    #[inline]
-    fn push_amd_pair16(&mut self, heap: &HostHeap, index: u32, rec16: [u8; 16]) {
-        if self.amd_pair16_len == Self::CAP {
-            self.flush_amd_pair16(heap);
-        }
-        self.amd_pair16[self.amd_pair16_len].write((index, rec16));
-        self.amd_pair16_len += 1;
+    /// Paired 16B descriptor write for `PlacedSrv` (`main_rec == twin_rec`,
+    /// upper 16 bytes zero) staged directly into `amd_main` and `amd_twin` in
+    /// ascending slot order so mixed CBV/PlacedSrv/Texture tables coalesce into
+    /// contiguous 64B GPU-BAR WC bursts.
+    #[inline(always)]
+    fn push_amd_pair_qwords(&mut self, heap: &HostHeap, index: u32, q0: u64, q1: u64) {
+        self.push_amd_main_qwords(heap, index, q0, q1);
+        self.push_amd_twin_qwords(heap, heap.raw + index, q0, q1);
     }
 
     #[inline]
@@ -10482,7 +10773,6 @@ impl CopyBatch {
     }
 
     fn flush(&mut self, heap: &HostHeap) {
-        self.flush_amd_pair16(heap);
         self.flush_amd_main(heap);
         self.flush_amd_twin(heap);
         if self.main_len > 0 {
@@ -10860,6 +11150,7 @@ const CBV_MRU_SLOTS: usize = CBV_MRU_SETS * 2;
 const CBV_KIND_EMPTY: u8 = 0;
 const CBV_KIND_IN_PLACE: u8 = 1;
 const CBV_KIND_SHADOW: u8 = 2;
+const CBV_KIND_NATIVE_256: u8 = 0x40;
 const CBV_KIND_IS_PRIMARY: u8 = 0x80;
 
 #[inline]
@@ -10902,10 +11193,10 @@ struct PlacedMruEntry {
     address: u64,
     ready_recording: u64,
     shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    main_rec_q: [u64; 2],
     checked_sg: u32,
     ready_epoch: u32,
     len_u32: u32,
-    main_rec16: [u8; 16],
 }
 
 const _: () = assert!(std::mem::size_of::<PlacedMruEntry>() == 64);
@@ -10917,10 +11208,10 @@ impl PlacedMruEntry {
             address: 0,
             ready_recording: 0,
             shadow: None,
+            main_rec_q: [0u64; 2],
             checked_sg: 0,
             ready_epoch: 0,
             len_u32: 0,
-            main_rec16: [0u8; 16],
         }
     }
 
@@ -10987,6 +11278,7 @@ impl CbvMruEntry {
         self.shadow = None;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     fn main_rec(&self, driver: &AmdDirectDriver) -> [u8; 32] {
         if self.main_cbv_blocks != 0
@@ -11002,9 +11294,32 @@ impl CbvMruEntry {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     fn twin_rec(&self, driver: &AmdDirectDriver) -> [u8; 32] {
         make_amd_buffer_rec(self.gpu, self.twin_bytes, driver.raw_srv_flags)
+    }
+
+    #[inline(always)]
+    fn main_qwords(&self, driver: &AmdDirectDriver) -> Option<(u64, u64)> {
+        if self.main_cbv_blocks != 0
+            && let Some((stride_hi, cbv_flags)) = driver.cbv_flags
+        {
+            Some((
+                self.gpu | stride_hi,
+                u64::from(self.main_cbv_blocks) | (u64::from(cbv_flags) << 32),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn twin_qwords(&self, driver: &AmdDirectDriver) -> (u64, u64) {
+        (
+            self.gpu,
+            u64::from(self.twin_bytes) | (u64::from(driver.raw_srv_flags) << 32),
+        )
     }
 }
 
@@ -11057,6 +11372,7 @@ struct ListViews {
     local_misses: u32,
     local_content_hits: u32,
     local_eph: [u32; 4],
+    local_eph_total: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -11130,12 +11446,14 @@ impl ListViews {
                 *v = 0;
             }
         }
+        self.local_eph_total = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     fn bump_eph(&mut self, idx: usize) {
         self.local_eph[idx] += 1;
-        if self.local_eph[0] + self.local_eph[1] + self.local_eph[2] + self.local_eph[3] >= 256 {
+        self.local_eph_total += 1;
+        if self.local_eph_total >= 256 {
             self.flush_stats();
         }
     }
@@ -11510,6 +11828,7 @@ impl ListViews {
                 local_misses: 0,
                 local_content_hits: 0,
                 local_eph: [0; 4],
+                local_eph_total: 0,
                 heap,
                 step,
                 start,
@@ -11821,7 +12140,7 @@ pub(crate) fn sync_cached_table_cbvs(
                     for way in 0..2usize {
                         let slot_idx = base + way;
                         let mru = &mut views.cbv_mru[slot_idx];
-                        if mru.kind == CBV_KIND_IN_PLACE && mru.key == key {
+                        if (mru.kind & !CBV_KIND_NATIVE_256) == CBV_KIND_IN_PLACE && mru.key == key {
                             if mru.checked_sg != cur_sg {
                                 if mru.shadow.as_ref().is_some_and(|s| s.is_removed()) {
                                     mru.clear();
@@ -12164,6 +12483,8 @@ pub(crate) fn list_views() -> bool {
 pub(crate) enum EphemeralDirect {
     CbvInPlacePrimary(u32),
     CbvInPlace(u32),
+    CbvNative256Primary(u32),
+    CbvNative256(u32),
     CbvShadow(std::sync::Arc<crate::shadow::Shadow>, u64, u32),
     CbvShadowReady(u32),
     NullCbv,
@@ -13251,5 +13572,102 @@ mod amd_direct_tests {
         // SAFETY: plain device health query.
         let reason = unsafe { host.device.GetDeviceRemovedReason() };
         assert!(reason.is_ok(), "D3D12 device error after RTAS SRV emission: {reason:?}");
+    }
+
+    #[test]
+    fn copy_batch_amd_aligned_flush_matches_scalar_mixed_cbv_placed_tex_null() {
+        #[repr(align(32))]
+        struct AlignedHeap([[u8; 32]; 16]);
+        let mut actual = AlignedHeap([[0xAAu8; 32]; 16]);
+        let mut expected = AlignedHeap([[0xAAu8; 32]; 16]);
+
+        let driver = AmdDirectDriver {
+            raw_srv_flags: 0x3101_4fac,
+            raw_4b_ok: true,
+            cbv_flags: Some((0x0010_0000_0000_0000, 0x1101_4fac)),
+            null_cbv_rec: [0x11u8; 32],
+            null_raw_rec: [0x22u8; 32],
+            null_view_rec: [0x33u8; 32],
+        };
+        let cbv_entry = CbvMruEntry {
+            key: 1,
+            ready_recording: 0,
+            address: 0x1000,
+            gpu: 0x0000_0001_2345_6000,
+            shadow: None,
+            checked_sg: 0,
+            ready_epoch: 0,
+            ready_wgen: 0,
+            cbv_size: 256,
+            twin_bytes: 256,
+            main_cbv_blocks: 16,
+            kind: CBV_KIND_IN_PLACE,
+        };
+        let tex_src: [u8; 32] = std::array::from_fn(|i| 0x40 + i as u8);
+        let placed_gpu = 0x0000_0002_0000_0100u64;
+        let placed_bytes = 4096u32;
+
+        // Build mixed contiguous (slots 0..5) + sparse (slot 7, 10, 11) SoA batch.
+        let mut buf = AmdRecBuf::new();
+        let (mq0, mq1) = cbv_entry.main_qwords(&driver).unwrap();
+        buf.push_qwords(0, mq0, mq1);
+        expected.0[0] = cbv_entry.main_rec(&driver);
+
+        let pq0 = placed_gpu;
+        let pq1 = u64::from(placed_bytes) | (u64::from(driver.raw_srv_flags) << 32);
+        buf.push_qwords(1, pq0, pq1);
+        expected.0[1] = make_amd_buffer_rec(placed_gpu, placed_bytes, driver.raw_srv_flags);
+
+        // SAFETY: `tex_src` is a live 32-byte array.
+        unsafe { buf.push_from(2, tex_src.as_ptr() as usize) };
+        expected.0[2] = tex_src;
+
+        let (tq0, tq1) = cbv_entry.twin_qwords(&driver);
+        buf.push_qwords(3, tq0, tq1);
+        expected.0[3] = cbv_entry.twin_rec(&driver);
+
+        buf.push_bytes(4, driver.null_view_rec);
+        expected.0[4] = driver.null_view_rec;
+
+        // Sparse non-contiguous single slot (7) and contiguous pair (10, 11).
+        buf.push_bytes(7, driver.null_cbv_rec);
+        expected.0[7] = driver.null_cbv_rec;
+        buf.push_qwords(10, pq0, pq1);
+        expected.0[10] = make_amd_buffer_rec(placed_gpu, placed_bytes, driver.raw_srv_flags);
+        buf.push_qwords(11, mq0, mq1);
+        expected.0[11] = cbv_entry.main_rec(&driver);
+
+        buf.flush_to(actual.0.as_mut_ptr() as usize);
+        assert_eq!(buf.len, 0);
+        // Slots written match scalar reference bit-for-bit; untouched slots (5,6,8,9,12..16) stay 0xAA.
+        assert_eq!(actual.0, expected.0);
+
+        // Also verify single-slot AVX2 stream path (`VICTORY_SLICE4_SOA=0`) matches bit-for-bit.
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fast() {
+            #[repr(align(32))]
+            struct AlignedRecs([[u8; 32]; 8]);
+            let mut single = AlignedHeap([[0xAAu8; 32]; 16]);
+            let dsts = [0u32, 1, 2, 3, 4, 7, 10, 11];
+            let recs = AlignedRecs([
+                expected.0[0],
+                expected.0[1],
+                expected.0[2],
+                expected.0[3],
+                expected.0[4],
+                expected.0[7],
+                expected.0[10],
+                expected.0[11],
+            ]);
+            // SAFETY: both `single` and `recs` are 32B-aligned and `dsts` are in `0..16`.
+            unsafe {
+                CopyBatch::flush_amd_soa_avx2_single(
+                    single.0.as_mut_ptr() as usize,
+                    &dsts,
+                    &recs.0,
+                )
+            };
+            assert_eq!(single.0, expected.0);
+        }
     }
 }

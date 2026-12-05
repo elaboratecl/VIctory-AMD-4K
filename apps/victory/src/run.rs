@@ -398,6 +398,14 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // Opt-in 256-byte CBV ring alignment patch (`VICTORY_NATIVE_CBV_256=1`,
+    // off by default so `PORT_CBV=1` / `MADE=0` stays untouched).
+    #[cfg(windows)]
+    if execute && victory_loader::cbv256::enabled() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::cbv256::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

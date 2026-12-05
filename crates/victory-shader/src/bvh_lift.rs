@@ -18,7 +18,10 @@
 //!   `blas_geom_base[CommittedInstanceIndex(207)] + CommittedGeometryIndex(209)`, plus
 //!   `CommittedObjectToWorld3x4(188)`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{self, Inst, Program, Reg, Value};
@@ -29,6 +32,176 @@ use crate::structure::Structured;
 /// Literal nibble map for `TRIANGLE_VERTICES` (`[[0,1,2],[1,3,2],[2,3,4],[2,4,0]]`)
 /// emitted in all 6 GTA VI `CS_RaytraceVBuffer_*` post-hit vertex fetch shaders.
 pub const TRIANGLE_VERTICES_MAGIC: u32 = 0x4331_2210;
+
+/// Diagnostic env-var switch (`VICTORY_RT_LIFT=0|1`, default `true` when `VICTORY_RT_MODE=hw`).
+/// Setting `VICTORY_RT_LIFT=0` disables `bvh_lift` so RT compute shaders fall back to the
+/// software BVH path, isolating `bvh_lift` vs `rtas.rs` during live triage.
+pub fn parse_rt_lift_enabled(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "false" | "off" | "no"))
+}
+
+pub fn rt_lift_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_rt_lift_enabled(std::env::var("VICTORY_RT_LIFT").ok().as_deref())
+    })
+}
+
+/// Deterministic 64-bit FNV-1a hash of a shader's native GFX10 machine code (for diagnostic
+/// bisection via `VICTORY_RT_LIFT_SKIP`).
+pub fn code_hash_u64(code: &[u8]) -> u64 {
+    code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Parsed `VICTORY_RT_LIFT_SKIP` filter (`<csv>` of `all`/`*`, hex code-hash prefixes `>= 8` hex
+/// chars, `len:<bytes>`, `#<ordinal>`, or `#<a>-<b>` inclusive ordinal ranges).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiftSkipFilter {
+    pub skip_all: bool,
+    pub hex_prefixes: Vec<String>,
+    pub code_lens: Vec<usize>,
+    pub ordinal_ranges: Vec<(usize, usize)>,
+}
+
+impl LiftSkipFilter {
+    pub fn is_empty(&self) -> bool {
+        !self.skip_all
+            && self.hex_prefixes.is_empty()
+            && self.code_lens.is_empty()
+            && self.ordinal_ranges.is_empty()
+    }
+
+    pub fn matches(&self, code_hash: u64, code_len: usize, ordinal: usize) -> bool {
+        self.matches_with_container_hash(None, code_hash, code_len, ordinal)
+    }
+
+    /// Like [`Self::matches`], also checking the logged 16-hex-char container BLAKE3 hash
+    /// (from `victory-gpu/src/pipeline.rs` / DRED logs, e.g. `"6d7fe7745ab9c6d8"`) against
+    /// `VICTORY_RT_LIFT_SKIP` hex prefixes so DRED hashes match directly.
+    pub fn matches_with_container_hash(
+        &self,
+        container_hash: Option<&str>,
+        code_hash: u64,
+        code_len: usize,
+        ordinal: usize,
+    ) -> bool {
+        if self.skip_all {
+            return true;
+        }
+        if self.code_lens.contains(&code_len) {
+            return true;
+        }
+        if self
+            .ordinal_ranges
+            .iter()
+            .any(|&(lo, hi)| ordinal >= lo && ordinal <= hi)
+        {
+            return true;
+        }
+        if !self.hex_prefixes.is_empty() {
+            if let Some(ch) = container_hash {
+                let ch_lower = ch.trim().to_ascii_lowercase();
+                if self
+                    .hex_prefixes
+                    .iter()
+                    .any(|p| ch_lower.starts_with(p.as_str()))
+                {
+                    return true;
+                }
+            }
+            let hex = format!("{code_hash:016x}");
+            if self
+                .hex_prefixes
+                .iter()
+                .any(|p| hex.starts_with(p.as_str()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Pure parser for `VICTORY_RT_LIFT_SKIP`.
+pub fn parse_rt_lift_skip(value: Option<&str>) -> LiftSkipFilter {
+    let mut filter = LiftSkipFilter::default();
+    let Some(raw) = value else {
+        return filter;
+    };
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = tok.to_ascii_lowercase();
+        if lower == "all" || lower == "*" {
+            filter.skip_all = true;
+        } else if let Some(rest) = lower.strip_prefix("len:") {
+            if let Ok(n) = rest.parse::<usize>() {
+                filter.code_lens.push(n);
+            }
+        } else if let Some(rest) = lower.strip_prefix('#') {
+            if let Some((a, b)) = rest.split_once('-') {
+                if let (Ok(lo), Ok(hi)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                    filter.ordinal_ranges.push((lo.min(hi), lo.max(hi)));
+                }
+            } else if let Ok(idx) = rest.parse::<usize>() {
+                filter.ordinal_ranges.push((idx, idx));
+            }
+        } else {
+            let hex = lower.strip_prefix("0x").unwrap_or(&lower);
+            if hex.len() >= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                filter.hex_prefixes.push(hex.to_owned());
+            }
+        }
+    }
+    filter
+}
+
+fn lift_skip_filter() -> &'static LiftSkipFilter {
+    static FILTER: OnceLock<LiftSkipFilter> = OnceLock::new();
+    FILTER.get_or_init(|| {
+        parse_rt_lift_skip(std::env::var("VICTORY_RT_LIFT_SKIP").ok().as_deref())
+    })
+}
+
+thread_local! {
+    /// Active logged container hash (first 16 hex chars of BLAKE3 from `victory-gpu`)
+    /// during translation so `VICTORY_RT_LIFT_SKIP` matches DRED log hashes directly.
+    static CURRENT_SHADER_HASH: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the current thread's logged shader container hash set (RAII-restored even on panic),
+/// allowing `VICTORY_RT_LIFT_SKIP` to match container BLAKE3 hashes from DRED logs directly.
+pub fn with_shader_hash<R>(hash_hex: &str, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CURRENT_SHADER_HASH.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = CURRENT_SHADER_HASH.with(|cell| cell.borrow_mut().replace(hash_hex.to_owned()));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Returns `true` if `VICTORY_RT_LIFT=0` or `VICTORY_RT_LIFT_SKIP` suppresses HWRT lifting for
+/// this RT shader (falling back cleanly to the SW BVH path).
+pub fn should_skip_lift(native: &NativeProgram) -> bool {
+    if !rt_lift_enabled() {
+        return true;
+    }
+    let filter = lift_skip_filter();
+    if filter.is_empty() {
+        return false;
+    }
+    static ORDINAL: AtomicUsize = AtomicUsize::new(0);
+    let ord = ORDINAL.fetch_add(1, Ordering::Relaxed);
+    CURRENT_SHADER_HASH.with(|cell| {
+        let ch = cell.borrow();
+        filter.matches_with_container_hash(ch.as_deref(), code_hash_u64(&native.code), native.code.len(), ord)
+    })
+}
 
 /// How a lifted traversal region obtains its PC `HostHeap` RTAS SRV slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +302,58 @@ pub struct RayInputs {
 #[derive(Debug, Clone)]
 pub struct PostHitRewrite {
     pub region_idx: usize,
+    /// IR block where the multi-region merge PHI is placed (`site.0` when `site.0` itself is
+    /// the merge block, or the nearest dominating merge block when `site.0` sits downstream of
+    /// a two-TLAS cascade merge like `_WithFar` Near + Far). Ignored when `pred_regions.is_empty()`.
+    pub merge_block: usize,
+    /// When non-empty, `merge_block` merges post-hit control flow from multiple lifted regions
+    /// (e.g. `_WithFar` Near + Far TLAS): maps each predecessor IR block of `merge_block` to the
+    /// dominating region supplying its committed state (`None` -> miss default `0`).
+    pub pred_regions: Vec<(usize, Option<usize>)>,
     pub site: Site,
     pub fields: Vec<CommittedField>,
+}
+
+/// How a lifted traversal region exits back to the surrounding shader CFG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionExit {
+    /// Single post-loop exit block reached from `exit_pred`.
+    Single { exit_block: usize, exit_pred: usize },
+    /// Two distinct post-loop exits (hit vs miss); `merge_blk` branches on
+    /// `CommittedStatus == COMMITTED_TRIANGLE_HIT`.
+    HitMiss {
+        hit_block: usize,
+        hit_pred: usize,
+        miss_block: usize,
+        miss_pred: usize,
+    },
+    /// Traversal loop terminates directly via `s_endpgm` (zero post-loop exit blocks).
+    Return,
+}
+
+impl RegionExit {
+    pub fn matches_edge(self, pred: usize, target: usize) -> bool {
+        match self {
+            RegionExit::Single { exit_block, exit_pred } => {
+                pred == exit_pred && target == exit_block
+            }
+            RegionExit::HitMiss {
+                hit_block,
+                hit_pred,
+                miss_block,
+                miss_pred,
+            } => (pred == hit_pred && target == hit_block) || (pred == miss_pred && target == miss_block),
+            RegionExit::Return => false,
+        }
+    }
+
+    pub fn exit_blocks(self) -> Vec<usize> {
+        match self {
+            RegionExit::Single { exit_block, .. } => vec![exit_block],
+            RegionExit::HitMiss { hit_block, miss_block, .. } => vec![hit_block, miss_block],
+            RegionExit::Return => Vec::new(),
+        }
+    }
 }
 
 /// One lifted traversal region replacing an Xbox `image_bvh*` loop with DXIL 1.6 `RayQuery`.
@@ -143,16 +366,16 @@ pub struct TraceRegion {
     pub header: usize,
     /// All IR blocks belonging to the traversal loop (including inner BLAS loops).
     pub loop_blocks: HashSet<usize>,
-    /// Unique post-loop IR block that `merge_blk` branches to.
-    pub exit_block: usize,
-    /// Canonical IR predecessor block in `loop_blocks` whose `tail` is mapped to `merge_blk`.
-    pub exit_pred: usize,
+    /// Post-loop exit target(s) and canonical predecessor edge(s).
+    pub exit: RegionExit,
     /// All `image_bvh*` sites covered by this region.
     pub bvh_sites: Vec<Site>,
     /// World-space ray inputs (all SSA `Value`s defined strictly before `header`).
     pub ray: RayInputs,
     /// Live-out SSA values defined in `loop_blocks` -> committed `RayQuery` fields.
     pub live_outs: HashMap<Value, CommittedField>,
+    /// Subset of `live_outs` whose IR register is `Reg::Scc` (`Val::Bit` in `lower.rs`).
+    pub scc_live_outs: HashSet<Value>,
     /// Live-out SSA values unchanged across the loop -> pre-header SSA `Value`.
     pub passthroughs: HashMap<Value, Value>,
     /// Whether this region needs `SLOT_RT_GEOM_TABLE` (`t252`) resident triangle vertex fetch.
@@ -416,6 +639,7 @@ impl<'a> Analyzer<'a> {
                             | "v_add_nc_u32"
                             | "v_cndmask_b32"
                             | "v_readfirstlane_b32"
+                            | "v_readlane_b32"
                     );
                     if !propagates {
                         continue;
@@ -611,8 +835,10 @@ impl<'a> Analyzer<'a> {
         None
     }
 
-    /// Finds the `TLAS_VA + 0x30` (`root_node_ptr`) loads (`global_load_dword` or `s_load_dword`)
-    /// tainted by `tlas_load_site`.
+    /// Finds true `TLAS_VA + 0x30` (`root_node_ptr`) header loads (`global_load_dword` or
+    /// `s_load_dword`) whose address is computed directly from a candidate TLAS descriptor VA
+    /// (`TLAS_VA | 48` / `TLAS_VA + 48` with alignment masks and moves only — NEVER matching
+    /// post-hit `inst_node + 48` or `tri_node + 48` loads that add a dynamic node offset).
     fn find_header_loads(&self) -> HashMap<Site, Site> {
         let mut out = HashMap::new();
         for &(site, addr) in &self.res.scalar {
@@ -638,56 +864,102 @@ impl<'a> Analyzer<'a> {
                 _ => continue,
             };
             let Some(lo_val) = addr_lo else { continue };
-            let Some(&tlas_site) = self.tlas_taint.get(&lo_val) else {
-                continue;
-            };
-            if inst_off == 48 || self.is_offset_48(lo_val) {
+            if let Some(tlas_site) =
+                self.direct_tlas_header_source(lo_val, inst_off == 48, 12, &mut HashSet::new())
+            {
                 out.insert(site, tlas_site);
             }
         }
         out
     }
 
-    /// Checks whether `v` is computed as `base | 48` or `base + 48` (tracing through simple moves).
-    fn is_offset_48(&self, mut v: Value) -> bool {
-        let mut seen = HashSet::new();
-        while seen.insert(v) {
-            let Some(Def::Inst(b, i)) = self.defs.get(&v).copied() else {
-                return false;
-            };
-            let inst = &self.p.blocks[b].insts[i];
-            match inst.name() {
-                "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
-                    let Some(next) = inst
-                        .reads
-                        .iter()
-                        .find(|(r, rv)| !matches!(r, Reg::S(106..=127) | Reg::Scc) && inst.write(*r) != Some(*rv))
-                        .map(|(_, rv)| *rv)
+    /// Walks `v` strictly through direct unary/constant-offset address ops back to a
+    /// `candidate_tlas` load, returning `Some(tlas_site)` only when an explicit `+ 48` / `| 48`
+    /// offset was applied directly to `TLAS_VA` (rejecting any two-register add such as
+    /// `TLAS_VA + inst_ptr` or `BLAS_VA + tri_ptr`).
+    fn direct_tlas_header_source(
+        &self,
+        v: Value,
+        saw_48: bool,
+        depth: u32,
+        seen: &mut HashSet<Value>,
+    ) -> Option<Site> {
+        if depth == 0 || !seen.insert(v) {
+            return None;
+        }
+        match self.defs.get(&v).copied()? {
+            Def::Input => None,
+            Def::Phi(pb, pi) => {
+                let mut found: Option<Site> = None;
+                for &arg in &self.p.blocks[pb].phis[pi].args {
+                    if arg == v {
+                        continue;
+                    }
+                    let mut branch_seen = seen.clone();
+                    let Some(s) =
+                        self.direct_tlas_header_source(arg, saw_48, depth - 1, &mut branch_seen)
                     else {
-                        return false;
+                        return None;
                     };
-                    v = next;
-                }
-                "s_or_b32" | "s_add_u32" | "s_add_i32" => {
-                    if let Fields::Sop { src, .. } = &inst.fields {
-                        if src.iter().any(|op| inline_or_literal_u32(op) == Some(48)) {
-                            return true;
-                        }
+                    match found {
+                        None => found = Some(s),
+                        Some(prev) if prev == s => {}
+                        Some(_) => return None,
                     }
-                    return false;
                 }
-                "v_or_b32" | "v_add_nc_u32" | "v_add_co_u32" => {
-                    if let Fields::Valu(vf) = &inst.fields {
-                        if vf.src.iter().any(|op| inline_or_literal_u32(op) == Some(48)) {
-                            return true;
-                        }
+                found
+            }
+            Def::Inst(b, i) => {
+                if self.candidate_tlas.contains_key(&(b, i)) {
+                    return saw_48.then_some((b, i));
+                }
+                let inst = &self.p.blocks[b].insts[i];
+                let srcs: &[Operand] = match &inst.fields {
+                    Fields::Valu(vf) => &vf.src,
+                    Fields::Sop { src, .. } => src,
+                    _ => return None,
+                };
+                match inst.name() {
+                    "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" => {
+                        let sv = srcs.first().and_then(|op| operand_value(inst, op))?;
+                        self.direct_tlas_header_source(sv, saw_48, depth - 1, seen)
                     }
-                    return false;
+                    "s_and_b32" | "v_and_b32" | "s_and_b64" | "s_lshr_b64" | "s_lshl_b64"
+                    | "s_lshr_b32" | "s_lshl_b32" | "v_lshrrev_b64" | "v_lshlrev_b64"
+                    | "v_lshrrev_b32" | "v_lshlrev_b32" => {
+                        let pair = &srcs[..srcs.len().min(2)];
+                        let regs: Vec<Value> = pair
+                            .iter()
+                            .filter_map(|op| operand_value(inst, op))
+                            .collect();
+                        if regs.len() != 1 || !pair.iter().any(|op| inline_or_literal_u32(op).is_some())
+                        {
+                            return None;
+                        }
+                        self.direct_tlas_header_source(regs[0], saw_48, depth - 1, seen)
+                    }
+                    "s_or_b32" | "s_add_u32" | "s_add_i32" | "v_or_b32" | "v_add_nc_u32"
+                    | "v_add_co_u32" => {
+                        let pair = &srcs[..srcs.len().min(2)];
+                        let regs: Vec<Value> = pair
+                            .iter()
+                            .filter_map(|op| operand_value(inst, op))
+                            .collect();
+                        let imm = pair.iter().find_map(inline_or_literal_u32)?;
+                        if regs.len() != 1 {
+                            return None;
+                        }
+                        let next_48 = match imm {
+                            48 => true,
+                            0 => saw_48,
+                            _ => return None,
+                        };
+                        self.direct_tlas_header_source(regs[0], next_48, depth - 1, seen)
+                    }
+                    _ => None,
                 }
-                _ => return false,
             }
         }
-        false
     }
 
     /// Determines the `TlasSource` used by a traversal region's `bvh_sites` and `loop_blocks`.
@@ -788,14 +1060,17 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        let mut dyn_flags = 0u32;
-        if !has_alpha_test_load {
-            dyn_flags |= ray_flags::FORCE_OPAQUE;
-        }
+        // Always force opaque triangles and skip procedural AABBs in hardware traversal:
+        // our lifted `RayQuery` has no procedural intersection shader and unconditionally commits
+        // triangles, so `FORCE_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES` is semantically identical
+        // while eliminating 256-iteration shader-side `Proceed()` candidate loops (which caused
+        // 2.0s TDRs on `6d7fe7745ab9c6d8`'s 6 non-opaque regions on RX 6800).
+        let _ = has_alpha_test_load;
+        let mut dyn_flags = ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES;
         if sets_state_zero_on_hit {
             dyn_flags |= ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
         }
-        (0, dyn_flags, instance_mask, has_alpha_test_load)
+        (0, dyn_flags, instance_mask, false)
     }
 
     /// Extracts world-space ray inputs from the outer `image_bvh*` instruction of a region.
@@ -843,43 +1118,51 @@ impl<'a> Analyzer<'a> {
         })
     }
 
-    /// Classifies live-out SSA values of `loop_blocks` and rewrites post-hit `MEMORY` loads
-    /// (including `0x43312210` `CS_RaytraceVBuffer_*` triangle vertex fetches!).
-    fn classify_outputs_and_post_hit(
+    /// Classifies live-out SSA values of `loop_blocks` (post-hit `MEMORY` rewrites are assigned
+    /// in a separate cross-region pass in [`analyze`] once all regions' loop bodies are known).
+    fn classify_outputs(
         &self,
-        region_idx: usize,
         outer_bvh: Site,
         loop_blocks: &HashSet<usize>,
-        exit_block: usize,
+        exit_blocks: &[usize],
         ray: &RayInputs,
     ) -> (
         HashMap<Value, CommittedField>,
+        HashSet<Value>,
         HashMap<Value, Value>,
-        Vec<PostHitRewrite>,
-        HashSet<Site>,
-        bool,
     ) {
         let mut live_outs = HashMap::new();
+        let mut scc_live_outs = HashSet::new();
         let mut passthroughs = HashMap::new();
-        let mut rewrites = Vec::new();
-        let mut elided_mem = HashSet::new();
-        let mut needs_geom_table = false;
 
         // Collect all SSA values defined inside `loop_blocks` that are read outside `loop_blocks`
         // using precomputed use indices (O(|loop_defs|), avoiding full-program rescans on 72-loop shaders).
         let mut used_outside: HashSet<Value> = HashSet::new();
+        let mut is_scc_val: HashSet<Value> = HashSet::new();
         for &b in loop_blocks {
             let blk = &self.p.blocks[b];
             for phi in &blk.phis {
+                if matches!(phi.reg, Reg::S(c) if c == crate::ir::EXEC || c == crate::ir::EXEC + 1) {
+                    continue;
+                }
                 let v = phi.value;
                 if self.is_used_outside(v, loop_blocks) {
                     used_outside.insert(v);
+                    if phi.reg == Reg::Scc {
+                        is_scc_val.insert(v);
+                    }
                 }
             }
             for inst in &blk.insts {
-                for &(_, v) in &inst.writes {
+                for &(r, v) in &inst.writes {
+                    if matches!(r, Reg::S(c) if c == crate::ir::EXEC || c == crate::ir::EXEC + 1) {
+                        continue;
+                    }
                     if self.is_used_outside(v, loop_blocks) {
                         used_outside.insert(v);
+                        if r == Reg::Scc {
+                            is_scc_val.insert(v);
+                        }
                     }
                 }
             }
@@ -917,8 +1200,10 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        // Collect values produced by `v_mul_legacy_f32` of `bvh_res[2]` / `bvh_res[3]` with `rcp(bvh_res[1])`
-        // for barycentrics.
+        // Collect values produced by `v_mul_legacy_f32` / `v_mul_f32` of `bvh_res[2]` / `bvh_res[3]`
+        // with `rcp(bvh_res[1])` for barycentrics. Raw `bvh_res[2..3]` are also box-node child
+        // pointers pushed onto the traversal stack, so only seed barycentric taint after the
+        // floating-point multiply by `rcp(denom)` (never taint raw `bvh_res_d2`/`d3` through PHIs).
         let mut bary_u_vals = HashSet::new();
         let mut bary_v_vals = HashSet::new();
         let mut bvh_res_d2 = HashSet::new();
@@ -941,28 +1226,76 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
-        // Track values derived from `bvh_res_d2` / `bvh_res_d3` inside `loop_blocks`.
+        // Seed barycentric values strictly from triangle `v_mul*_f32(bvh_res[2|3], rcp)`.
+        for &b in loop_blocks {
+            for inst in &self.p.blocks[b].insts {
+                if matches!(inst.name(), "v_mul_legacy_f32" | "v_mul_f32") {
+                    let reads_u = inst.reads.iter().any(|(_, v)| bvh_res_d2.contains(v));
+                    let reads_v = inst.reads.iter().any(|(_, v)| bvh_res_d3.contains(v));
+                    if reads_u && !reads_v {
+                        for &(r, w) in &inst.writes {
+                            if !matches!(r, Reg::Scc | Reg::S(106..=127)) {
+                                bary_u_vals.insert(w);
+                            }
+                        }
+                    } else if reads_v && !reads_u {
+                        for &(r, w) in &inst.writes {
+                            if !matches!(r, Reg::Scc | Reg::S(106..=127)) {
+                                bary_v_vals.insert(w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Propagate only confirmed multiplied barycentrics through PHIs, moves, and cndmasks
+        // (checking only value operands, never the condition mask).
         for _ in 0..6 {
             for &b in loop_blocks {
                 for phi in &self.p.blocks[b].phis {
-                    if phi.args.iter().any(|a| bary_u_vals.contains(a) || bvh_res_d2.contains(a)) {
+                    if phi.args.iter().any(|a| bary_u_vals.contains(a))
+                        && !phi.args.iter().any(|a| bary_v_vals.contains(a))
+                    {
                         bary_u_vals.insert(phi.value);
                     }
-                    if phi.args.iter().any(|a| bary_v_vals.contains(a) || bvh_res_d3.contains(a)) {
+                    if phi.args.iter().any(|a| bary_v_vals.contains(a))
+                        && !phi.args.iter().any(|a| bary_u_vals.contains(a))
+                    {
                         bary_v_vals.insert(phi.value);
                     }
                 }
                 for inst in &self.p.blocks[b].insts {
-                    let reads_u = inst.reads.iter().any(|(_, v)| bvh_res_d2.contains(v) || bary_u_vals.contains(v));
-                    let reads_v = inst.reads.iter().any(|(_, v)| bvh_res_d3.contains(v) || bary_v_vals.contains(v));
-                    if reads_u && matches!(inst.name(), "v_mul_legacy_f32" | "v_mul_f32" | "v_cndmask_b32" | "v_mov_b32") {
-                        for &(_, w) in &inst.writes {
-                            bary_u_vals.insert(w);
+                    let val_reads: Vec<Value> = match (inst.name(), &inst.fields) {
+                        ("v_cndmask_b32", Fields::Valu(vf)) => vf
+                            .src
+                            .iter()
+                            .take(2)
+                            .filter_map(|op| operand_value(inst, op))
+                            .collect(),
+                        ("v_mov_b32", _) => inst
+                            .reads
+                            .iter()
+                            .filter(|(r, rv)| {
+                                !matches!(r, Reg::S(106..=127) | Reg::Scc)
+                                    && inst.write(*r) != Some(*rv)
+                            })
+                            .map(|(_, rv)| *rv)
+                            .collect(),
+                        _ => continue,
+                    };
+                    let reads_u = val_reads.iter().any(|v| bary_u_vals.contains(v));
+                    let reads_v = val_reads.iter().any(|v| bary_v_vals.contains(v));
+                    if reads_u && !reads_v {
+                        for &(r, w) in &inst.writes {
+                            if !matches!(r, Reg::Scc | Reg::S(106..=127)) {
+                                bary_u_vals.insert(w);
+                            }
                         }
-                    }
-                    if reads_v && matches!(inst.name(), "v_mul_legacy_f32" | "v_mul_f32" | "v_cndmask_b32" | "v_mov_b32") {
-                        for &(_, w) in &inst.writes {
-                            bary_v_vals.insert(w);
+                    } else if reads_v && !reads_u {
+                        for &(r, w) in &inst.writes {
+                            if !matches!(r, Reg::Scc | Reg::S(106..=127)) {
+                                bary_v_vals.insert(w);
+                            }
                         }
                     }
                 }
@@ -995,96 +1328,32 @@ impl<'a> Analyzer<'a> {
                 CommittedField::Status
             };
             live_outs.insert(v, field);
+            if is_scc_val.contains(&v) {
+                scc_live_outs.insert(v);
+            }
         }
 
-        // Also check `ray.t_max` if updated directly via a PHI in `exit_block` where one arm is
+        // Also check `ray.t_max` if updated directly via a PHI in any exit block where one arm is
         // from `loop_blocks` and the other arm is `ray.t_max`.
-        for phi in &self.p.blocks[exit_block].phis {
-            let has_tmax_outside = self.p.blocks[exit_block]
-                .preds
-                .iter()
-                .zip(&phi.args)
-                .any(|(&pred, &arg)| !loop_blocks.contains(&pred) && arg == ray.t_max);
-            if has_tmax_outside {
-                for (&pred, &arg) in self.p.blocks[exit_block].preds.iter().zip(&phi.args) {
-                    if loop_blocks.contains(&pred) && used_outside.contains(&arg) {
-                        passthroughs.remove(&arg);
-                        live_outs.insert(arg, CommittedField::RayT);
+        for &exit_block in exit_blocks {
+            for phi in &self.p.blocks[exit_block].phis {
+                let has_tmax_outside = self.p.blocks[exit_block]
+                    .preds
+                    .iter()
+                    .zip(&phi.args)
+                    .any(|(&pred, &arg)| !loop_blocks.contains(&pred) && arg == ray.t_max);
+                if has_tmax_outside {
+                    for (&pred, &arg) in self.p.blocks[exit_block].preds.iter().zip(&phi.args) {
+                        if loop_blocks.contains(&pred) && used_outside.contains(&arg) {
+                            passthroughs.remove(&arg);
+                            live_outs.insert(arg, CommittedField::RayT);
+                        }
                     }
                 }
             }
         }
 
-        // Scan post-loop blocks reachable from `exit_block` for post-hit `MEMORY` loads and
-        // `0x43312210` (`TRIANGLE_VERTICES_MAGIC`) VBuffer vertex fetch sequences!
-        if !self.memory_load_insts.is_empty() {
-            let mut reachable = HashSet::new();
-            let mut work = vec![exit_block];
-            while let Some(b) = work.pop() {
-                if loop_blocks.contains(&b) || !reachable.insert(b) {
-                    continue;
-                }
-                for s in self.p.blocks[b].exit.successors() {
-                    if !loop_blocks.contains(&s) {
-                        work.push(s);
-                    }
-                }
-            }
-
-            for &b in &reachable {
-                let Some(mem_idxs) = self.memory_load_insts.get(&b) else {
-                    continue;
-                };
-                let blk = &self.p.blocks[b];
-                // Detect `0x43312210` (`CS_RaytraceVBuffer_*`) triangle vertex fetch block!
-                if self.vbuf_magic_blocks.contains(&b) {
-                    let tri_loads: Vec<usize> = mem_idxs
-                        .iter()
-                        .copied()
-                        .filter(|&i| blk.insts[i].name() == "global_load_dwordx3")
-                        .collect();
-                    if tri_loads.len() == 3 {
-                        needs_geom_table = true;
-                        // Order in `CS_RaytraceVBuffer_*` (`vbuf.s:3156-3159`):
-                        // load 0 -> v1 (`v[41:43]`), load 1 -> v0 (`v[28:30]`), load 2 -> v2 (`v[44:46]`).
-                        let order = [1u8, 0u8, 2u8];
-                        for (&i, &vtx) in tri_loads.iter().zip(&order) {
-                            rewrites.push(PostHitRewrite {
-                                region_idx,
-                                site: (b, i),
-                                fields: vec![
-                                    CommittedField::TriangleVertex { vertex: vtx, comp: 0 },
-                                    CommittedField::TriangleVertex { vertex: vtx, comp: 1 },
-                                    CommittedField::TriangleVertex { vertex: vtx, comp: 2 },
-                                ],
-                            });
-                        }
-                        // Elide `BLAS_hdr + 60` (`v25` quant header) and `tri_node + 60` (`v28` id dword)
-                        // loads in the same block so `v25 == 0` skips Xbox quantization cleanly!
-                        for &i in mem_idxs {
-                            if blk.insts[i].name() == "global_load_dword" {
-                                elided_mem.insert((b, i));
-                            }
-                        }
-                        continue;
-                    }
-                }
-
-                // General post-hit `MEMORY` loads (`inst_node + 0/16/32/48/52/60/64/80/96`, `tri_node + 48/52/56/60`).
-                for &i in mem_idxs {
-                    let inst = &blk.insts[i];
-                    if let Some(fields) = self.classify_post_hit_memory_load(b, i, inst) {
-                        rewrites.push(PostHitRewrite {
-                            region_idx,
-                            site: (b, i),
-                            fields,
-                        });
-                    }
-                }
-            }
-        }
-
-        (live_outs, passthroughs, rewrites, elided_mem, needs_geom_table)
+        (live_outs, scc_live_outs, passthroughs)
     }
 
     /// Checks whether `v` is purely a loop-invariant pass-through of one pre-header SSA `Value`.
@@ -1096,8 +1365,12 @@ impl<'a> Analyzer<'a> {
             if !seen.insert(v) {
                 continue;
             }
-            let b = self.def_block(v)?;
-            if !loop_blocks.contains(&b) {
+            let def = self.defs.get(&v).copied()?;
+            let is_external = match def {
+                Def::Input => true,
+                Def::Phi(b, _) | Def::Inst(b, _) => !loop_blocks.contains(&b),
+            };
+            if is_external {
                 match external {
                     None => external = Some(v),
                     Some(prev) if prev == v => {}
@@ -1105,7 +1378,7 @@ impl<'a> Analyzer<'a> {
                 }
                 continue;
             }
-            match self.defs.get(&v).copied()? {
+            match def {
                 Def::Phi(pb, pi) => {
                     for &arg in &self.p.blocks[pb].phis[pi].args {
                         work.push(arg);
@@ -1130,13 +1403,14 @@ impl<'a> Analyzer<'a> {
                         return None;
                     }
                 }
-                Def::Input => return None,
+                Def::Input => unreachable!(),
             }
         }
         external
     }
 
-    /// Whether `v` (defined inside `loop_blocks`) is read outside `loop_blocks`.
+    /// Whether `v` (defined inside `loop_blocks`) is read outside `loop_blocks`
+    /// (including by downstream PHIs whose incoming predecessor is outside `loop_blocks`).
     fn is_used_outside(&self, v: Value, loop_blocks: &HashSet<usize>) -> bool {
         if let Some(bs) = self.inst_read_blocks.get(&v) {
             if bs.iter().any(|b| !loop_blocks.contains(b)) {
@@ -1146,7 +1420,7 @@ impl<'a> Analyzer<'a> {
         if let Some(edges) = self.phi_read_edges.get(&v) {
             if edges
                 .iter()
-                .any(|&(pred, phi_b)| loop_blocks.contains(&pred) && !loop_blocks.contains(&phi_b))
+                .any(|&(_pred, phi_b)| !loop_blocks.contains(&phi_b))
             {
                 return true;
             }
@@ -1222,14 +1496,21 @@ impl<'a> Analyzer<'a> {
             }
             (1, 52) => {
                 let dst = inst.writes.first().map(|w| w.1);
-                let masked24 = dst.is_some_and(|dv| {
+                let masked_contrib = dst.is_some_and(|dv| {
                     self.p.blocks[b].insts.iter().any(|u| {
                         u.name() == "v_and_b32"
                             && u.reads.iter().any(|(_, rv)| *rv == dv)
-                            && matches!(&u.fields, Fields::Valu(vf) if vf.src.iter().any(|op| inline_or_literal_u32(op) == Some(0x00FF_FFFF)))
+                            && matches!(
+                                &u.fields,
+                                Fields::Valu(vf)
+                                    if vf.src.iter().any(|op| matches!(
+                                        inline_or_literal_u32(op),
+                                        Some(0x00FF_FFFF | 0x3FFF | 0xFFFF)
+                                    ))
+                            )
                     })
                 });
-                if masked24 {
+                if masked_contrib {
                     Some(vec![CommittedField::InstanceContribution])
                 } else {
                     Some(vec![CommittedField::PrimitiveIndex])
@@ -1237,6 +1518,8 @@ impl<'a> Analyzer<'a> {
             }
             (1, 56) => Some(vec![CommittedField::PrimitiveIndex]),
             (1, 60) => Some(vec![CommittedField::ConstZero]),
+            // AMD GPURT `InstanceNode + 0x70` (`112`): `CommittedInstanceIndex(207)`.
+            (1, 112) => Some(vec![CommittedField::InstanceIndex]),
             (2, 48) => Some(vec![
                 CommittedField::InstanceId,
                 CommittedField::InstanceContribution,
@@ -1251,21 +1534,71 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Extracts an inline `| K` or `+ K` constant byte offset applied to a 64-bit node address.
+    /// Extracts a non-zero GPURT struct byte offset (`| K` or `+ K`) applied to a 64-bit node address,
+    /// tracing up to 4 hops through 64-bit address additions (`v_add_co_u32` / `v_add_nc_u32` /
+    /// `v_cndmask_b32` / `v_lshl_add_u32` / `s_or_b32` / `s_add_u32` / moves).
     fn const_byte_offset(&self, v: Value) -> Option<u32> {
+        self.const_byte_offset_rec(v, 4, &mut HashSet::new())
+    }
+
+    fn const_byte_offset_rec(&self, v: Value, depth: u32, seen: &mut HashSet<Value>) -> Option<u32> {
+        if depth == 0 || !seen.insert(v) {
+            return None;
+        }
         let Some(Def::Inst(b, i)) = self.defs.get(&v).copied() else {
             return None;
         };
         let inst = &self.p.blocks[b].insts[i];
+        let is_gpur_off = |k: u32| matches!(k, 16 | 32 | 48 | 52 | 56 | 60 | 64 | 80 | 96 | 112);
         match inst.name() {
-            "v_or_b32" | "v_add_nc_u32" | "v_add_co_u32" => {
+            "v_or_b32" | "v_add_nc_u32" | "v_add_co_u32" | "v_cndmask_b32" => {
                 if let Fields::Valu(vf) = &inst.fields {
-                    return vf.src.iter().find_map(inline_or_literal_u32);
+                    let srcs = if inst.name() == "v_cndmask_b32" {
+                        &vf.src[..vf.src.len().min(2)]
+                    } else {
+                        &vf.src[..]
+                    };
+                    if let Some(k) = srcs.iter().filter_map(inline_or_literal_u32).find(|&k| is_gpur_off(k)) {
+                        return Some(k);
+                    }
+                    for op in srcs {
+                        if let Some(sv) = operand_value(inst, op) {
+                            if let Some(k) = self.const_byte_offset_rec(sv, depth - 1, seen) {
+                                return Some(k);
+                            }
+                        }
+                    }
+                }
+            }
+            "v_lshl_add_u32" => {
+                if let Fields::Valu(vf) = &inst.fields {
+                    if let Some(k) = vf.src.get(2).and_then(inline_or_literal_u32).filter(|&k| is_gpur_off(k)) {
+                        return Some(k);
+                    }
                 }
             }
             "s_or_b32" | "s_add_u32" | "s_add_i32" => {
                 if let Fields::Sop { src, .. } = &inst.fields {
-                    return src.iter().find_map(inline_or_literal_u32);
+                    if let Some(k) = src.iter().filter_map(inline_or_literal_u32).find(|&k| is_gpur_off(k)) {
+                        return Some(k);
+                    }
+                    for op in src {
+                        if let Some(sv) = operand_value(inst, op) {
+                            if let Some(k) = self.const_byte_offset_rec(sv, depth - 1, seen) {
+                                return Some(k);
+                            }
+                        }
+                    }
+                }
+            }
+            "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
+                let next = inst
+                    .reads
+                    .iter()
+                    .find(|(r, rv)| !matches!(r, Reg::S(106..=127) | Reg::Scc) && inst.write(*r) != Some(*rv))
+                    .map(|(_, rv)| *rv);
+                if let Some(sv) = next {
+                    return self.const_byte_offset_rec(sv, depth - 1, seen);
                 }
             }
             _ => {}
@@ -1316,19 +1649,43 @@ pub fn analyze(
     let loops = az.natural_loops();
     let all_header_loads = az.find_header_loads();
 
-    // Group `image_bvh*` sites by their outermost pure traversal loop (no external stores).
+    let mem_bvh_sites: Vec<Site> = res
+        .bvh
+        .iter()
+        .filter_map(|&(site, kind)| matches!(kind, BvhNodes::Memory { .. }).then_some(site))
+        .collect();
+
+    // Group `image_bvh*` sites by their outermost pure traversal loop whose outer `image_bvh*`
+    // ray inputs are resolvable strictly before the loop header (avoiding accidentally grabbing
+    // an enclosing multi-ray / path-tracing outer loop that generates rays inside its body).
     let mut grouped: HashMap<usize, (HashSet<usize>, Vec<Site>)> = HashMap::new();
-    for &(site, kind) in &res.bvh {
-        if !matches!(kind, BvhNodes::Memory { .. }) {
-            continue;
-        }
-        let enclosing = loops
+    for &site in &mem_bvh_sites {
+        let mut enclosing: Vec<(usize, &HashSet<usize>)> = loops
             .iter()
             .filter(|(_, body)| body.contains(&site.0) && !az.has_external_side_effect(body))
-            .max_by_key(|(_, body)| body.len());
+            .map(|(&h, body)| (h, body))
+            .collect();
+        // Try outermost-to-innermost so 2-level TLAS+BLAS loops group under the TLAS header,
+        // while an outer ray-generation loop without stores steps inward to the traversal loop.
+        enclosing.sort_by_key(|&(h, body)| (std::cmp::Reverse(body.len()), az.rpo[h]));
 
-        let (header, body) = match enclosing {
-            Some((&h, b)) => (h, b.clone()),
+        let chosen = enclosing
+            .iter()
+            .find(|&&(_, body)| {
+                let Some(outer_bvh) = mem_bvh_sites
+                    .iter()
+                    .copied()
+                    .filter(|s| body.contains(&s.0))
+                    .min_by_key(|&(b, i)| (az.rpo[b], i))
+                else {
+                    return false;
+                };
+                az.extract_ray_inputs(outer_bvh, body).is_ok()
+            })
+            .or_else(|| enclosing.first());
+
+        let (header, body) = match chosen {
+            Some(&(h, b)) => (h, b.clone()),
             None => {
                 // Single-block synthetic traversal (no back-edge): lift just `site.0` if it has a clean successor.
                 let mut single = HashSet::new();
@@ -1360,61 +1717,91 @@ pub fn analyze(
             continue;
         }
         // Compute exit targets outside `loop_blocks`.
-        let mut exit_edges: Vec<(usize, usize)> = Vec::new();
-        for &b in &loop_blocks {
-            for succ in p.blocks[b].exit.successors() {
-                if !loop_blocks.contains(&succ) {
-                    exit_edges.push((b, succ));
+        let collect_exits = |lb: &HashSet<usize>| -> (Vec<(usize, usize)>, Vec<usize>) {
+            let mut edges = Vec::new();
+            for &b in lb {
+                for succ in p.blocks[b].exit.successors() {
+                    if !lb.contains(&succ) {
+                        edges.push((b, succ));
+                    }
                 }
             }
-        }
-        let mut unique_exits: Vec<usize> = exit_edges.iter().map(|&(_, s)| s).collect();
-        unique_exits.sort_unstable();
-        unique_exits.dedup();
+            let mut uniq: Vec<usize> = edges.iter().map(|&(_, s)| s).collect();
+            uniq.sort_unstable();
+            uniq.dedup();
+            (edges, uniq)
+        };
+        let (mut exit_edges, mut unique_exits) = collect_exits(&loop_blocks);
 
-        // Absorb trivial bridge exit blocks (single unconditional jump to another exit target).
-        if unique_exits.len() > 1 {
-            let mut absorbed = true;
-            while absorbed && unique_exits.len() > 1 {
-                absorbed = false;
-                let cur_exits = unique_exits.clone();
+        // Absorb trivial exit trampoline blocks (unconditional `Exit::Jump(target)`, no external
+        // side effects, all predecessors inside `loop_blocks`) when they jump to another exit
+        // block OR when 2+ exit trampolines converge onto the same common merge block!
+        while unique_exits.len() > 1 {
+            let cur_exits = unique_exits.clone();
+            let mut forward_of: HashMap<usize, usize> = HashMap::new();
+            for &ex in &cur_exits {
+                if let ir::Exit::Jump(target) = p.blocks[ex].exit {
+                    if !loop_blocks.contains(&target)
+                        && !az.has_external_side_effect(&HashSet::from([ex]))
+                        && p.blocks[ex].preds.iter().all(|pr| loop_blocks.contains(pr))
+                    {
+                        forward_of.insert(ex, target);
+                    }
+                }
+            }
+            let mut absorbed = false;
+            for (&ex, &target) in &forward_of {
+                if cur_exits.contains(&target) {
+                    loop_blocks.insert(ex);
+                    absorbed = true;
+                }
+            }
+            if !absorbed {
+                let mut target_counts: HashMap<usize, usize> = HashMap::new();
                 for &ex in &cur_exits {
-                    if let ir::Exit::Jump(target) = p.blocks[ex].exit {
-                        if cur_exits.contains(&target)
-                            && !az.has_external_side_effect(&HashSet::from([ex]))
-                            && p.blocks[ex].preds.iter().all(|pr| loop_blocks.contains(pr))
-                        {
-                            loop_blocks.insert(ex);
-                            absorbed = true;
-                        }
-                    }
+                    let eff = forward_of.get(&ex).copied().unwrap_or(ex);
+                    *target_counts.entry(eff).or_default() += 1;
                 }
-                if absorbed {
-                    exit_edges.clear();
-                    for &b in &loop_blocks {
-                        for succ in p.blocks[b].exit.successors() {
-                            if !loop_blocks.contains(&succ) {
-                                exit_edges.push((b, succ));
-                            }
-                        }
+                for (&ex, &target) in &forward_of {
+                    if target_counts.get(&target).copied().unwrap_or(0) >= 2 {
+                        loop_blocks.insert(ex);
+                        absorbed = true;
                     }
-                    unique_exits = exit_edges.iter().map(|&(_, s)| s).collect();
-                    unique_exits.sort_unstable();
-                    unique_exits.dedup();
                 }
             }
+            if !absorbed {
+                break;
+            }
+            let (e, u) = collect_exits(&loop_blocks);
+            exit_edges = e;
+            unique_exits = u;
         }
-
-        if unique_exits.len() != 1 {
-            return Err("bvh_lift: traversal loop has multiple or zero exit blocks");
+        // Also step past a single pure `s_branch` exit trampoline (`phis == 0`, `insts <= 1`,
+        // all preds inside `loop_blocks`) so `exit_block` lands on the true post-loop merge block,
+        // or absorb a bare `s_endpgm`-only exit block so zero-exit return loops emit `Term::Ret`.
+        while let [ex] = unique_exits.as_slice() {
+            let ex = *ex;
+            let blk = &p.blocks[ex];
+            if blk.phis.is_empty()
+                && blk.insts.len() <= 1
+                && !az.has_external_side_effect(&HashSet::from([ex]))
+                && blk.preds.iter().all(|pr| loop_blocks.contains(pr))
+            {
+                let absorb = match blk.exit {
+                    ir::Exit::Jump(target) => !loop_blocks.contains(&target),
+                    ir::Exit::End => true,
+                    _ => false,
+                };
+                if absorb {
+                    loop_blocks.insert(ex);
+                    let (e, u) = collect_exits(&loop_blocks);
+                    exit_edges = e;
+                    unique_exits = u;
+                    continue;
+                }
+            }
+            break;
         }
-        let exit_block = unique_exits[0];
-        let exit_pred = exit_edges
-            .iter()
-            .filter(|&&(_, s)| s == exit_block)
-            .map(|&(b, _)| b)
-            .min_by_key(|&b| az.rpo[b])
-            .ok_or("bvh_lift: missing exit predecessor")?;
 
         // Pick the outermost `image_bvh*` site in this region (smallest RPO / shallowest nesting).
         let outer_bvh = *bvh_sites
@@ -1436,8 +1823,87 @@ pub fn analyze(
         let (_, _, _, commit_non_opaque) = az.inspect_loop_flags(&loop_blocks);
 
         let region_idx = plan.regions.len();
-        let (live_outs, passthroughs, rewrites, elided_mem, needs_geom_table) =
-            az.classify_outputs_and_post_hit(region_idx, outer_bvh, &loop_blocks, exit_block, &ray);
+        let (live_outs, scc_live_outs, passthroughs) =
+            az.classify_outputs(outer_bvh, &loop_blocks, &unique_exits, &ray);
+
+        // Helper to select the canonical exit predecessor into `ex_blk`: prefer the predecessor
+        // supplying the most loop-computed `live_outs` to `ex_blk`'s PHIs (tie-break: highest RPO,
+        // which is the full-traversal completion edge rather than an early-miss exit).
+        let pick_exit_pred = |ex_blk: usize| -> Option<usize> {
+            let preds_in_loop: Vec<usize> = exit_edges
+                .iter()
+                .filter(|&&(_, s)| s == ex_blk)
+                .map(|&(b, _)| b)
+                .collect();
+            let blk = &p.blocks[ex_blk];
+            preds_in_loop.into_iter().max_by_key(|&pred| {
+                let score: usize = blk
+                    .preds
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &pr)| pr == pred)
+                    .map(|(pi, _)| {
+                        blk.phis
+                            .iter()
+                            .filter(|phi| {
+                                phi.args
+                                    .get(pi)
+                                    .is_some_and(|a| live_outs.contains_key(a))
+                            })
+                            .count()
+                    })
+                    .sum();
+                (score, az.rpo[pred])
+            })
+        };
+
+        let exit = match unique_exits.as_slice() {
+            [exit_block] => {
+                let exit_pred = pick_exit_pred(*exit_block)
+                    .ok_or("bvh_lift: missing exit predecessor")?;
+                RegionExit::Single {
+                    exit_block: *exit_block,
+                    exit_pred,
+                }
+            }
+            [ex_a, ex_b] => {
+                // Two distinct exits (e.g., early-exit hit vs miss): classify whichever exit
+                // has post-hit memory loads / higher live-out score as `hit_block`.
+                let hit_score = |ex_blk: usize| -> (usize, usize) {
+                    let mem = usize::from(az.memory_load_insts.contains_key(&ex_blk));
+                    let lo: usize = p.blocks[ex_blk]
+                        .phis
+                        .iter()
+                        .filter(|phi| phi.args.iter().any(|a| live_outs.contains_key(a)))
+                        .count();
+                    (mem, lo)
+                };
+                let (hit_block, miss_block) = if hit_score(*ex_a) >= hit_score(*ex_b) {
+                    (*ex_a, *ex_b)
+                } else {
+                    (*ex_b, *ex_a)
+                };
+                let hit_pred = pick_exit_pred(hit_block)
+                    .ok_or("bvh_lift: missing hit exit predecessor")?;
+                let miss_pred = pick_exit_pred(miss_block)
+                    .ok_or("bvh_lift: missing miss exit predecessor")?;
+                RegionExit::HitMiss {
+                    hit_block,
+                    hit_pred,
+                    miss_block,
+                    miss_pred,
+                }
+            }
+            [] if loop_blocks
+                .iter()
+                .any(|&b| matches!(p.blocks[b].exit, ir::Exit::End)) =>
+            {
+                RegionExit::Return
+            }
+            _ => {
+                return Err("bvh_lift: traversal loop has multiple or zero exit blocks");
+            }
+        };
 
         plan.tlas_loads.insert(tlas.load_site(), tlas);
         for (&hl_site, &tl_site) in &all_header_loads {
@@ -1450,10 +1916,6 @@ pub fn analyze(
                 plan.skipped_blocks.insert(b);
             }
         }
-        for rw in rewrites {
-            plan.post_hit_rewrites.insert(rw.site, rw);
-        }
-        plan.elided_memory_loads.extend(elided_mem);
         for &s in &bvh_sites {
             covered_sites.insert(s);
         }
@@ -1464,15 +1926,260 @@ pub fn analyze(
             tlas,
             header,
             loop_blocks,
-            exit_block,
-            exit_pred,
+            exit,
             bvh_sites,
             ray,
             live_outs,
+            scc_live_outs,
             passthroughs,
-            needs_geom_table,
+            needs_geom_table: false,
             commit_non_opaque,
         });
+    }
+
+    // Phase B & C: Assign post-hit `MEMORY` rewrites (single-region & multi-region `_WithFar`
+    // cascades, including `0x43312210` `t252` triangle vertex fetches) AFTER all regions' loop
+    // bodies are finalized. Stopping each region's post-hit reachability at ANY other region's
+    // header/loop_blocks prevents upstream regions from stealing downstream regions' post-hit
+    // blocks or writing rewrites inside another region's `skipped_blocks`.
+    if !az.memory_load_insts.is_empty() && !plan.regions.is_empty() {
+        let mut all_region_blocks: HashSet<usize> = HashSet::new();
+        for r in &plan.regions {
+            all_region_blocks.extend(&r.loop_blocks);
+            all_region_blocks.insert(r.header);
+        }
+
+        // Per-region direct reachability from its exit block(s) WITHOUT crossing any lifted region.
+        let direct_reach: Vec<HashSet<usize>> = plan
+            .regions
+            .iter()
+            .map(|r| {
+                let mut reach = HashSet::new();
+                let mut work: Vec<usize> = r.exit.exit_blocks();
+                while let Some(b) = work.pop() {
+                    if all_region_blocks.contains(&b) || !reach.insert(b) {
+                        continue;
+                    }
+                    for s in p.blocks[b].exit.successors() {
+                        if !all_region_blocks.contains(&s) && az.rpo[s] > az.rpo[r.header] {
+                            work.push(s);
+                        }
+                    }
+                }
+                reach
+            })
+            .collect();
+
+        let region_dominates = |ri: usize, target: usize| -> bool {
+            let r = &plan.regions[ri];
+            if az.rpo[r.header] >= az.rpo[target] {
+                return false;
+            }
+            az.dominates(r.header, target)
+                || r.exit
+                    .exit_blocks()
+                    .iter()
+                    .any(|&ex| az.dominates(ex, target))
+        };
+
+        // Maps an incoming edge `(pred -> merge_blk)` to the closest dominating region whose hit
+        // reaches `pred` without crossing a subsequent lifted region.
+        let region_for_edge = |pred: usize, merge_blk: usize| -> Option<usize> {
+            // Direct region-exit edge (`pred` is inside `r.loop_blocks` and exits to `merge_blk`).
+            if let Some(ri) = plan
+                .regions
+                .iter()
+                .position(|r| r.exit.matches_edge(pred, merge_blk))
+            {
+                return Some(ri);
+            }
+            // Post-exit edge strictly dominated by a region that reaches `pred` directly.
+            plan.regions
+                .iter()
+                .enumerate()
+                .filter(|&(ri, _)| direct_reach[ri].contains(&pred) && region_dominates(ri, pred))
+                .max_by_key(|&(_, r)| az.rpo[r.header])
+                .map(|(ri, _)| ri)
+        };
+
+        let mut mem_blocks: Vec<usize> = az.memory_load_insts.keys().copied().collect();
+        mem_blocks.sort_by_key(|&b| az.rpo[b]);
+        let mut geom_table_regions: Vec<usize> = Vec::new();
+
+        for b in mem_blocks {
+            if all_region_blocks.contains(&b) {
+                continue;
+            }
+            let Some(mem_idxs) = az.memory_load_insts.get(&b) else {
+                continue;
+            };
+            let reaching: Vec<usize> = (0..plan.regions.len())
+                .filter(|&ri| direct_reach[ri].contains(&b))
+                .collect();
+
+            // Determine ownership: either one unique dominating region, OR a multi-region merge
+            // at the nearest dominating merge block `m` (`preds >= 2`).
+            let single_owner = if reaching.len() == 1 && region_dominates(reaching[0], b) {
+                Some(reaching[0])
+            } else {
+                None
+            };
+
+            let merge_owner: Option<(usize, usize, Vec<(usize, Option<usize>)>)> =
+                if single_owner.is_some() {
+                    None
+                } else {
+                    // Walk up the dominator tree from `b` to find the nearest multi-pred merge
+                    // block whose predecessors map to distinct regions (e.g., `b554` for `r1+r2`).
+                    let mut cur = b;
+                    let mut found = None;
+                    for _ in 0..64 {
+                        if all_region_blocks.contains(&cur) {
+                            break;
+                        }
+                        if p.blocks[cur].preds.len() >= 2 {
+                            let mut pred_regions = Vec::with_capacity(p.blocks[cur].preds.len());
+                            let mut first_r = None;
+                            let mut distinct: HashSet<Option<usize>> = HashSet::new();
+                            for &pred in &p.blocks[cur].preds {
+                                let dom_r = region_for_edge(pred, cur);
+                                if first_r.is_none() {
+                                    first_r = dom_r;
+                                }
+                                distinct.insert(dom_r);
+                                pred_regions.push((pred, dom_r));
+                            }
+                            if let Some(fr) = first_r {
+                                if distinct.len() >= 2 {
+                                    found = Some((fr, cur, pred_regions));
+                                    break;
+                                }
+                                // All predecessors mapped to the exact same region `fr`; if `fr`
+                                // strictly dominates `cur`, keep walking only if `cur != b` or just
+                                // use `fr` directly when no other region reaches `b`.
+                                if reaching.len() == 1 && region_dominates(fr, b) {
+                                    found = Some((fr, cur, Vec::new()));
+                                    break;
+                                }
+                            }
+                        }
+                        let parent = az.idom[cur];
+                        if parent == cur {
+                            break;
+                        }
+                        cur = parent;
+                    }
+                    // Fallback: check `b`'s direct predecessors via dominance (legacy `_WithFar`).
+                    if found.is_none() && !p.blocks[b].preds.is_empty() {
+                        let mut pred_regions = Vec::with_capacity(p.blocks[b].preds.len());
+                        let mut first_r = None;
+                        for &pred in &p.blocks[b].preds {
+                            let dom_r = plan
+                                .regions
+                                .iter()
+                                .enumerate()
+                                .filter(|&(ri, _)| region_dominates(ri, pred))
+                                .max_by_key(|&(_, r)| az.rpo[r.header])
+                                .map(|(ri, _)| ri);
+                            if first_r.is_none() {
+                                first_r = dom_r;
+                            }
+                            pred_regions.push((pred, dom_r));
+                        }
+                        if let Some(fr) = first_r {
+                            found = Some((fr, b, pred_regions));
+                        }
+                    }
+                    found
+                };
+
+            let Some((owner_region, merge_block, pred_regions)) =
+                single_owner.map(|ri| (ri, b, Vec::new())).or(merge_owner)
+            else {
+                continue;
+            };
+
+            let blk = &p.blocks[b];
+            // Detect `0x43312210` (`CS_RaytraceVBuffer_*`) triangle vertex fetch block!
+            if az.vbuf_magic_blocks.contains(&b) {
+                let tri_loads: Vec<usize> = mem_idxs
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        !plan.elided_header_loads.contains_key(&(b, i))
+                            && blk.insts[i].name() == "global_load_dwordx3"
+                    })
+                    .collect();
+                if tri_loads.len() == 3 {
+                    if pred_regions.is_empty() {
+                        geom_table_regions.push(owner_region);
+                    } else {
+                        for &(_, r_opt) in &pred_regions {
+                            if let Some(ri) = r_opt {
+                                geom_table_regions.push(ri);
+                            }
+                        }
+                    }
+                    // Order in `CS_RaytraceVBuffer_*` (`vbuf.s:3156-3159`):
+                    // load 0 -> v1 (`v[41:43]`), load 1 -> v0 (`v[28:30]`), load 2 -> v2 (`v[44:46]`).
+                    let order = [1u8, 0u8, 2u8];
+                    for (&i, &vtx) in tri_loads.iter().zip(&order) {
+                        plan.post_hit_rewrites.insert(
+                            (b, i),
+                            PostHitRewrite {
+                                region_idx: owner_region,
+                                merge_block,
+                                pred_regions: pred_regions.clone(),
+                                site: (b, i),
+                                fields: vec![
+                                    CommittedField::TriangleVertex { vertex: vtx, comp: 0 },
+                                    CommittedField::TriangleVertex { vertex: vtx, comp: 1 },
+                                    CommittedField::TriangleVertex { vertex: vtx, comp: 2 },
+                                ],
+                            },
+                        );
+                    }
+                    // Elide `BLAS_hdr + 60` (`v25` quant header) and `tri_node + 60` (`v28` id dword)
+                    // loads in the same block so `v25 == 0` skips Xbox quantization cleanly!
+                    for &i in mem_idxs {
+                        if !plan.elided_header_loads.contains_key(&(b, i))
+                            && blk.insts[i].name() == "global_load_dword"
+                        {
+                            plan.elided_memory_loads.insert((b, i));
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // General post-hit `MEMORY` loads (`inst_node + 0/16/32/48/52/60/64/80/96`,
+            // `tri_node + 48/52/56/60`), skipping true `TLAS_VA + 0x30` header loads.
+            for &i in mem_idxs {
+                let site = (b, i);
+                if plan.elided_header_loads.contains_key(&site)
+                    || plan.post_hit_rewrites.contains_key(&site)
+                    || plan.elided_memory_loads.contains(&site)
+                {
+                    continue;
+                }
+                let inst = &blk.insts[i];
+                if let Some(fields) = az.classify_post_hit_memory_load(b, i, inst) {
+                    plan.post_hit_rewrites.insert(
+                        site,
+                        PostHitRewrite {
+                            region_idx: owner_region,
+                            merge_block,
+                            pred_regions: pred_regions.clone(),
+                            site,
+                            fields,
+                        },
+                    );
+                }
+            }
+        }
+        for ri in geom_table_regions {
+            plan.regions[ri].needs_geom_table = true;
+        }
     }
 
     // Fail-closed check: every `BvhNodes::Memory` site must be covered by a lifted region.
@@ -2640,9 +3347,1017 @@ mod tests {
         }
         assert!(total_rt > 0, "expected GTA VI RT shaders in known-shaders.bin");
         assert!(
-            lifted_and_validated > 0,
-            "expected real GTA VI RT shaders to lift and validate through dxil.dll; failures: {:?}",
+            lifted_and_validated >= 60.min(total_rt),
+            "expected >=60/64 real GTA VI RT shaders lifted & dxil.dll-validated, got {lifted_and_validated}/{total_rt}; failures: {:?}",
             &failures[..failures.len().min(8)]
         );
+        assert_eq!(
+            zero_memory_refs, lifted_and_validated,
+            "all lifted RT shaders must have 0 SLOT_MEMORY/SLOT_FAULTS refs (got {zero_memory_refs}/{lifted_and_validated})"
+        );
+    }
+
+    /// Synthesizes a minimal GFX10 RT compute shader whose traversal loop has:
+    /// - `mode == 0`: two `s_branch` exit trampolines converging to a single merge block (GTA VI's 38 multi-exit shaders)
+    /// - `mode == 1`: two distinct non-converging exits (`hit_blk` vs `miss_blk`, `RegionExit::HitMiss`)
+    /// - `mode == 2`: zero post-loop exits (`s_endpgm` inside traversal loop, `RegionExit::Return`)
+    fn synthetic_multi_or_zero_exit_rt_program(mode: u8) -> NativeProgram {
+        let mut w: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (TLAS)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (output UAV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x8712_FF08,
+            0xFFFF_FF00, // s_and_b32 s18, s8, 0xffffff00
+            0x8713_FF09,
+            0x0000_00FF, // s_and_b32 s19, s9, 0x000000ff
+            0x8814_B012, // s_or_b32 s20, s18, 48
+            0x7E04_0214, // v_mov_b32 v2, s20
+            0x7E06_0213, // v_mov_b32 v3, s19
+            0xDC30_8000,
+            0x027D_0002, // global_load_dword v2, v[2:3], off (TLAS_VA + 0x30)
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E06_02FF,
+            0x42C8_0000, // v_mov_b32 v3, 100.0f
+            0x7E08_0280, // v_mov_b32 v4, 0.0
+            0x7E0A_0280, // v_mov_b32 v5, 0.0
+            0x7E0C_0280, // v_mov_b32 v6, 0.0
+            0x7E0E_0280, // v_mov_b32 v7, 0.0
+            0x7E10_0280, // v_mov_b32 v8, 0.0
+            0x7E12_02F2, // v_mov_b32 v9, 1.0
+            0x7E14_0280, // v_mov_b32 v10, 0
+            0x7E16_02F2, // v_mov_b32 v11, 1.0
+            0x7E18_02F2, // v_mov_b32 v12, 1.0
+            0x7E1A_02F2, // v_mov_b32 v13, 1.0
+        ];
+        let loop_header_idx = w.len();
+        let rsrc_field = (24u32 >> 2) << 16;
+        w.extend([
+            0xBE98_0312, // s_mov_b32 s24, s18
+            0xBE99_0B81, // s_brev_b32 s25, 1
+            0xBE9A_03C1, // s_mov_b32 s26, -1
+            0xBE9B_03FF,
+            0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+            0xF19C_9F07,
+            0x0000_0E02 | rsrc_field,
+            0x0504_0301,
+            0x0908_0706,
+            0x000D_0C0B, // image_bvh64_intersect_ray
+            0x7E24_550F, // v_rcp_f32 v18, v15
+            0x0E24_1D12, // v_mul_legacy_f32 v18, v18, v14
+            0x7C02_0712, // v_cmp_lt_f32 vcc_lo, v18, v3
+            0x0206_2503, // v_cndmask_b32 v3, v3, v18, vcc_lo
+            0xD501_000A,
+            0x01A9_030A, // v_cndmask_b32 v10, v10, 1, vcc_lo
+        ]);
+        let patch_branch = |w: &mut Vec<u32>, at: usize, op_hi: u32, dst: usize| {
+            let delta = (dst as i32) - (at as i32) - 1;
+            w[at] = op_hi | ((delta as u16) as u32);
+        };
+        match mode {
+            0 => {
+                // Two `s_branch` exit trampolines both targeting the same merge block.
+                let br_exit1 = w.len();
+                w.push(0xBF87_0000); // s_cbranch_vccnz -> tramp1
+                w.push(0x4A04_04C1); // v_add_nc_u32 v2, -1, v2
+                w.push(0x7DAA_0480); // v_cmpx_ne_u32 exec_lo, 0, v2
+                let br_back = w.len();
+                w.push(0xBF89_0000); // s_cbranch_execnz -> loop_header
+                let tramp2 = w.len();
+                w.push(0xBF82_0000); // s_branch -> merge
+                let tramp1 = w.len();
+                w.push(0xBF82_0000); // s_branch -> merge
+                let merge = w.len();
+                patch_branch(&mut w, br_exit1, 0xBF87_0000, tramp1);
+                patch_branch(&mut w, br_back, 0xBF89_0000, loop_header_idx);
+                patch_branch(&mut w, tramp2, 0xBF82_0000, merge);
+                patch_branch(&mut w, tramp1, 0xBF82_0000, merge);
+                w.extend([
+                    0x7E26_030A, // v_mov_b32 v19, v10
+                    0x7E28_0303, // v_mov_b32 v20, v3
+                    0x342A_0083, // v_lshlrev_b32 v21, 3, v0
+                    0xE074_1000,
+                    0x8003_1315, // buffer_store_dwordx2
+                    0xBF81_0000, // s_endpgm
+                ]);
+            }
+            1 => {
+                // Two distinct non-converging exits (`hit_exit` vs `miss_exit`), each storing & ending.
+                let br_hit = w.len();
+                w.push(0xBF87_0000); // s_cbranch_vccnz -> hit_exit
+                w.push(0x4A04_04C1); // v_add_nc_u32 v2, -1, v2
+                w.push(0x7DAA_0480); // v_cmpx_ne_u32 exec_lo, 0, v2
+                let br_back = w.len();
+                w.push(0xBF89_0000); // s_cbranch_execnz -> loop_header
+                // miss_exit
+                w.extend([
+                    0x7E26_0280, // v_mov_b32 v19, 0
+                    0x7E28_0303, // v_mov_b32 v20, v3
+                    0x342A_0083, // v_lshlrev_b32 v21, 3, v0
+                    0xE074_1000,
+                    0x8003_1315, // buffer_store_dwordx2
+                    0xBF81_0000, // s_endpgm
+                ]);
+                let hit_exit = w.len();
+                w.extend([
+                    0x7E26_0281, // v_mov_b32 v19, 1
+                    0x7E28_0303, // v_mov_b32 v20, v3
+                    0x342A_0083, // v_lshlrev_b32 v21, 3, v0
+                    0xE074_1000,
+                    0x8003_1315, // buffer_store_dwordx2
+                    0xBF81_0000, // s_endpgm
+                ]);
+                patch_branch(&mut w, br_hit, 0xBF87_0000, hit_exit);
+                patch_branch(&mut w, br_back, 0xBF89_0000, loop_header_idx);
+            }
+            _ => {
+                // Zero post-loop exit blocks: loop exits directly via `s_endpgm`.
+                w.push(0x4A04_04C1); // v_add_nc_u32 v2, -1, v2
+                w.push(0x7DAA_0480); // v_cmpx_ne_u32 exec_lo, 0, v2
+                let br_back = w.len();
+                w.push(0xBF89_0000); // s_cbranch_execnz -> loop_header
+                w.push(0xBF81_0000); // s_endpgm
+                patch_branch(&mut w, br_back, 0xBF89_0000, loop_header_idx);
+            }
+        }
+        let table = |kind, at| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 24,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn bvh_lift_multi_exit_trampoline_hit_miss_and_zero_exit_return_validate() {
+        for (label, mode) in [
+            ("converging_trampolines", 0u8),
+            ("distinct_hit_miss_exits", 1u8),
+            ("zero_exit_direct_return", 2u8),
+        ] {
+            let native = synthetic_multi_or_zero_exit_rt_program(mode);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let plan = analyze(&p, &st, &res, &native)
+                .unwrap_or_else(|e| panic!("{label}: analyze failed: {e}"));
+            assert_eq!(plan.regions.len(), 1, "{label}: expected 1 region");
+            match mode {
+                0 => assert!(matches!(plan.regions[0].exit, RegionExit::Single { .. }), "{label}"),
+                1 => assert!(matches!(plan.regions[0].exit, RegionExit::HitMiss { .. }), "{label}"),
+                _ => assert!(matches!(plan.regions[0].exit, RegionExit::Return), "{label}"),
+            }
+            let mut hw = with_hwrt_shaders(true, || lower_synthetic(&native));
+            assert!(
+                !hw.root_srvs.contains(&SLOT_MEMORY) && !hw.root_uavs.contains(&SLOT_FAULTS),
+                "{label}: HWRT must drop SLOT_MEMORY/SLOT_FAULTS"
+            );
+            #[cfg(windows)]
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                v.validate(&mut hw.dxil)
+                    .unwrap_or_else(|e| panic!("{label}: dxil.dll validation failed: {e}"));
+            }
+            #[cfg(windows)]
+            if let Ok(host) = crate::emit::host::Host::new(false) {
+                host.compute_pipeline(&hw)
+                    .unwrap_or_else(|e| panic!("{label}: RX 6800 CreateComputePipelineState failed: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn rt_lift_env_and_skip_filter_parsing() {
+        // `VICTORY_RT_LIFT` parser (default ON when unset or "1"; disabled on "0"/"false"/"off"/"no").
+        assert!(parse_rt_lift_enabled(None));
+        assert!(parse_rt_lift_enabled(Some("1")));
+        assert!(parse_rt_lift_enabled(Some("true")));
+        assert!(!parse_rt_lift_enabled(Some("0")));
+        assert!(!parse_rt_lift_enabled(Some(" 0 ")));
+        assert!(!parse_rt_lift_enabled(Some("false")));
+        assert!(!parse_rt_lift_enabled(Some("off")));
+        assert!(!parse_rt_lift_enabled(Some("no")));
+
+        // `VICTORY_RT_LIFT_SKIP` parser (empty, `all`/`*`, hex hash prefix, `len:`, `#n`, `#a-b`).
+        let empty = parse_rt_lift_skip(None);
+        assert!(empty.is_empty());
+        assert!(!empty.matches(0x0123_4567_89ab_cdef, 4096, 0));
+
+        let all = parse_rt_lift_skip(Some("all"));
+        assert!(all.matches(0, 0, 0));
+        assert!(parse_rt_lift_skip(Some("*")).matches(1, 2, 3));
+
+        let code = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let h = code_hash_u64(&code);
+        let hex_prefix = format!("{h:016x}")[..10].to_owned();
+        let filt = parse_rt_lift_skip(Some(&format!("{hex_prefix}, len:1234, #2, #5-7")));
+        assert!(filt.matches(h, 8, 99), "hex prefix match");
+        assert!(!filt.matches(h ^ 0xFF00_0000_0000_0000, 8, 99), "mismatched hash");
+        assert!(filt.matches(0, 1234, 99), "len match");
+        assert!(filt.matches(0, 8, 2), "ordinal single match");
+        assert!(filt.matches(0, 8, 5), "ordinal range lo");
+        assert!(filt.matches(0, 8, 6), "ordinal range mid");
+        assert!(filt.matches(0, 8, 7), "ordinal range hi");
+        assert!(!filt.matches(0, 8, 4), "ordinal outside range");
+        assert!(!filt.matches(0, 8, 8), "ordinal outside range");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bvh_lift_live_gtavi_rt_shaders_compile_on_rx6800() {
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(host) = crate::emit::host::Host::new(false) else {
+            return;
+        };
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        let live12: HashSet<&str> = [
+            "32ed072b9f845048",
+            "f607780aa8e502d0",
+            "36f04a4ed0ad1d9b",
+            "559d9f0184e15fe3",
+            "0873f80dd84a3c5c",
+            "caf96a3229145fa6",
+            "3592426e3e9142d8",
+            "b58eb3ca6ee46427",
+            "17829ac71aab4e8d",
+            "a1b20bc47e3c9597",
+            "e8c962358d862e3f",
+            "afeea48bbb9913ad",
+        ]
+        .into_iter()
+        .collect();
+
+        let mut compiled = 0usize;
+        let mut pos = 0usize;
+        while pos + 37 <= data.len() {
+            let stage = data[pos];
+            let hash_hex: String = data[pos + 1..pos + 9]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            if stage != 5 || !live12.contains(hash_hex.as_str()) {
+                continue;
+            }
+            let c = Container::parse(blob).unwrap();
+            let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).unwrap();
+            let native = crate::native_programs(dxil.data)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.stage == HwStage::Cs)
+                .unwrap();
+            let p = crate::spill::build(&native).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let mut hw = with_hwrt_shaders(true, || {
+                crate::emit::emit_with_retries(&c, &native, &p, &st, &io, &res)
+            })
+            .unwrap_or_else(|e| panic!("{hash_hex}: emit failed: {e}"));
+            assert!(
+                !hw.root_srvs.contains(&SLOT_MEMORY) && !hw.root_uavs.contains(&SLOT_FAULTS),
+                "{hash_hex}: must have 0 SLOT_MEMORY/SLOT_FAULTS refs"
+            );
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut hw.dxil)
+                    .unwrap_or_else(|e| panic!("{hash_hex}: dxil.dll validate failed: {e}"));
+            }
+            let t0 = std::time::Instant::now();
+            host.compute_pipeline(&hw)
+                .unwrap_or_else(|e| panic!("{hash_hex}: RX 6800 CreateComputePipelineState failed: {e}"));
+            let dt = t0.elapsed();
+            assert!(
+                dt.as_secs() < 3,
+                "{hash_hex}: RX 6800 compile took {dt:?} (limit 3s)"
+            );
+            compiled += 1;
+        }
+        assert_eq!(compiled, live12.len(), "expected all 12 live GTA VI RT shaders compiled on RX 6800");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bvh_lift_live_gtavi_list513_rt_shaders_dispatch_on_rx6800() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(host) = crate::emit::host::Host::new(false) else {
+            return;
+        };
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        let targets: HashSet<&str> = [
+            "32ed072b9f845048",
+            "f22a76fcb967ee59",
+            "3592426e3e9142d8",
+            "6d7fe7745ab9c6d8",
+        ]
+        .into_iter()
+        .collect();
+
+        // Build a real 1-triangle BLAS + 1-instance TLAS and dispatch all 4 lifted RT shaders
+        // from `victory host list 513` on live RX 6800 against null and populated TLASes.
+        unsafe {
+            let dev = &host.device;
+            let Ok(dev5) = dev.cast::<ID3D12Device5>() else {
+                return;
+            };
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("queue");
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("alloc");
+            let list: ID3D12GraphicsCommandList4 = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("list");
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let mut fence_val = 0u64;
+            let wait_gpu = |q: &ID3D12CommandQueue, f: &ID3D12Fence, val: &mut u64| -> std::time::Duration {
+                *val += 1;
+                q.Signal(f, *val).unwrap();
+                let t0 = std::time::Instant::now();
+                while f.GetCompletedValue() < *val {
+                    if dev.GetDeviceRemovedReason().is_err() || t0.elapsed().as_secs() >= 5 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                t0.elapsed()
+            };
+
+            let make_buf = |heap_ty: D3D12_HEAP_TYPE,
+                            size: u64,
+                            flags: D3D12_RESOURCE_FLAGS,
+                            state: D3D12_RESOURCE_STATES|
+             -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: heap_ty,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: size,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: flags,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut r,
+                )
+                .expect("CreateCommittedResource");
+                r.unwrap()
+            };
+
+            let tri: [f32; 9] = [-10.0, -10.0, 1.0, 10.0, -10.0, 1.0, 0.0, 10.0, 1.0];
+            let vb = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                256,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let mut p = std::ptr::null_mut();
+            vb.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(tri.as_ptr(), p.cast::<f32>(), 9);
+            vb.Unmap(0, None);
+
+            let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: vb.GetGPUVirtualAddress(),
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            };
+            let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    pGeometryDescs: &geom,
+                },
+            };
+            let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            dev5.GetRaytracingAccelerationStructurePrebuildInfo(&blas_inputs, &mut blas_info);
+            let blas = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                blas_info.ResultDataMaxSizeInBytes.max(256),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            );
+            let scratch = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                blas_info.ScratchDataSizeInBytes.max(65536),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+
+            #[repr(C)]
+            struct InstDesc {
+                xform: [[f32; 4]; 3],
+                id_mask: u32,
+                contrib_flags: u32,
+                blas_va: u64,
+            }
+            let inst_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                256,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            inst_buf.Map(0, None, Some(&mut p)).unwrap();
+            *(p.cast::<InstDesc>()) = InstDesc {
+                xform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                id_mask: (0xFF << 24) | 1,
+                contrib_flags: 0,
+                blas_va: blas.GetGPUVirtualAddress(),
+            };
+            inst_buf.Unmap(0, None);
+
+            let tlas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    InstanceDescs: inst_buf.GetGPUVirtualAddress(),
+                },
+            };
+            let mut tlas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            dev5.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_inputs, &mut tlas_info);
+            let tlas = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                tlas_info.ResultDataMaxSizeInBytes.max(256),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            );
+            let tlas_scratch = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                tlas_info.ScratchDataSizeInBytes.max(65536),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+
+            list.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: blas.GetGPUVirtualAddress(),
+                    Inputs: blas_inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                },
+                None,
+            );
+            let uav_bar = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::transmute_copy(&blas),
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[uav_bar]);
+            list.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: tlas.GetGPUVirtualAddress(),
+                    Inputs: tlas_inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: tlas_scratch.GetGPUVirtualAddress(),
+                },
+                None,
+            );
+            list.Close().unwrap();
+            let raw_list: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(raw_list)]);
+            let _ = wait_gpu(&queue, &fence, &mut fence_val);
+            assert!(dev.GetDeviceRemovedReason().is_ok(), "TLAS build failed");
+
+            let zero_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                65536,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            zero_buf.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 65536);
+            zero_buf.Unmap(0, None);
+
+            let nonzero_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                65536,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            nonzero_buf.Map(0, None, Some(&mut p)).unwrap();
+            let slice = std::slice::from_raw_parts_mut(p.cast::<u32>(), 65536 / 4);
+            for (idx, w) in slice.iter_mut().enumerate() {
+                *w = match idx % 4 {
+                    0 => 0.5f32.to_bits(),
+                    1 => 0.0f32.to_bits(),
+                    2 => 1.0f32.to_bits(),
+                    _ => 10.0f32.to_bits(),
+                };
+            }
+            nonzero_buf.Unmap(0, None);
+
+            let uav_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                65536,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            let geom_table = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                2112 * 1024,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            geom_table.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 2112 * 1024);
+            *(p.cast::<u32>()) = 1;
+            let rec1 = p.cast::<u8>().add(0x10000 + 32).cast::<u32>();
+            *rec1.add(0) = 2;
+            *rec1.add(4) = 12;
+            *rec1.add(5) = 6;
+            geom_table.Unmap(0, None);
+
+            let view_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 256,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let samp_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let vstep = dev
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let sstep = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                as usize;
+            let vstart = view_heap.GetCPUDescriptorHandleForHeapStart();
+            let raw_srv_desc = |bytes: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: bytes / 4,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            for i in 0..256usize {
+                let mut h = vstart;
+                h.ptr += i * vstep;
+                if i == 1 {
+                    let tdesc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            RaytracingAccelerationStructure:
+                                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                                    Location: tlas.GetGPUVirtualAddress(),
+                                },
+                        },
+                    };
+                    dev.CreateShaderResourceView(None, Some(&tdesc), h);
+                } else if i == 2 {
+                    dev.CreateShaderResourceView(&vb, Some(&raw_srv_desc(256)), h);
+                } else if i >= 128 {
+                    dev.CreateShaderResourceView(&nonzero_buf, Some(&raw_srv_desc(65536)), h);
+                } else {
+                    dev.CreateShaderResourceView(&zero_buf, Some(&raw_srv_desc(65536)), h);
+                }
+            }
+            for i in 0..16usize {
+                let mut h = samp_heap.GetCPUDescriptorHandleForHeapStart();
+                h.ptr += i * sstep;
+                dev.CreateSampler(
+                    &D3D12_SAMPLER_DESC {
+                        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        MaxAnisotropy: 1,
+                        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                        MaxLOD: f32::MAX,
+                        ..Default::default()
+                    },
+                    h,
+                );
+            }
+
+            let prev_limit = crate::emit::view_heap_limit();
+            crate::emit::set_view_heap_limit(255);
+            let mut dispatched = 0usize;
+            let mut pos = 0usize;
+            while pos + 37 <= data.len() {
+                let stage = data[pos];
+                let hash_hex: String = data[pos + 1..pos + 9]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+                pos += 37;
+                if pos + len > data.len() {
+                    break;
+                }
+                let blob = &data[pos..pos + len];
+                pos += len;
+                if stage != 5 || !targets.contains(hash_hex.as_str()) {
+                    continue;
+                }
+                let c = Container::parse(blob).unwrap();
+                let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).unwrap();
+                let native = crate::native_programs(dxil.data)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.stage == HwStage::Cs)
+                    .unwrap();
+                let p_ir = crate::spill::build(&native).unwrap();
+                let st = structure::structure(&p_ir).unwrap();
+                let res = resource::track(&p_ir, &native.layout, native.stage, Some(&st)).unwrap();
+                let io = crate::io::raise(&p_ir, &native).unwrap();
+                let mut hw = with_hwrt_shaders(true, || {
+                    crate::emit::emit_with_retries(&c, &native, &p_ir, &st, &io, &res)
+                })
+                .unwrap_or_else(|e| panic!("{hash_hex}: emit failed: {e}"));
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut hw.dxil)
+                        .unwrap_or_else(|e| panic!("{hash_hex}: dxil.dll validate failed: {e}"));
+                }
+                let root = host
+                    .root_signature_for(&[(&hw, D3D12_SHADER_VISIBILITY_ALL)])
+                    .unwrap();
+                let pso = host.compute_pipeline_with(&root, &hw.dxil).unwrap();
+
+                for (mode_name, tlas_slot_val, tbl_base) in [
+                    ("null_tlas", 0u32, 0u32),
+                    ("live_tlas_zero", 1u32, 0u32),
+                    ("live_tlas_nonzero", 1u32, 128u32),
+                ] {
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, &pso).unwrap();
+                    list.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    let mut consts = vec![0u32; hw.user_data_dwords().max(1) as usize];
+                    for ud in &hw.user_data {
+                        let idx = ud.index as usize;
+                        if idx >= consts.len() {
+                            continue;
+                        }
+                        match ud.root {
+                            crate::RootType::Other(k) if k == crate::emit::USER_RTAS_SLOT => {
+                                consts[idx] = tlas_slot_val;
+                            }
+                            crate::RootType::Table => {
+                                consts[idx] = tbl_base;
+                            }
+                            crate::RootType::Constants => {
+                                consts[idx] = if tbl_base != 0 { 16 } else { 0 };
+                            }
+                            _ => {}
+                        }
+                    }
+                    list.SetComputeRoot32BitConstants(
+                        0,
+                        consts.len() as u32,
+                        consts.as_ptr().cast(),
+                        0,
+                    );
+                    let mut views: Vec<(u8, u8)> = Vec::new();
+                    views.extend(hw.root_cbvs.iter().map(|&r| (r, 0)));
+                    views.extend(hw.root_srvs.iter().map(|&r| (r, 1)));
+                    views.extend(hw.root_uavs.iter().map(|&r| (r, 2)));
+                    views.sort_unstable();
+                    views.dedup();
+                    for (pi, (slot, kind)) in views.iter().enumerate() {
+                        let param = (pi + 1) as u32;
+                        match kind {
+                            0 => list.SetComputeRootConstantBufferView(
+                                param,
+                                if tbl_base != 0 {
+                                    nonzero_buf.GetGPUVirtualAddress()
+                                } else {
+                                    zero_buf.GetGPUVirtualAddress()
+                                },
+                            ),
+                            1 => {
+                                let va = if *slot == crate::emit::SLOT_RT_GEOM_TABLE {
+                                    geom_table.GetGPUVirtualAddress()
+                                } else if tbl_base != 0 {
+                                    nonzero_buf.GetGPUVirtualAddress()
+                                } else {
+                                    zero_buf.GetGPUVirtualAddress()
+                                };
+                                list.SetComputeRootShaderResourceView(param, va);
+                            }
+                            _ => list.SetComputeRootUnorderedAccessView(
+                                param,
+                                uav_buf.GetGPUVirtualAddress(),
+                            ),
+                        }
+                    }
+                    list.Dispatch(4, 4, 1);
+                    list.Close().unwrap();
+                    let raw_list: ID3D12CommandList = list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(raw_list)]);
+                    let dt = wait_gpu(&queue, &fence, &mut fence_val);
+                    assert!(
+                        fence.GetCompletedValue() >= fence_val,
+                        "{hash_hex} {mode_name} timed out after {dt:?}"
+                    );
+                    assert!(
+                        dev.GetDeviceRemovedReason().is_ok(),
+                        "{hash_hex} {mode_name} triggered device removal"
+                    );
+                }
+                dispatched += 1;
+            }
+            crate::emit::set_view_heap_limit(prev_limit);
+            assert_eq!(
+                dispatched,
+                targets.len(),
+                "expected all 4 list-513 RT shaders dispatched on RX 6800"
+            );
+        }
+    }
+
+    #[test]
+    fn bvh_lift_r4_post_hit_disjoint_and_skip_container_hash() {
+        // 1. Verify container BLAKE3 hash matching via `with_shader_hash` + `VICTORY_RT_LIFT_SKIP`
+        //    so DRED hashes like `6d7fe7745ab9c6d8` skip lifting directly (in addition to FNV-1a).
+        let skip_exact = parse_rt_lift_skip(Some("6d7fe7745ab9c6d8"));
+        let skip_prefix = parse_rt_lift_skip(Some("6d7fe774"));
+        let dummy_code_hash = 0x1122_3344_5566_7788u64;
+        assert!(skip_exact.matches_with_container_hash(
+            Some("6d7fe7745ab9c6d8"),
+            dummy_code_hash,
+            29740,
+            0
+        ));
+        assert!(skip_prefix.matches_with_container_hash(
+            Some("6d7fe7745ab9c6d8"),
+            dummy_code_hash,
+            29740,
+            0
+        ));
+        assert!(!skip_exact.matches_with_container_hash(
+            Some("32ed072b9f845048"),
+            dummy_code_hash,
+            29740,
+            0
+        ));
+        let seen_inside = with_shader_hash("6d7fe7745ab9c6d8", || {
+            CURRENT_SHADER_HASH.with(|c| {
+                let h = c.borrow();
+                skip_exact.matches_with_container_hash(h.as_deref(), dummy_code_hash, 29740, 0)
+            })
+        });
+        assert!(seen_inside, "with_shader_hash must expose container hash inside closure");
+        let cleared_after = CURRENT_SHADER_HASH.with(|c| c.borrow().is_none());
+        assert!(cleared_after, "with_shader_hash must restore None on exit");
+
+        // 2. Verify across all 64 real GTA VI cached RT compute shaders (when present):
+        //    - 0 overlap between `elided_header_loads` and `post_hit_rewrites`
+        //    - 0 `post_hit_rewrites` inside `skipped_blocks`
+        //    - On `6d7fe7745ab9c6d8`: all 7 regions have `FORCE_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES`,
+        //      `commit_non_opaque == false`, `r0..=r5` all have `needs_geom_table == true`,
+        //      `b127i11`/`b556i11`/`b661i11` are `GeometryIndexShifted8` (never header-elided),
+        //      and `b561` (`r1+r2`) / `b666` (`r4+r5`) merge across BOTH cascade regions!
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else { return };
+        let mut pos = 0usize;
+        let mut checked = 0usize;
+        let mut checked_6d7fe774 = false;
+        while pos + 37 <= data.len() {
+            let stage = data[pos];
+            let hash_hex: String = data[pos + 1..pos + 9]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            if stage != 5 {
+                continue;
+            }
+            let Ok(c) = Container::parse(blob) else { continue };
+            let Some(dx) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+                continue;
+            };
+            let Ok(progs) = crate::native_programs(dx.data) else {
+                continue;
+            };
+            let Some(nat) = progs.into_iter().find(|p| p.stage == HwStage::Cs) else {
+                continue;
+            };
+            let has_bvh = nat.code.chunks_exact(4).any(|b| {
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (w >> 26) == 0x3C && matches!(((w >> 18) & 0x7F) | ((w & 1) << 7), 0xE6 | 0xE7)
+            });
+            if !has_bvh {
+                continue;
+            }
+            let p = crate::spill::build(&nat).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &nat.layout, nat.stage, Some(&st)).unwrap();
+            if res.bvh.is_empty() {
+                continue;
+            }
+            let plan = analyze(&p, &st, &res, &nat).unwrap();
+            checked += 1;
+
+            let overlap: Vec<Site> = plan
+                .post_hit_rewrites
+                .keys()
+                .copied()
+                .filter(|k| plan.elided_header_loads.contains_key(k))
+                .collect();
+            assert!(
+                overlap.is_empty(),
+                "shader {hash_hex}: elided_header_loads overlaps post_hit_rewrites at {overlap:?}"
+            );
+            let in_skipped: Vec<Site> = plan
+                .post_hit_rewrites
+                .keys()
+                .copied()
+                .filter(|(b, _)| plan.skipped_blocks.contains(b) || plan.region_by_header.contains_key(b))
+                .collect();
+            assert!(
+                in_skipped.is_empty(),
+                "shader {hash_hex}: post_hit_rewrites landed inside lifted loop blocks {in_skipped:?}"
+            );
+
+            let unhandled: Vec<(usize, usize, &str)> = res
+                .scalar
+                .iter()
+                .filter(|&&(site, addr)| {
+                    addr.param == MEMORY
+                        && !plan.skipped_blocks.contains(&site.0)
+                        && !plan.region_by_header.contains_key(&site.0)
+                        && !plan.elided_header_loads.contains_key(&site)
+                        && !plan.post_hit_rewrites.contains_key(&site)
+                        && !plan.elided_memory_loads.contains(&site)
+                })
+                .map(|&(site, _)| (site.0, site.1, p.blocks[site.0].insts[site.1].name()))
+                .collect();
+            assert!(
+                unhandled.is_empty(),
+                "shader {hash_hex}: unhandled MEMORY sites remain: {unhandled:?}"
+            );
+            if hash_hex == "6d7fe7745ab9c6d8" {
+                checked_6d7fe774 = true;
+                assert_eq!(plan.regions.len(), 7);
+                let want_flags = ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES;
+                for (ri, r) in plan.regions.iter().enumerate() {
+                    assert!(!r.commit_non_opaque, "6d7fe774 r{ri} must not use software Proceed loop");
+                    assert_eq!(
+                        r.ray.dynamic_ray_flags & want_flags,
+                        want_flags,
+                        "6d7fe774 r{ri} must set FORCE_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES"
+                    );
+                }
+                for ri in 0..6 {
+                    assert!(
+                        plan.regions[ri].needs_geom_table,
+                        "6d7fe774 r{ri} must enable t252 triangle vertex fetch (r1/r4 must not steal r2/r5)"
+                    );
+                }
+                for site in [(127, 11), (129, 11), (556, 11), (558, 11), (661, 11), (663, 11)] {
+                    assert!(
+                        !plan.elided_header_loads.contains_key(&site),
+                        "6d7fe774 {site:?} must not be header-elided"
+                    );
+                    assert_eq!(
+                        plan.post_hit_rewrites.get(&site).map(|rw| rw.fields.as_slice()),
+                        Some(&[CommittedField::GeometryIndexShifted8][..]),
+                        "6d7fe774 {site:?} must be rewritten as GeometryIndexShifted8"
+                    );
+                }
+                // True `TLAS_VA + 0x30` header loads before r2 / r5 must be header-elided, not InstanceId!
+                for site in [(254, 12), (464, 12)] {
+                    assert!(
+                        plan.elided_header_loads.contains_key(&site),
+                        "6d7fe774 {site:?} must stay elided as TLAS_VA + 0x30 header load"
+                    );
+                }
+                // `b561` (`r1+r2` cascade) and `b666` (`r4+r5` cascade) must merge across BOTH regions!
+                let rw561 = plan.post_hit_rewrites.get(&(561, 48)).expect("b561i48 TriangleVertex");
+                assert!(
+                    rw561.pred_regions.iter().any(|&(_, r)| r == Some(1))
+                        && rw561.pred_regions.iter().any(|&(_, r)| r == Some(2)),
+                    "b561 must merge r1 + r2, got {:?}",
+                    rw561.pred_regions
+                );
+                let rw666 = plan.post_hit_rewrites.get(&(666, 49)).expect("b666i49 TriangleVertex");
+                assert!(
+                    rw666.pred_regions.iter().any(|&(_, r)| r == Some(4))
+                        && rw666.pred_regions.iter().any(|&(_, r)| r == Some(5)),
+                    "b666 must merge r4 + r5, got {:?}",
+                    rw666.pred_regions
+                );
+                // Confirm `6d7fe7745ab9c6d8` matches `should_skip_lift` via container hash!
+                assert!(skip_exact.matches_with_container_hash(
+                    Some(&hash_hex),
+                    code_hash_u64(&nat.code),
+                    nat.code.len(),
+                    0
+                ));
+            }
+        }
+        assert!(checked >= 64, "expected >=64 cached GTA VI RT shaders, got {checked}");
+        assert!(checked_6d7fe774, "expected 6d7fe7745ab9c6d8 in known-shaders.bin");
     }
 }

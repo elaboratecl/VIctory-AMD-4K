@@ -99,6 +99,16 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// Global BDD node ceiling above which [`Bools::constrain_rec`] skips full
+/// Coudert-Madre projection and falls back to O(vars) [`Bools::given_single_var`].
+/// Well above normal shaders (including `39f0e9aeb156a61c` at ~207k nodes) so
+/// RT-OFF stays 100% byte-identical while exponential BDD blowups are bounded.
+const CONSTRAIN_NODE_LIMIT: usize = 1 << 19;
+/// Per-call recursion step budget for [`Bools::constrain_rec`] before falling
+/// back cleanly to [`Bools::given_single_var`].
+const MAX_CONSTRAIN_OPS: usize = 8192;
+/// Per-call newly allocated BDD node budget for [`Bools::constrain_rec`].
+const MAX_CONSTRAIN_NEW_NODES: usize = 4096;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -143,14 +153,16 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let mut seen: HashSet<Bool, BuildHasherDefault<Fx>> = HashSet::default();
+        let mut seen_vars: HashSet<u32, BuildHasherDefault<Fx>> = HashSet::default();
+        let mut vars = Vec::new();
+        let mut stack = vec![b];
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if seen_vars.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -168,6 +180,9 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         if lo == hi {
             return lo;
         }
@@ -194,6 +209,9 @@ impl Bools {
     }
 
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         if f == Bool::TRUE || g == h {
             return g;
         }
@@ -210,7 +228,13 @@ impl Bools {
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
         let lo = self.ite(f0, g0, h0);
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let hi = self.ite(f1, g1, h1);
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let r = self.mk(v, lo, hi);
         self.memo.insert((f, g, h), r);
         r
@@ -340,6 +364,9 @@ impl Bools {
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
@@ -359,6 +386,9 @@ impl Bools {
     }
 
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -392,13 +422,20 @@ impl Bools {
 
     /// Coudert-Madre `restrict` (`simplify_assuming`): returns `r` satisfying
     /// `r & known == b & known` and `support(r) ⊆ support(b)`.
+    /// Bounded by `budget` recursion steps and `node_cap` total BDD nodes so
+    /// exponential existential projection falls back cleanly to `given_single_var`
+    /// without stalling or setting `self.overflow`.
     fn constrain_rec(
         &mut self,
         b: Bool,
         known: Bool,
         memo: &mut Map<(Bool, Bool), Bool>,
+        budget: &mut usize,
+        node_cap: usize,
+        aborted: &mut bool,
     ) -> Bool {
-        if self.overflow {
+        if *aborted || self.overflow {
+            *aborted = true;
             return Bool::FALSE;
         }
         if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
@@ -413,26 +450,43 @@ impl Bools {
         if let Some(&r) = memo.get(&(b, known)) {
             return r;
         }
+        if *budget == 0 || self.nodes.len() >= node_cap {
+            *aborted = true;
+            return Bool::FALSE;
+        }
+        *budget -= 1;
         let (vb, blo, bhi) = self.nodes[b.0 as usize];
         let (vk, klo, khi) = self.nodes[known.0 as usize];
         let r = if vk < vb {
             // `known` branches on a variable outside `b`: existentially project
             // it out so `r` never introduces variables outside `support(b)`.
             let projected = self.or(klo, khi);
-            self.constrain_rec(b, projected, memo)
+            if self.nodes.len() >= node_cap || self.overflow {
+                *aborted = true;
+                return Bool::FALSE;
+            }
+            self.constrain_rec(b, projected, memo, budget, node_cap, aborted)
         } else {
             let (k0, k1) = if vk == vb { (klo, khi) } else { (known, known) };
             if k0 == Bool::FALSE {
-                self.constrain_rec(bhi, k1, memo)
+                self.constrain_rec(bhi, k1, memo, budget, node_cap, aborted)
             } else if k1 == Bool::FALSE {
-                self.constrain_rec(blo, k0, memo)
+                self.constrain_rec(blo, k0, memo, budget, node_cap, aborted)
             } else {
-                let lo = self.constrain_rec(blo, k0, memo);
-                let hi = self.constrain_rec(bhi, k1, memo);
+                let lo = self.constrain_rec(blo, k0, memo, budget, node_cap, aborted);
+                if *aborted {
+                    return Bool::FALSE;
+                }
+                let hi = self.constrain_rec(bhi, k1, memo, budget, node_cap, aborted);
+                if *aborted {
+                    return Bool::FALSE;
+                }
                 self.mk(vb, lo, hi)
             }
         };
-        memo.insert((b, known), r);
+        if !*aborted {
+            memo.insert((b, known), r);
+        }
         r
     }
 
@@ -466,8 +520,25 @@ impl Bools {
         if one_var == Bool::FALSE || one_var == Bool::TRUE {
             return one_var;
         }
-        let constrained = self.constrain_rec(one_var, known, &mut Map::default());
-        if self.overflow {
+        if self.overflow || self.nodes.len() >= CONSTRAIN_NODE_LIMIT {
+            return one_var;
+        }
+        let mut budget = MAX_CONSTRAIN_OPS;
+        let node_cap = self
+            .nodes
+            .len()
+            .saturating_add(MAX_CONSTRAIN_NEW_NODES)
+            .min(MAX_NODES - 1024);
+        let mut aborted = false;
+        let constrained = self.constrain_rec(
+            one_var,
+            known,
+            &mut Map::default(),
+            &mut budget,
+            node_cap,
+            &mut aborted,
+        );
+        if aborted || self.overflow {
             return one_var;
         }
         if self.node_count(constrained) <= self.node_count(one_var) {
@@ -2343,6 +2414,163 @@ mod tests {
                 runs.iter().all(Vec::is_empty),
                 "{label}: guard coalescing must be disabled, got {runs:?}"
             );
+        }
+    }
+
+    #[test]
+    fn bdd_constrain_budget_bounds_worst_case_and_preserves_equivalence() {
+        // Synthetic worst-case BDD: many interleaved XOR-like terms in `known` above `b`'s
+        // variable so unguarded existential projection (`or(klo, khi)`) would blow up.
+        let mut b = Bools::new();
+        let mut vars = Vec::new();
+        for i in 0..24u64 {
+            vars.push(b.atom(Atom::Constant(i + 2), 0));
+        }
+        // Build `known` as parity-like clauses over `vars[0..20]` paired with `vars[20..24]`.
+        let mut known = Bool::TRUE;
+        for i in 0..10 {
+            let p = b.xor(vars[i], vars[i + 10]);
+            known = b.and(known, p);
+        }
+        let target = b.and(vars[20], vars[21]);
+        let t0 = std::time::Instant::now();
+        let simplified = b.given_with(target, known, true);
+        let dt = t0.elapsed();
+        assert!(
+            dt.as_millis() < 250,
+            "bounded constrain_rec must finish in <250ms, took {dt:?}"
+        );
+        assert!(
+            !b.overflow,
+            "budget-capped constrain_rec must fall back cleanly without setting overflow"
+        );
+        assert_eq!(
+            b.and(simplified, known),
+            b.and(target, known),
+            "r & known == b & known invariant must hold even on budget fallback"
+        );
+    }
+
+    #[test]
+    fn gtavi_39f0e9aeb156a61c_structures_and_translates_without_hang() {
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let mut pos = 0usize;
+        let mut target_39f0 = None;
+        let mut peer_b538 = None;
+        while pos + 37 <= data.len() {
+            let stage = data[pos];
+            let hash_hex: String = data[pos + 1..pos + 9]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            if stage == 5 && hash_hex == "39f0e9aeb156a61c" {
+                target_39f0 = Some(blob);
+            } else if stage == 5 && hash_hex == "b538852f58c99307" {
+                peer_b538 = Some(blob);
+            }
+        }
+        let Some(blob) = target_39f0 else {
+            return;
+        };
+        let c = crate::dxbc::Container::parse(blob).unwrap();
+        let dxil = c
+            .part(crate::dxbc::FourCC::DXIL)
+            .or(c.part(crate::dxbc::FourCC::ACCC))
+            .unwrap();
+        let native = crate::native_programs(dxil.data)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.stage == crate::native::HwStage::Cs)
+            .unwrap();
+        let p = crate::spill::build(&native).unwrap();
+        let t_st = std::time::Instant::now();
+        let st = structure(&p).expect("structure(39f0e9aeb156a61c)");
+        let dt_st = t_st.elapsed();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let t_emit = std::time::Instant::now();
+        let res_off = crate::emit::with_hwrt_shaders(false, || {
+            crate::emit::emit_with_retries(&c, &native, &p, &st, &io, &res)
+        });
+        let dt_emit = t_emit.elapsed();
+        eprintln!(
+            "39f0e9aeb156a61c: structure={dt_st:?} (nodes={}), emit_guard={dt_emit:?}, err={:?}",
+            st.bools.nodes.len(),
+            res_off.as_ref().err()
+        );
+        // Release target: <250ms structure / immediate fan-in guard rejection (prevents 109.9s amdxc64 hang).
+        let max_st_ms = if cfg!(debug_assertions) { 2_000 } else { 250 };
+        assert!(
+            dt_st.as_millis() < max_st_ms,
+            "39f0e9aeb156a61c structure took {dt_st:?} (limit {max_st_ms}ms)"
+        );
+        assert!(
+            matches!(
+                res_off,
+                Err(crate::ShaderError::Unsupported { what, .. })
+                    if what.contains("pathological CFG fan-in")
+            ),
+            "expected pathological CFG fan-in guard to reject 39f0e9aeb156a61c before amdxc64 hang"
+        );
+        let max_emit_ms = if cfg!(debug_assertions) { 3_000 } else { 500 };
+        assert!(
+            dt_emit.as_millis() < max_emit_ms,
+            "39f0e9aeb156a61c fan-in guard rejection took {dt_emit:?} (limit {max_emit_ms}ms)"
+        );
+
+        // Verify huge-but-well-structured peer `b538852f58c99307` (`14,377` IR blocks, `max_ir_preds=27`)
+        // is NOT rejected by the fan-in guard and compiles cleanly on live RX 6800 in <3s!
+        if let Some(peer_blob) = peer_b538 {
+            let pc = crate::dxbc::Container::parse(peer_blob).unwrap();
+            let pdxil = pc
+                .part(crate::dxbc::FourCC::DXIL)
+                .or(pc.part(crate::dxbc::FourCC::ACCC))
+                .unwrap();
+            let pnat = crate::native_programs(pdxil.data)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.stage == crate::native::HwStage::Cs)
+                .unwrap();
+            let pp = crate::spill::build(&pnat).unwrap();
+            let pst = structure(&pp).unwrap();
+            let pres = crate::resource::track(&pp, &pnat.layout, pnat.stage, Some(&pst)).unwrap();
+            let pio = crate::io::raise(&pp, &pnat).unwrap();
+            let mut pout = crate::emit::with_hwrt_shaders(false, || {
+                crate::emit::emit_with_retries(&pc, &pnat, &pp, &pst, &pio, &pres)
+            })
+            .expect("b538852f58c99307 must remain unaffected by fan-in guard");
+            #[cfg(windows)]
+            {
+                if let Ok(mut v) = crate::emit::validator::Validator::load(
+                    crate::emit::validator::Validator::default_path().as_deref(),
+                ) {
+                    v.validate(&mut pout.dxil)
+                        .expect("b538852f58c99307 dxil.dll validate");
+                }
+                if let Ok(host) = crate::emit::host::Host::new(false) {
+                    let t_pso = std::time::Instant::now();
+                    host.compute_pipeline(&pout)
+                        .expect("b538852f58c99307 RX 6800 CreateComputePipelineState");
+                    let dt_pso = t_pso.elapsed();
+                    eprintln!("b538852f58c99307 RX 6800 CreateComputePipelineState: {dt_pso:?}");
+                    assert!(
+                        dt_pso.as_secs() < 3,
+                        "b538852f58c99307 RX 6800 compile took {dt_pso:?} (limit 3s)"
+                    );
+                }
+            }
         }
     }
 }

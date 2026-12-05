@@ -136,6 +136,35 @@ pub fn parse_csm_cascades(spec: &str) -> Option<u8> {
     spec.trim().parse::<u8>().ok().filter(|n| (2..=4).contains(n))
 }
 
+/// Returns `true` when `VICTORY_RT_MODE` enables ray tracing (`sw`, `shadow`, or `hw`).
+/// Unset or `off` (default) returns `false` so RT-off runs stay 100% untouched.
+pub fn rt_mode_active_env() -> bool {
+    std::env::var("VICTORY_RT_MODE")
+        .ok()
+        .is_some_and(|v| parse_rt_mode_active(&v))
+}
+
+pub fn parse_rt_mode_active(spec: &str) -> bool {
+    matches!(spec.trim().to_ascii_lowercase().as_str(), "sw" | "shadow" | "hw")
+}
+
+/// `VICTORY_RT_TIER=0` forces the title's lowest native RT quality preset (Tier 0:
+/// RTGI spp 4->2, indirect light probe cascades 5->3, SR +0x40 24->12 & secondary
+/// reflections off, BVH AS pool 250 MiB / dyn buf 1 MiB / build cap 122,880).
+/// Strictly opt-in and only applied when `VICTORY_RT_MODE` is active (`sw|shadow|hw`).
+pub fn asked_rt_tier() -> Option<u8> {
+    let spec = std::env::var("VICTORY_RT_TIER").ok()?;
+    let tier = parse_rt_tier(&spec);
+    if tier.is_none() {
+        eprintln!("VIctory: VICTORY_RT_TIER={spec}: expected 0, 1, or 2");
+    }
+    tier
+}
+
+pub fn parse_rt_tier(spec: &str) -> Option<u8> {
+    spec.trim().parse::<u8>().ok().filter(|t| *t <= 2)
+}
+
 /// A place to change: its offset in the image and the bytes there
 /// (compared first; the replacement is at most as long).
 pub struct Site {
@@ -389,6 +418,66 @@ pub fn csm_cascades_code(cascades: u8) -> Vec<u8> {
     c
 }
 
+/// 4-tier RT Quality Preset Table in `game_scarlett_master.exe` 1.0.2.1 (`.data`, 4 x `0x100` B).
+pub const RT_PRESET_TABLE: usize = 0x06b4d760;
+
+/// Clamped RT quality preset getter (`+0x05451e10`, `game_scarlett_master.exe` 1.0.2.1):
+/// `return &RT_PRESET_TABLE[clamp(tier, 0, 3)]`.
+pub const RT_PRESET_GETTER: Site = Site {
+    at: 0x05451e10,
+    what: "RT quality preset table getter",
+    bytes: &[
+        0x83, 0xf9, 0x03, // cmp ecx, 3
+        0xb8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3
+        0x0f, 0x4c, 0xc1, // cmovl eax, ecx
+        0x89, 0xc1, // mov ecx, eax
+        0xc1, 0xf9, 0x1f, // sar ecx, 31
+        0xc4, 0xe2, 0x70, 0xf2, 0xc8, // andn ecx, ecx, eax
+        0x48, 0x8d, 0x05, 0x34, 0xb9, 0x6f, 0x01, // lea rax, [+0x06b4d760]
+        0x48, 0xc1, 0xe1, 0x08, // shl rcx, 8
+        0x48, 0x01, 0xc8, // add rax, rcx
+        0xc3, // ret
+    ],
+};
+
+/// What goes at [`RT_PRESET_GETTER`] to force `tier` (`0..=2`):
+/// `lea rax, [rip + rel32(RT_PRESET_TABLE + tier * 0x100)] ; ret`.
+pub fn rt_preset_getter_code(tier: u8) -> Vec<u8> {
+    let target = RT_PRESET_TABLE + usize::from(tier.min(2)) * 0x100;
+    let mut c = Vec::with_capacity(8);
+    c.extend([0x48, 0x8d, 0x05]);
+    c.extend(rel(target, RT_PRESET_GETTER.at + 7));
+    c.push(0xc3);
+    c
+}
+
+/// BVH AS pool / dynamic buffer / build cap tier selector (`+0x0325e740`,
+/// `game_scarlett_master.exe` 1.0.2.1). Falling through the two branches enters
+/// the Tier 0 path (`+0x0325e74d`: build cap `0x1e000` = `122880`, dyn buf `1 MiB`,
+/// AS pool `250 MiB`); `ecx` is dead in the Tier 0 block and shared epilogue (`+0x0325e80f`).
+pub const RT_BVH_TIER: Site = Site {
+    at: 0x0325e740,
+    what: "RT BVH tier budget selector",
+    bytes: &[
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 28h
+        0x83, 0xf9, 0x03, // cmp ecx, 3
+        0x74, 0x3e, // je +0x3e (tier 3)
+        0x85, 0xc9, // test ecx, ecx
+        0x75, 0x7c, // jne +0x7c (tiers 1..2)
+        0xb8, 0x00, 0xe0, 0x01, 0x00, // mov eax, 0x1e000 (122880, tier 0)
+    ],
+};
+
+/// What goes at [`RT_BVH_TIER`] when `VICTORY_RT_TIER=0`: keeps `sub rsp, 28h`,
+/// zeroes `ecx`, and NOPs the tier 3 / non-zero jumps to enter Tier 0 directly.
+pub fn rt_bvh_tier0_code() -> Vec<u8> {
+    vec![
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 28h
+        0x31, 0xc9, // xor ecx, ecx
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // nop x7 -> fall into Tier 0
+    ]
+}
+
 /// Patches applied unconditionally on every run regardless of FSR/FG mode:
 /// known title assertions plus opt-in pass-reduction switches
 /// (`VICTORY_SHADOW_ZCM`, `VICTORY_CSM_CASCADES`; each off by default).
@@ -411,6 +500,10 @@ pub unsafe fn apply_always(base: usize, size: usize) {
         && cascades < 4
     {
         knobs.push((&CSM_CASCADES, csm_cascades_code(cascades), format!("{cascades}")));
+    }
+    if rt_mode_active_env() && asked_rt_tier() == Some(0) {
+        knobs.push((&RT_PRESET_GETTER, rt_preset_getter_code(0), "tier 0 (RT-30)".into()));
+        knobs.push((&RT_BVH_TIER, rt_bvh_tier0_code(), "tier 0 (250 MiB BVH)".into()));
     }
     for (site, patch, value) in knobs {
         // SAFETY: the caller's promise.
@@ -646,6 +739,70 @@ mod tests {
             // Byte mismatch leaves memory completely untouched without crashing.
             assert_eq!(write(place as usize, 0x1000, &bad_site, &shadow_zcm_off_code()), Patched::Differs);
             assert_eq!(std::slice::from_raw_parts(place.add(0x300), corrupted.len()), corrupted.as_slice());
+            VirtualFree(place.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn rt_tier_knob_parses_and_matches_target_layout() {
+        assert_eq!(parse_rt_tier("0"), Some(0));
+        assert_eq!(parse_rt_tier(" 1 "), Some(1));
+        assert_eq!(parse_rt_tier("2"), Some(2));
+        assert_eq!(parse_rt_tier("3"), None);
+        assert_eq!(parse_rt_tier(""), None);
+        assert!(parse_rt_mode_active("hw"));
+        assert!(parse_rt_mode_active("SW"));
+        assert!(parse_rt_mode_active("shadow"));
+        assert!(!parse_rt_mode_active("off"));
+        assert!(!parse_rt_mode_active(""));
+
+        // Verify original RT_PRESET_GETTER lea rax, [+0x06b4d760] RIP displacement.
+        let orig_disp = i32::from_le_bytes(RT_PRESET_GETTER.bytes[24..28].try_into().unwrap());
+        assert_eq!((RT_PRESET_GETTER.at + 28) as i64 + i64::from(orig_disp), RT_PRESET_TABLE as i64);
+
+        // Verify Tier 0 replacement: lea rax, [+0x06b4d760] ; ret.
+        let getter0 = rt_preset_getter_code(0);
+        assert_eq!(getter0.len(), 8);
+        assert_eq!(&getter0[..3], &[0x48, 0x8d, 0x05]);
+        let new_disp = i32::from_le_bytes(getter0[3..7].try_into().unwrap());
+        assert_eq!((RT_PRESET_GETTER.at + 7) as i64 + i64::from(new_disp), RT_PRESET_TABLE as i64);
+        assert_eq!(getter0[7], 0xc3);
+
+        // Verify Tier 0 BVH budget patch falls straight into mov eax, 0x1e000 at +13.
+        let bvh0 = rt_bvh_tier0_code();
+        assert_eq!(bvh0.len(), 13);
+        assert_eq!(&bvh0[..4], &RT_BVH_TIER.bytes[..4]);
+        assert_eq!(&bvh0[4..6], &[0x31, 0xc9]);
+        assert!(bvh0[6..].iter().all(|&b| b == 0x90));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rt_tier_sites_patch_and_mismatch_safely() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        // SAFETY: private mapped scratch page, protected RX like a PE .text section.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!place.is_null());
+            let getter_site = Site { at: 0x100, what: RT_PRESET_GETTER.what, bytes: RT_PRESET_GETTER.bytes };
+            let bvh_site = Site { at: 0x200, what: RT_BVH_TIER.what, bytes: RT_BVH_TIER.bytes };
+            std::ptr::copy_nonoverlapping(getter_site.bytes.as_ptr(), place.add(0x100), getter_site.bytes.len());
+            std::ptr::copy_nonoverlapping(bvh_site.bytes.as_ptr(), place.add(0x200), bvh_site.bytes.len());
+            let mut old = 0;
+            VirtualProtect(place.cast(), 0x1000, PAGE_EXECUTE_READ, &mut old);
+
+            let g0 = rt_preset_getter_code(0);
+            let b0 = rt_bvh_tier0_code();
+            assert_eq!(write(place as usize, 0x1000, &getter_site, &g0), Patched::Done);
+            assert_eq!(std::slice::from_raw_parts(place.add(0x100), g0.len()), g0.as_slice());
+            assert_eq!(write(place as usize, 0x1000, &getter_site, &g0), Patched::Differs);
+
+            assert_eq!(write(place as usize, 0x1000, &bvh_site, &b0), Patched::Done);
+            assert_eq!(std::slice::from_raw_parts(place.add(0x200), b0.len()), b0.as_slice());
+            assert_eq!(std::slice::from_raw_parts(place.add(0x20d), 5), &RT_BVH_TIER.bytes[13..18]);
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
     }

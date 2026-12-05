@@ -171,12 +171,44 @@ fn w28_switch_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static st
     tags
 }
 
-/// Extension point for opt-in / Wave-28 DXIL translation tags (empty when all
-/// Wave-28 switches are at their default ON state).
+/// Collects non-default Wave-31 HWRT lift override switches from `get_var`:
+/// - `VICTORY_RT_LIFT`: omitted when unset, empty, or `"1"` (default ON); included
+///   for any non-default override (e.g. `"0"`, `"off"`, `"false"`, `"no"`).
+/// - `VICTORY_RT_LIFT_SKIP`: omitted when unset or empty; included (trimmed) when
+///   non-empty so per-shader lift bisection never serves stale lifted DXIL.
+fn rt_lift_switch_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let mut tags = Vec::new();
+    if let Some(raw) = get_var("VICTORY_RT_LIFT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != "1" {
+            tags.push(("VICTORY_RT_LIFT", trimmed.to_owned()));
+        }
+    }
+    if let Some(raw) = get_var("VICTORY_RT_LIFT_SKIP") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            tags.push(("VICTORY_RT_LIFT_SKIP", trimmed.to_owned()));
+        }
+    }
+    tags
+}
+
+/// Collects all non-default extra DXIL translation switch tags (empty when all
+/// switches are at their defaults so existing `VSH2`/`VSH3` cache keys stay byte-identical).
+fn collect_extra_fingerprint_tags(
+    get_var: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let mut tags = w28_switch_tags(&get_var);
+    tags.extend(rt_lift_switch_tags(&get_var));
+    tags
+}
+
+/// Extension point for opt-in / Wave-28 + Wave-31 DXIL translation tags (empty when
+/// all switches are at their default state).
 fn extra_fingerprint_tags() -> &'static [(&'static str, &'static str)] {
     static TAGS: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
     TAGS.get_or_init(|| {
-        w28_switch_tags(|name| std::env::var(name).ok())
+        collect_extra_fingerprint_tags(|name| std::env::var(name).ok())
             .into_iter()
             .map(|(k, v)| (k, &*Box::leak(v.into_boxed_str())))
             .collect()
@@ -367,7 +399,13 @@ pub(crate) fn analyze_container(container: &[u8]) -> Result<ShaderMeta, String> 
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::bvh_lift::with_shader_hash(&hash[..16], || {
+            victory_shader::emit::translate(c)
+        })
+        .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => {
             let _ = cached_with_meta(cache, &build(), container, translate, true)?;
@@ -392,7 +430,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_with_meta(
     container: &[u8],
 ) -> Result<(HostShader, Option<ShaderMeta>), String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::bvh_lift::with_shader_hash(&hash[..16], || {
+            victory_shader::emit::translate(c)
+        })
+        .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached_with_meta(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container).map(|shader| (shader, None)),
@@ -1455,5 +1499,52 @@ mod tests {
         legacy.uses_heap_buffers = true;
         let v2_bytes = encode_v2(&legacy, "w26");
         assert_eq!(decode_entry(&v2_bytes), Some((legacy, b"w26".to_vec(), None)));
+    }
+
+    #[test]
+    fn rt_lift_switches_isolate_fingerprint_and_preserve_defaults() {
+        let base = b"version 5\x02\x00\x00\x00";
+        let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
+
+        // Default (unset), empty, and explicit `VICTORY_RT_LIFT=1` produce empty tag sets
+        // and byte-identical fingerprints so existing caches are unaffected.
+        assert!(collect_extra_fingerprint_tags(|_| None).is_empty());
+        assert!(collect_extra_fingerprint_tags(|k| match k {
+            "VICTORY_RT_LIFT" => Some("1".to_owned()),
+            "VICTORY_RT_LIFT_SKIP" => Some("   ".to_owned()),
+            _ => None,
+        })
+        .is_empty());
+        let fp_default = fingerprint_bytes(base, Some("hw"), &[], &host);
+
+        // `VICTORY_RT_LIFT=0` produces a distinct fingerprint.
+        let lift_off = collect_extra_fingerprint_tags(|k| {
+            (k == "VICTORY_RT_LIFT").then(|| "0".to_owned())
+        });
+        assert_eq!(lift_off, vec![("VICTORY_RT_LIFT", "0".to_owned())]);
+        let lift_off_refs: Vec<(&str, &str)> =
+            lift_off.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let fp_lift_off = fingerprint_bytes(base, Some("hw"), &lift_off_refs, &host);
+        assert_ne!(fp_lift_off, fp_default);
+
+        // `VICTORY_RT_LIFT_SKIP=32ed072b` produces a distinct fingerprint from both default
+        // and `VICTORY_RT_LIFT=0`, and different skip filters produce distinct fingerprints.
+        let skip_a = collect_extra_fingerprint_tags(|k| {
+            (k == "VICTORY_RT_LIFT_SKIP").then(|| " 32ed072b ".to_owned())
+        });
+        assert_eq!(skip_a, vec![("VICTORY_RT_LIFT_SKIP", "32ed072b".to_owned())]);
+        let skip_a_refs: Vec<(&str, &str)> =
+            skip_a.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let fp_skip_a = fingerprint_bytes(base, Some("hw"), &skip_a_refs, &host);
+        assert_ne!(fp_skip_a, fp_default);
+        assert_ne!(fp_skip_a, fp_lift_off);
+
+        let skip_b = collect_extra_fingerprint_tags(|k| {
+            (k == "VICTORY_RT_LIFT_SKIP").then(|| "3592426e".to_owned())
+        });
+        let skip_b_refs: Vec<(&str, &str)> =
+            skip_b.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let fp_skip_b = fingerprint_bytes(base, Some("hw"), &skip_b_refs, &host);
+        assert_ne!(fp_skip_b, fp_skip_a);
     }
 }

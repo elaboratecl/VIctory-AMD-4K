@@ -139,6 +139,14 @@ pub(crate) struct Shadow {
     /// a placeholder hole boundary (`clamped_let_go`), updated atomically so
     /// concurrent `LOOSE` hits can promote a pre-existing window without recreating it.
     clamped_to_hole: std::sync::atomic::AtomicBool,
+    /// Last `host::moment()` this `CardCpu::Direct` Pool-4 `LOOSE` window was CPU-refreshed.
+    direct_refresh_moment: AtomicU64,
+    /// Distinct frames this `CardCpu::Direct` Pool-4 `LOOSE` window was CPU-refreshed;
+    /// once it reaches [`OP2_HOT_REFRESH_FRAMES`], the window is promoted back to Port 1.
+    direct_refresh_frames: std::sync::atomic::AtomicU32,
+    /// Marked by `Shadow::copy` once `port::note_op2_hot` accepts this window's slab(s);
+    /// `let_go_idle` retires it immediately so the next draw opens it in-place on Port 1.
+    demote_to_port1: std::sync::atomic::AtomicBool,
 }
 
 /// Sparse per-64-KiB-piece CPU baseline for [`CardCpu::LazyCpu`] buffers:
@@ -472,10 +480,8 @@ fn wc_card_min_bytes() -> u64 {
 #[inline]
 fn card_min_for(address: u64, len: u64) -> u64 {
     let base_min = card_limits().0;
-    let route_small_vram = (crate::wc::no_back()
-        && crate::wc::is_pure_wc_gpu_rw(address as usize, len as usize))
-        || (crate::port::no_op2()
-            && crate::wc::is_gpu_arena_no_cpu(address as usize, len as usize));
+    let route_small_vram = crate::wc::no_back()
+        && crate::wc::is_pure_wc_gpu_rw(address as usize, len as usize);
     if route_small_vram {
         let wc_min = wc_card_min_bytes();
         if wc_min > 0 {
@@ -483,6 +489,35 @@ fn card_min_for(address: u64, len: u64) -> u64 {
         }
     }
     base_min
+}
+
+/// Distinct frames a Pool-4 (`0x5..0x8`) `CardCpu::Direct` `LOOSE` window must be
+/// CPU-refreshed before promoting its 2 MiB slab back to zero-copy Port 1.
+/// Static streamed geometry refreshes once (`1`); dynamic CPU-written rings cross
+/// `6` within ~0.25s and stop incurring VEH faults and `VICTORY_SEND_OWN` copies.
+const OP2_HOT_REFRESH_FRAMES: u32 = 6;
+
+#[inline]
+fn record_op2_direct_refresh(
+    moment_cell: &AtomicU64,
+    frames_cell: &std::sync::atomic::AtomicU32,
+    now_moment: u64,
+) -> bool {
+    if now_moment == 0 {
+        return false;
+    }
+    let prev = moment_cell.load(Ordering::Relaxed);
+    if prev == now_moment {
+        return false;
+    }
+    if moment_cell
+        .compare_exchange(prev, now_moment, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let count = frames_cell.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    count == OP2_HOT_REFRESH_FRAMES
 }
 
 /// Whether `VICTORY_SEND_OWN` is active (default on): submissions copy dirty
@@ -1018,7 +1053,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     // may be for a window to go there. Windows are read every frame; the
     // texture cache that keeps the card near its line is not.
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * window_card_line(windows_bar_percent())
+        && !window_vram_fits(budget, used, size, window_card_line(windows_bar_percent()))
     {
         return None;
     }
@@ -1071,6 +1106,19 @@ fn window_room_for_op2(size: u64) -> Option<ID3D12Resource> {
     window_room_for_cap(size, op2_window_card_most(window_card_most(), crate::port::no_op2()))
 }
 
+/// Pure VRAM-headroom admission predicate for `window_room_for` / `window_room_for_op2`
+/// / `window_mapped_for`: strictly caps admission at `<= MAX_WINDOW_VRAM_PERCENT` (`86%`)
+/// of `budget`, staying below `pool.rs:82-89`'s `87%` large-texture ceiling (`88/92` blocks).
+#[inline]
+fn window_vram_fits(budget: u64, used: u64, size: u64, line_pct: u64) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    let cap_pct = line_pct.min(MAX_WINDOW_VRAM_PERCENT);
+    let ceiling = (budget / 100).saturating_mul(cap_pct);
+    used.saturating_add(size) <= ceiling
+}
+
 fn window_room_for_cap(size: u64, most: u64) -> Option<ID3D12Resource> {
     if most == 0 || !cards() {
         return None;
@@ -1080,7 +1128,7 @@ fn window_room_for_cap(size: u64, most: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * window_card_line(window_card_percent()).min(MAX_WINDOW_VRAM_PERCENT)
+        && !window_vram_fits(budget, used, size, window_card_line(window_card_percent()))
     {
         return None;
     }
@@ -4262,7 +4310,7 @@ pub(crate) fn let_go_idle() {
     let vram_windows_bytes =
         WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     let card_quota_full = {
-        let c_most = window_card_most();
+        let c_most = op2_window_card_most(window_card_most(), crate::port::no_op2());
         let m_most = window_mapped_most();
         (c_most > 0 && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= c_most / 100 * 85)
             || (m_most > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >= m_most / 100 * 85)
@@ -4333,6 +4381,12 @@ pub(crate) fn let_go_idle() {
         };
         let inplace_pressure = critical || shared_pct >= 60;
         for (&key, s) in map.iter() {
+            if s.demote_to_port1.load(Ordering::Acquire) {
+                // Dynamically CPU-hot Pool-4 `LOOSE` window promoted back to Port 1:
+                // retire from `LOOSE` immediately so the next draw opens it in place.
+                gone_keys.push(key);
+                continue;
+            }
             if Arc::strong_count(s) != 1 {
                 continue;
             }
@@ -4820,6 +4874,9 @@ impl Shadow {
             self_weak: std::sync::OnceLock::new(),
             removed: std::sync::atomic::AtomicBool::new(false),
             clamped_to_hole: std::sync::atomic::AtomicBool::new(false),
+            direct_refresh_moment: AtomicU64::new(0),
+            direct_refresh_frames: std::sync::atomic::AtomicU32::new(0),
+            demote_to_port1: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -6422,6 +6479,20 @@ impl Shadow {
                 } else {
                     lp.update_existing_from_title(self, from - start, to - start);
                 }
+            }
+            if self.window
+                && !self.demote_to_port1.load(Ordering::Relaxed)
+                && self.start >= (1u64 << 32)
+                && self.start < (0x9u64 << 32)
+                && crate::port::no_op2()
+                && record_op2_direct_refresh(
+                    &self.direct_refresh_moment,
+                    &self.direct_refresh_frames,
+                    crate::host::moment(),
+                )
+                && crate::port::note_op2_hot(self.start, self.len)
+            {
+                self.demote_to_port1.store(true, Ordering::Release);
             }
             self.card_changed(from - start, to - start);
             return to - from;
@@ -9780,6 +9851,9 @@ mod window_tests {
     #[test]
     fn op2_direct_vram_window_cap_respects_vram_ceiling_and_rollback() {
         const MIB: u64 = 1 << 20;
+        // Hard BAR & VRAM ceiling invariants.
+        assert_eq!(super::MAX_BAR_BYTES, 1024 * MIB);
+        assert_eq!(super::MAX_WINDOW_VRAM_PERCENT, 86);
         // Disabled base cap stays disabled.
         assert_eq!(super::op2_window_card_most(0, true), 0);
         // Active Op-2 ban expands 1024 MiB base to 2048 MiB so Op-2 lands in Direct VRAM.
@@ -9789,9 +9863,43 @@ mod window_tests {
         // Rollback (`VICTORY_PORT1_NO_OP2=0`) leaves base cap untouched.
         assert_eq!(super::op2_window_card_most(1024 * MIB, false), 1024 * MIB);
         // VRAM watermark ceiling stays strictly <= 86% (below pool.rs 87%/88-92).
-        assert_eq!(super::MAX_WINDOW_VRAM_PERCENT, 86);
         assert!(super::window_card_line_for(76, true, true, 90) <= 86);
         assert!(super::window_card_line_for(95, true, true, 95) <= 86);
+        // `window_vram_fits` strictly enforces <= 86% of DXGI local VRAM budget.
+        let budget = 15_000 * MIB;
+        let cap_86 = (budget / 100) * 86;
+        assert!(super::window_vram_fits(budget, cap_86 - MIB, MIB, 86));
+        assert!(!super::window_vram_fits(budget, cap_86, 1, 86));
+        // Even if caller passes a higher `line_pct` (e.g. 92%), clamped strictly to 86%.
+        assert!(!super::window_vram_fits(budget, cap_86, 1, 92));
+        // Lower `line_pct` (e.g. 80%) is honored.
+        let cap_80 = (budget / 100) * 80;
+        assert!(super::window_vram_fits(budget, cap_80 - MIB, MIB, 80));
+        assert!(!super::window_vram_fits(budget, cap_80, 1, 80));
+        // Overflow and unknown budget (0) handled safely.
+        assert!(!super::window_vram_fits(budget, u64::MAX - 16, 64, 86));
+        assert!(super::window_vram_fits(0, 10_000 * MIB, MIB, 86));
+    }
+
+    #[test]
+    fn op2_hot_direct_refresh_threshold_coalesces_same_frame_and_triggers_once() {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        let m = AtomicU64::new(0);
+        let f = AtomicU32::new(0);
+        // Zero moment ignored.
+        assert!(!super::record_op2_direct_refresh(&m, &f, 0));
+        // Multiple refreshes in frame 1 count as a single static upload.
+        assert!(!super::record_op2_direct_refresh(&m, &f, 1));
+        assert!(!super::record_op2_direct_refresh(&m, &f, 1));
+        assert!(!super::record_op2_direct_refresh(&m, &f, 1));
+        // Frames 2..5 stay below threshold (`OP2_HOT_REFRESH_FRAMES == 6`).
+        for frame in 2..super::OP2_HOT_REFRESH_FRAMES as u64 {
+            assert!(!super::record_op2_direct_refresh(&m, &f, frame));
+        }
+        // Frame 6 triggers promotion back to Port 1 exactly once.
+        assert!(super::record_op2_direct_refresh(&m, &f, super::OP2_HOT_REFRESH_FRAMES as u64));
+        assert!(!super::record_op2_direct_refresh(&m, &f, super::OP2_HOT_REFRESH_FRAMES as u64));
+        assert!(!super::record_op2_direct_refresh(&m, &f, super::OP2_HOT_REFRESH_FRAMES as u64 + 1));
     }
 }
 

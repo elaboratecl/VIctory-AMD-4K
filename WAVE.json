@@ -1,8 +1,8 @@
 {
-  "wave": 30,
+  "wave": 31,
   "channel": "main",
   "date": "2026-12-05",
   "runtime_exe": "victory.exe",
   "launcher_exe": "VIctory Launcher.cmd",
-  "notes": "Waves 14-30: RX 6800 Enhanced Barriers narrowing, Wave 24-27 CPU/submit/FrameTableCache/VSH3+sharded .plib, Wave 28 DXIL codegen (TRANSLATOR_VERSION=5: t255 elision, VIEW_LIMIT elision, 0-ULP FMad(46) norm, VGPR REUSE cap, guard coalescing), Wave 29 2 MiB Tier-2 Tiled Texture Pool + cs_5_1 GPU Compute Detiler + lazy ApuAlloc + RT-off 20 MiB NullMemory fix, Wave 30 State::tables O(1) bypass + Op-2 Port-1 exclusion + experimental DXR 1.1 RayQuery HWRT (VICTORY_RT_MODE=hw)"
+  "notes": "Wave 31: 64/64 GTA VI RT shaders lifted to DXIL 1.6 RayQuery with 0 SLOT_MEMORY refs; live RX 6800 DXR 1.1 HWRT stable across consecutive 160s runs (ERROR=0, 0 DEVICE_HUNG, 0 PageFault, 0 subheap OOM, live 824-846 BLAS + 5 TLAS + two-stage compaction in GPU-only DxrSubHeap); 39f0e9aeb156a61c amdxc64 hang killed (3.98 ms guard); Retail DRED (at_op_K + PageFault Existing/RecentFreed + named lists); Port-1 Op-2 Pool-4 exclusion + bounded hot-slab promotion (-2.05 to -2.18 GiB shared_mb, pieces compared 1-2); Pool-2 release census; Slice 4 SoA AVX2 descriptor flush & StageTableUnion handoff (-15.4 ms VICTORY_THIN); opt-in VICTORY_NATIVE_CBV_256=1 (6 ring sites + 2 AllocRing thunks) & VICTORY_RT_TIER=0"
 }

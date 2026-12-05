@@ -2557,6 +2557,7 @@ pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
+    log_pool2_census();
     const IDLE_FRAMES: u64 = 4;
     const MAX_SWEEP_MS: u128 = 25;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3817,9 +3818,43 @@ static POOL2_LIVE_HEAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// `[2]` total contiguous-eligible textures seen (even when disabled),
 /// `[3]` total contiguous-eligible logical bytes,
 /// `[4]` total scatter/hole/unmapped fallbacks,
-/// `[5]` total oversized/incompatible/driver-refused fallbacks.
+/// `[5]` total oversized/out-of-section fallbacks,
+/// `[6]` total incompatible/driver-refused fallbacks (depth+UAV twin, MSAA, misaligned, Tier-1 UAV),
+/// `[7]` total `fills(desc)` (SRV-only / non-RT/DS/UAV) textures seen in `GpuTransientPool`.
 #[cfg(windows)]
-static POOL2_COUNTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static POOL2_COUNTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Classification of a host texture candidate against Pool 2 (`Segment::GpuTransientPool`).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool2TextureClass {
+    NotPool2,
+    RtDsUav,
+    Filled,
+}
+
+#[cfg(windows)]
+#[inline]
+fn classify_pool2_texture(title_va: usize, seg: crate::wc::Segment, fills_tex: bool) -> Pool2TextureClass {
+    if title_va == 0 || seg != crate::wc::Segment::GpuTransientPool {
+        Pool2TextureClass::NotPool2
+    } else if fills_tex {
+        Pool2TextureClass::Filled
+    } else {
+        Pool2TextureClass::RtDsUav
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+fn pool2_census_has_activity(
+    aliased_total: u64,
+    fallback: u64,
+    contiguous_eligible: u64,
+    filled_seen: u64,
+) -> bool {
+    aliased_total > 0 || fallback > 0 || contiguous_eligible > 0 || filled_seen > 0
+}
 
 /// Parses `VICTORY_POOL2_ALIAS`.
 ///
@@ -4063,7 +4098,8 @@ fn get_or_create_pool2_heap(
 }
 
 /// Logs Pool-2 aliasing statistics cleanly (throttled to 15 s) from
-/// `idle_census()` (release builds) and `targets_census()` (diagnostics builds).
+/// `let_go_idle()` (always active on release builds), `idle_census()`
+/// (`VICTORY_CARD_CENSUS=1`), and `targets_census()` (diagnostics builds).
 #[cfg(windows)]
 fn log_pool2_census() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -4071,7 +4107,8 @@ fn log_pool2_census() {
     let aliased_total = POOL2_COUNTS[0].load(Relaxed);
     let fallback = POOL2_COUNTS[1].load(Relaxed);
     let contiguous_eligible = POOL2_COUNTS[2].load(Relaxed);
-    if aliased_total == 0 && fallback == 0 && contiguous_eligible == 0 {
+    let pool2_filled_seen = POOL2_COUNTS[7].load(Relaxed);
+    if !pool2_census_has_activity(aliased_total, fallback, contiguous_eligible, pool2_filled_seen) {
         return;
     }
     let now = crate::host::now_ms();
@@ -4090,7 +4127,8 @@ fn log_pool2_census() {
     let pool2_logical_mb = live_logical >> 20;
     let pool2_contiguous_mb = POOL2_COUNTS[3].load(Relaxed) >> 20;
     let pool2_scattered = POOL2_COUNTS[4].load(Relaxed);
-    let pool2_other_fallback = POOL2_COUNTS[5].load(Relaxed);
+    let pool2_oversized = POOL2_COUNTS[5].load(Relaxed);
+    let pool2_incompatible = POOL2_COUNTS[6].load(Relaxed);
     tracing::info!(
         enabled = pool2_alias_enabled(),
         pool2_aliased,
@@ -4102,7 +4140,9 @@ fn log_pool2_census() {
         pool2_contiguous_eligible = contiguous_eligible,
         pool2_contiguous_mb,
         pool2_scattered,
-        pool2_other_fallback,
+        pool2_oversized,
+        pool2_incompatible,
+        pool2_filled_seen,
         "pool2 aliasing census"
     );
 }
@@ -4176,9 +4216,14 @@ fn try_place_pool2_texture(
             POOL2_COUNTS[4].fetch_add(1, Relaxed);
             None
         }
-        Pool2Decision::FallbackOversized | Pool2Decision::FallbackIncompatible => {
+        Pool2Decision::FallbackOversized => {
             POOL2_COUNTS[1].fetch_add(1, Relaxed);
             POOL2_COUNTS[5].fetch_add(1, Relaxed);
+            None
+        }
+        Pool2Decision::FallbackIncompatible => {
+            POOL2_COUNTS[1].fetch_add(1, Relaxed);
+            POOL2_COUNTS[6].fetch_add(1, Relaxed);
             None
         }
         Pool2Decision::Place {
@@ -4191,7 +4236,7 @@ fn try_place_pool2_texture(
             POOL2_COUNTS[3].fetch_add(pc_size, Relaxed);
             let Some(pool2_heap) = get_or_create_pool2_heap(host, section, section_bytes, tier) else {
                 POOL2_COUNTS[1].fetch_add(1, Relaxed);
-                POOL2_COUNTS[5].fetch_add(1, Relaxed);
+                POOL2_COUNTS[6].fetch_add(1, Relaxed);
                 return None;
             };
             let initial_state = D3D12_RESOURCE_STATES(
@@ -4226,7 +4271,7 @@ fn try_place_pool2_texture(
                 }
                 (Err(e), _) => {
                     POOL2_COUNTS[1].fetch_add(1, Relaxed);
-                    POOL2_COUNTS[5].fetch_add(1, Relaxed);
+                    POOL2_COUNTS[6].fetch_add(1, Relaxed);
                     tracing::warn!(
                         error = %e,
                         va = format_args!("{title_va:#x}"),
@@ -4239,7 +4284,7 @@ fn try_place_pool2_texture(
                 }
                 (Ok(()), None) => {
                     POOL2_COUNTS[1].fetch_add(1, Relaxed);
-                    POOL2_COUNTS[5].fetch_add(1, Relaxed);
+                    POOL2_COUNTS[6].fetch_add(1, Relaxed);
                     None
                 }
             }
@@ -4330,11 +4375,20 @@ fn host_texture_as(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    let is_filled = fills(desc);
+    let pool2_class = if !reserved && title_va != 0 {
+        classify_pool2_texture(title_va, crate::wc::segment(title_va), is_filled)
+    } else {
+        Pool2TextureClass::NotPool2
+    };
+    if pool2_class == Pool2TextureClass::Filled {
+        POOL2_COUNTS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
     if !reserved
-        && fills(desc)
+        && is_filled
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -4363,9 +4417,7 @@ fn host_texture_as(
             return None;
         }
     }
-    if !reserved
-        && title_va != 0
-        && !fills(desc)
+    if pool2_class == Pool2TextureClass::RtDsUav
         && let Some((t, pool2_heap, pc_size)) = try_place_pool2_texture(
             host,
             title_va,
@@ -6885,6 +6937,48 @@ float4 lit() : SV_Target { return 1.0; }
             ),
             Pool2Decision::NotPool2
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pool2_texture_census_classification_and_activity() {
+        use crate::wc::Segment;
+
+        // Default OFF until aliasing barriers are wired; explicit `=1` opts in.
+        assert!(!pool2_alias_enabled_from(None));
+        assert!(!pool2_alias_enabled_from(Some("0")));
+        assert!(pool2_alias_enabled_from(Some("1")));
+
+        // Pool-2 VA (`0xac2420000..0xb322d0000`) tagged `GpuTransientPool`.
+        let pool2_va = 0xad0a_f0000usize;
+        assert_eq!(
+            classify_pool2_texture(pool2_va, Segment::GpuTransientPool, false),
+            Pool2TextureClass::RtDsUav
+        );
+        assert_eq!(
+            classify_pool2_texture(pool2_va, Segment::GpuTransientPool, true),
+            Pool2TextureClass::Filled
+        );
+        // Zero VA or non-Pool-2 segment is classified `NotPool2`.
+        assert_eq!(
+            classify_pool2_texture(0, Segment::GpuTransientPool, false),
+            Pool2TextureClass::NotPool2
+        );
+        assert_eq!(
+            classify_pool2_texture(pool2_va, Segment::GpuWriteCombined, false),
+            Pool2TextureClass::NotPool2
+        );
+        assert_eq!(
+            classify_pool2_texture(0x5_4e00_0000, Segment::GpuArenaNoCpu, false),
+            Pool2TextureClass::NotPool2
+        );
+
+        // `pool2_census_has_activity` triggers periodic release logging for any Pool-2 traffic.
+        assert!(!pool2_census_has_activity(0, 0, 0, 0));
+        assert!(pool2_census_has_activity(0, 1, 0, 0));
+        assert!(pool2_census_has_activity(0, 0, 1, 0));
+        assert!(pool2_census_has_activity(0, 0, 0, 1));
+        assert!(pool2_census_has_activity(1, 0, 0, 0));
     }
 
     /// Live RX 6800 GPU verification of `CreatePlacedResource` aliasing on a

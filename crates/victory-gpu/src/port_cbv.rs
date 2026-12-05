@@ -33,8 +33,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Whether renderer port #5 is on: the shaders' side
 /// (`victory_shader::emit::constants_raw`) and the host's views follow the
 /// same switch.
+#[inline]
 pub(crate) fn on() -> bool {
     victory_shader::emit::constants_raw()
+}
+
+/// Whether opt-in 256-byte native CBV ring patching (`VICTORY_NATIVE_CBV_256=1`,
+/// default OFF) is active. When combined with `VICTORY_PORT_CBV=0`, enables
+/// single-descriptor native AMD CBV writes (0 twin writes, 0 scratch copies)
+/// for 256B-aligned in-place/carded constant buffers.
+#[inline]
+pub(crate) fn native_256_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_CBV_256").is_some_and(|v| v == "1"))
 }
 
 /// Whether a table's constant buffer in title memory in place is given to the
@@ -42,6 +53,7 @@ pub(crate) fn on() -> bool {
 /// before, and read through the raw twin all the same). With
 /// `VICTORY_AB=<s>,VICTORY_PORT_CBV_PLACE` (diagnostics builds) on and off
 /// while the title runs: both sides measured in one run.
+#[inline]
 pub(crate) fn in_place_on() -> bool {
     on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
@@ -52,6 +64,7 @@ pub(crate) fn in_place_on() -> bool {
 /// - `2`: allow card-backed shadow buffers that currently have no pending GPU writes
 ///   (`!shadow.writes_pending()`), avoiding `merge_under_writes` / `settle_stale`
 ///   stalls on write-contested heaps while still bypassing copies for read-only rings.
+#[inline]
 pub(crate) fn shadow_mode() -> u8 {
     if !in_place_on() {
         return 0;
@@ -129,43 +142,94 @@ pub(crate) fn is_gpu_written(shadow_id: u64) -> bool {
 /// buffers given directly from a card-backed shadow copy, their bytes.
 static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Native 256B single-descriptor CBV telemetry (`VICTORY_NATIVE_CBV_256=1` + `PORT_CBV=0`):
+/// `[direct_hits, direct_bytes, fallbacks]`.
+static NATIVE_256_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+struct LocalStats {
+    vals: [std::cell::Cell<u64>; 8],
+}
+
+impl LocalStats {
+    const fn new() -> Self {
+        Self {
+            vals: [const { std::cell::Cell::new(0) }; 8],
+        }
+    }
+
+    #[inline]
+    fn flush_if_ready(&self, added: u64) {
+        let total = self.vals[7].get() + added;
+        if total >= 256 {
+            for (dst, src) in STATS.iter().zip(&self.vals[..7]) {
+                let v = src.replace(0);
+                if v != 0 {
+                    dst.fetch_add(v, Relaxed);
+                }
+            }
+            self.vals[7].set(0);
+        } else {
+            self.vals[7].set(total);
+        }
+    }
+}
+
 thread_local! {
-    static LOCAL: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+    static LOCAL: LocalStats = const { LocalStats::new() };
 }
 
 #[inline]
 fn bump(i: usize, n: u64, j: Option<(usize, u64)>) {
-    LOCAL.with(|c| {
-        let mut v = c.get();
-        v[i] += n;
+    LOCAL.with(|l| {
+        l.vals[i].set(l.vals[i].get() + n);
         if let Some((k, m)) = j {
-            v[k] += m;
+            l.vals[k].set(l.vals[k].get() + m);
         }
-        v[7] += 1;
-        if v[7] >= 256 {
-            for (dst, &src) in STATS.iter().zip(&v[..7]) {
-                if src != 0 {
-                    dst.fetch_add(src, Relaxed);
-                }
-            }
-            v = [0; 8];
-        }
-        c.set(v);
+        l.flush_if_ready(1);
     });
 }
 
-/// A table's constant buffer of `size` bytes was given in place.
-pub(crate) fn in_place(size: u32) {
-    bump(0, 1, Some((1, u64::from(size))));
+/// Batched per-table flush of direct CBV counters so `State::tables` touches
+/// thread-local stats at most once per table instead of once per CBV slot.
+#[inline]
+pub(crate) fn add_table_stats(
+    in_place_n: u64,
+    in_place_bytes: u64,
+    shadow_n: u64,
+    shadow_bytes: u64,
+) {
+    let total = in_place_n + shadow_n;
+    if total == 0 {
+        return;
+    }
+    LOCAL.with(|l| {
+        if in_place_n != 0 {
+            l.vals[0].set(l.vals[0].get() + in_place_n);
+            l.vals[1].set(l.vals[1].get() + in_place_bytes);
+        }
+        if shadow_n != 0 {
+            l.vals[5].set(l.vals[5].get() + shadow_n);
+            l.vals[6].set(l.vals[6].get() + shadow_bytes);
+        }
+        l.flush_if_ready(total);
+    });
 }
 
-/// A table's constant buffer of `size` bytes was read directly from a card-backed shadow copy.
-pub(crate) fn shadow_direct(size: u32) {
-    bump(5, 1, Some((6, u64::from(size))));
+/// Records batched native 256B single-descriptor CBV hits (`VICTORY_NATIVE_CBV_256=1`, `PORT_CBV=0`).
+#[inline]
+pub(crate) fn add_native_256_stats(hits: u64, bytes: u64, fallbacks: u64) {
+    if hits != 0 {
+        NATIVE_256_STATS[0].fetch_add(hits, Relaxed);
+        NATIVE_256_STATS[1].fetch_add(bytes, Relaxed);
+    }
+    if fallbacks != 0 {
+        NATIVE_256_STATS[2].fetch_add(fallbacks, Relaxed);
+    }
 }
 
 /// A table's constant buffer was copied as before: `aligned` false when it
 /// is in place/carded but not on 16 bytes.
+#[inline]
 pub(crate) fn copied(aligned: bool) {
     bump(if aligned { 2 } else { 3 }, 1, None);
 }
@@ -190,18 +254,33 @@ pub(crate) fn note_fallback_cause(offset: u64, width: u64, size: u32) {
 }
 
 /// A title slot's constant buffer view got a raw twin.
+#[inline]
 pub(crate) fn twinned() {
     bump(4, 1, None);
 }
 
 /// Whether a constant buffer at host address `gpu` can be a raw view of
 /// those bytes: on 16 bytes.
+#[inline]
 pub(crate) fn raw_ok(gpu: u64) -> bool {
     gpu.is_multiple_of(16)
 }
 
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
+    if native_256_on() && !on() {
+        let hits = NATIVE_256_STATS[0].swap(0, Relaxed) as f64 / frames.max(1e-9);
+        let kb = NATIVE_256_STATS[1].swap(0, Relaxed) as f64 / frames.max(1e-9) / 1024.0;
+        let fb = NATIVE_256_STATS[2].swap(0, Relaxed) as f64 / frames.max(1e-9);
+        let pct = if hits + fb > 0.0 { 100.0 * hits / (hits + fb) } else { 0.0 };
+        tracing::info!(
+            "native 256B CBV direct (VICTORY_NATIVE_CBV_256=1, PORT_CBV=0) per frame: {:.0} direct ({:.1} KB, {:.1}% hit, 0 twin writes), {:.0} scratch fallbacks",
+            hits,
+            kb,
+            pct,
+            fb,
+        );
+    }
     if !on() {
         return;
     }

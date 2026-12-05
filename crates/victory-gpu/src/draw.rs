@@ -714,6 +714,19 @@ fn take_writes() -> Option<Vec<(u64, u64)>> {
     PENDING_WRITES.with_borrow_mut(|w| w.replace(Vec::new()))
 }
 
+/// Clears any pending write declarations without constructing or dropping an
+/// `Option<Vec<_>>` on the hot `State::bind` path.
+#[inline]
+fn clear_pending_writes() {
+    if !PENDING_WRITES_DIRTY.replace(false) {
+        return;
+    }
+    PENDING_WRITES.with_borrow_mut(|w| match w {
+        Some(v) => v.clear(),
+        None => *w = Some(Vec::new()),
+    });
+}
+
 /// A run of indirect records clamped in one pass ([`windows`]): the host
 /// copy they came from (its number), their kind and stride, the offset of
 /// the first in that copy, how many, and the list's scratch buffer that
@@ -2484,7 +2497,7 @@ impl State {
     /// (`compute == true`) side. When equal (and non-zero), elides both
     /// `Set*RootSignature` and `clear_host_roots` so cached root constants and
     /// root descriptors survive across PSOs sharing an interned root layout.
-    #[inline]
+    #[inline(always)]
     fn should_bind_root_sig(&mut self, compute: bool, root_id: u64) -> bool {
         let c = usize::from(compute);
         if root_id != 0 && self.host_roots[c] == root_id {
@@ -2495,7 +2508,7 @@ impl State {
         true
     }
 
-    #[inline]
+    #[inline(always)]
     fn root_val_hit(&mut self, compute: bool, param: u32, kind: u8, val: u64) -> bool {
         let p = param as usize;
         if p < 16 {
@@ -2511,7 +2524,11 @@ impl State {
         false
     }
 
-    #[inline]
+    /// Returns `true` when host root constants for `(compute, param)` already
+    /// hold `values` verbatim, eliding `Set*Root32BitConstants` completely.
+    /// On mismatch, updates the cached prefix and uploads full `(0, dwords)`
+    /// (avoiding partial-offset root constant updates on `amdxc64`).
+    #[inline(always)]
     fn root_consts_hit(&mut self, compute: bool, param: u32, values: &[u32]) -> bool {
         let p = param as usize;
         let len = values.len();
@@ -3032,24 +3049,27 @@ impl State {
 
     /// Resolves a `RootType::Table` user-data byte offset in its bound heap,
     /// returning `(offset_bytes, is_sampler_heap)`.
-    fn table_user_value(&self, compute: bool, slot: u8) -> (Option<u32>, bool) {
-        match self.roots_ref(compute).get(usize::from(slot)) {
-            Some(Root::Table(handle)) => {
-                let h = *handle;
-                let (s0, e0) = self.heap_bounds[0];
+    /// `self.heaps[0]` is always the view heap (`samplers() == false`) and
+    /// `self.heaps[1]` is always the sampler heap (`samplers() == true`),
+    /// avoiding per-draw `Heap` pointer dereferences.
+    #[inline(always)]
+    fn table_user_value_from(
+        roots: &[Root],
+        heap_bounds: [(u64, u64); 2],
+        slot: u8,
+    ) -> (Option<u32>, bool) {
+        match roots.get(usize::from(slot)) {
+            Some(&Root::Table(h)) => {
+                let (s0, e0) = heap_bounds[0];
                 if h >= s0 && h < e0 {
-                    let is_samp = self.heaps[0] != 0
-                        && crate::descriptor::heap(self.heaps[0] as This).samplers();
-                    (u32::try_from(h - s0).ok(), is_samp)
+                    (u32::try_from(h - s0).ok(), false)
                 } else {
-                    let (s1, e1) = self.heap_bounds[1];
+                    let (s1, e1) = heap_bounds[1];
                     if h >= s1 && h < e1 {
-                        let is_samp = self.heaps[1] != 0
-                            && crate::descriptor::heap(self.heaps[1] as This).samplers();
-                        (u32::try_from(h - s1).ok(), is_samp)
+                        (u32::try_from(h - s1).ok(), true)
                     } else {
                         once!(
-                            handle = format_args!("{handle:#x}"),
+                            handle = format_args!("{h:#x}"),
                             "descriptor table outside the bound heaps"
                         );
                         (None, false)
@@ -3402,7 +3422,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _p2_bind = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_BIND_TOTAL);
-        take_writes();
+        clear_pending_writes();
         clear_pending_uav();
         if !compute && self.incompatible_depth_target && p.requires_depth_target {
             return false;
@@ -3564,9 +3584,14 @@ impl State {
                 self.uav_mark_opaque();
             }
             // What the shader stores through root views and raw addresses is
-            // copied back into title memory afterwards.
-            let writes = (t.stores || !write_skip())
-                && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            // copied back into title memory afterwards. Only query `write_skip` /
+            // `builder_quarantined` when this stage actually binds a memory SRV or root UAV.
+            let writes = if stage.has_memory_srv || !stage.root_uavs.is_empty() {
+                (t.stores || !write_skip())
+                    && !crate::pipeline::builder_quarantined(self.pipeline as This)
+            } else {
+                false
+            };
             // Title memory by address: what the shader finds it by.
             let memory = if stage.has_memory_srv {
                 // Only through a store by address: what it stores through
@@ -3598,57 +3623,85 @@ impl State {
                     more.resize(dwords as usize, 0);
                     &mut more
                 };
-                for u in &t.host.user_data {
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    if u.root == RootType::Table {
-                        let fresh = if !made.is_empty() {
-                            made.iter().find(|m| m.0 == u.slot).map(|m| m.1)
-                        } else {
-                            None
-                        };
-                        let view_max = t.tables.static_view_table_max_slot(u.slot);
-                        values[u.index as usize] = if let Some(offset) = fresh {
-                            if let Some(max_slot) = view_max {
-                                let Some(clamped) =
-                                    clamp_static_view_table_offset(Some(offset), max_slot, view_limit)
-                                else {
-                                    once!(
-                                        slot = u.slot,
-                                        max_slot,
-                                        "fresh descriptor table exceeds view heap limit and null tail: dropped"
-                                    );
-                                    return false;
-                                };
-                                clamped
-                            } else {
-                                offset
+                {
+                    let roots = self.roots_ref(compute);
+                    let heap_bounds = self.heap_bounds;
+                    let mut cached_const_slot: u8 = u8::MAX;
+                    let mut cached_const_slice: &[u32] = &[];
+                    for u in &t.host.user_data {
+                        match u.root {
+                            RootType::Constants => {
+                                if u.slot != cached_const_slot {
+                                    cached_const_slot = u.slot;
+                                    cached_const_slice = match roots.get(usize::from(u.slot)) {
+                                        Some(Root::Constants(c)) => c.as_slice(),
+                                        _ => {
+                                            once!(
+                                                slot = u.slot,
+                                                root = ?RootType::Constants,
+                                                "a shader reads a root argument the title did not set"
+                                            );
+                                            &[]
+                                        }
+                                    };
+                                }
+                                values[u.index as usize] =
+                                    cached_const_slice.get(u.dword as usize).copied().unwrap_or(0);
                             }
-                        } else {
-                            let (raw_off, is_sampler_heap) = self.table_user_value(compute, u.slot);
-                            if is_sampler_heap || view_max.is_none() {
-                                raw_off.unwrap_or(0)
-                            } else {
-                                let max_slot = view_max.unwrap_or(0);
-                                let Some(clamped) =
-                                    clamp_static_view_table_offset(raw_off, max_slot, view_limit)
-                                else {
-                                    once!(
-                                        slot = u.slot,
-                                        max_slot,
-                                        "static descriptor table out of view heap bounds and exceeds null tail: dropped"
-                                    );
-                                    return false;
+                            RootType::Table => {
+                                let fresh = if !made.is_empty() {
+                                    made.iter().find(|m| m.0 == u.slot).map(|m| m.1)
+                                } else {
+                                    None
                                 };
-                                clamped
+                                let view_max = t.tables.static_view_table_max_slot(u.slot);
+                                values[u.index as usize] = if let Some(offset) = fresh {
+                                    if let Some(max_slot) = view_max {
+                                        let Some(clamped) =
+                                            clamp_static_view_table_offset(Some(offset), max_slot, view_limit)
+                                        else {
+                                            once!(
+                                                slot = u.slot,
+                                                max_slot,
+                                                "fresh descriptor table exceeds view heap limit and null tail: dropped"
+                                            );
+                                            return false;
+                                        };
+                                        clamped
+                                    } else {
+                                        offset
+                                    }
+                                } else {
+                                    let (raw_off, is_sampler_heap) =
+                                        Self::table_user_value_from(roots, heap_bounds, u.slot);
+                                    if is_sampler_heap || view_max.is_none() {
+                                        raw_off.unwrap_or(0)
+                                    } else {
+                                        let max_slot = view_max.unwrap_or(0);
+                                        let Some(clamped) =
+                                            clamp_static_view_table_offset(raw_off, max_slot, view_limit)
+                                        else {
+                                            once!(
+                                                slot = u.slot,
+                                                max_slot,
+                                                "static descriptor table out of view heap bounds and exceeds null tail: dropped"
+                                            );
+                                            return false;
+                                        };
+                                        clamped
+                                    }
+                                };
                             }
-                        };
-                        continue;
+                            RootType::Other(kind) => {
+                                values[u.index as usize] =
+                                    self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            }
+                            _ => {
+                                values[u.index as usize] =
+                                    self.user_value(compute, u.slot, u.root, u.dword);
+                            }
+                        }
                     }
-                    values[u.index as usize] = self.user_value(compute, u.slot, u.root, u.dword);
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5872,8 +5925,10 @@ impl State {
         let ready_once_on = ready_once();
         let list_views = crate::descriptor::host::list_views();
         let port_cbv_on = crate::port_cbv::on();
+        let native_cbv_256 = !port_cbv_on && crate::port_cbv::native_256_on();
         let port_cbv_in_place = port_cbv_on && crate::port_cbv::in_place_on();
-        let port_cbv_mode = port_cbv_mode_tag(port_cbv_on);
+        let port_cbv_mode = port_cbv_mode_tag(port_cbv_on, native_cbv_256);
+        let cbv_direct_ok = port_cbv_in_place || native_cbv_256;
         let reset_gen = self.cur_reset_gen();
         let any_non_cbv = plan.any_non_cbv;
         let mut fresh = [0u64; 4];
@@ -5970,32 +6025,56 @@ impl State {
                 continue;
             }
             let heap_ptr = std::ptr::from_ref(heap) as usize;
-            let share = share_on && group.indexed.is_empty() && !group.has_uav && n <= 64;
-            // Static-only sparse mask (`VICTORY_SPARSE_TABLES=1`): when `resource::track`
-            // proves this shader reads only a strict subset of `0..n`, hash & populate
-            // ONLY those slots instead of wasting CPU & GPU-BAR writes on unused slots.
-            let mut sparse_mask = if !share && selected.is_empty() && n <= 64 && sparse_on {
-                let m = plan.static_mask(shader, gi);
-                let within = mask_for_n(n);
-                let m = m & within;
-                if m != 0 && m.count_ones() < n {
-                    m
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
             let mut union_read_mask = 0u64;
             let mut is_stage_unioned = false;
             let mut su_idx: Option<usize> = None;
             let mut su_cached: Option<(u64, u8)> = None;
+            let mut share = false;
+            let mut sparse_mask = 0u64;
             if !stage_unions.is_empty()
                 && let Some((idx, su)) = stage_unions
                     .iter()
                     .enumerate()
                     .find(|(_, u)| u.eligible && u.stage_count >= 2 && u.table == table && u.heap_ptr == heap_ptr)
             {
+                // Stage 1 (PS) direct handoff: when Stage 0 (VS/MS) already built/verified
+                // this exact `(table, heap_ptr, n, active_mask)` at the same `(list.epoch(),
+                // GPU_WRITE_GEN)` and Stage 1 has no non-CBV/selected readers (so `ready_once`
+                // and `sync_hit_readers` are not needed), skip `fresh_tables` HashMap lookup.
+                // Stages with SRV/UAV/selected slots fall through with `su_cached` (zero
+                // re-hash) into `fresh_tables` so `known.find_ready` (`ready_once`) and
+                // `sync_cached_table_cbvs` run identically to W30.
+                if slice4_union_on()
+                    && su.built_valid
+                    && !group.has_non_cbv
+                    && selected.is_empty()
+                    && su.built_list_epoch == list.epoch()
+                    && su.built_wgen == GPU_WRITE_GEN.get()
+                {
+                    let _p2_fhit = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FRESH_HIT);
+                    crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_HIT);
+                    note_fresh_dedup(0);
+                    note_frame_table_cache(4);
+                    let built_first = su.built_first;
+                    let built_tex_mask = su.built_tex_mask;
+                    if built_tex_mask != 0
+                        && let Some(title) = heap
+                            .index(table)
+                            .filter(|first| first + su.n <= host.count().min(heap.mirrored_limit()))
+                    {
+                        let mut m = built_tex_mask;
+                        while m != 0 {
+                            let k = m.trailing_zeros();
+                            m &= m - 1;
+                            if group.slot_kind[k as usize] != SLOT_KIND_UNUSED {
+                                host.texture_slot_tabled(title + k, true);
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            }
+                        }
+                    }
+                    out.push((slot, built_first * 32));
+                    continue;
+                }
                 n = su.n;
                 sparse_mask = if su.active_mask.count_ones() < su.n {
                     su.active_mask
@@ -6007,6 +6086,17 @@ impl State {
                 su_idx = Some(idx);
                 if su.has_cached {
                     su_cached = Some((su.cached_hash, su.cached_flags));
+                }
+            } else {
+                share = share_on && group.indexed.is_empty() && !group.has_uav && n <= 64;
+                // Static-only sparse mask (`VICTORY_SPARSE_TABLES=1`): when `resource::track`
+                // proves this shader reads only a strict subset of `0..n`, hash & populate
+                // ONLY those slots instead of wasting CPU & GPU-BAR writes on unused slots.
+                if !share && selected.is_empty() && n <= 64 && sparse_on {
+                    let m = plan.static_mask(shader, gi) & mask_for_n(n);
+                    if m != 0 && m.count_ones() < n {
+                        sparse_mask = m;
+                    }
                 }
             }
             let content_keyed = n <= 64;
@@ -6186,6 +6276,13 @@ impl State {
                                 }
                             }
                             let first = known.first;
+                            if let Some(idx) = su_idx {
+                                stage_unions[idx].built_first = first;
+                                stage_unions[idx].built_tex_mask = known.tex_mask;
+                                stage_unions[idx].built_list_epoch = list.epoch();
+                                stage_unions[idx].built_wgen = GPU_WRITE_GEN.get();
+                                stage_unions[idx].built_valid = true;
+                            }
                             // This reader had it brought up to date, and no writes/state-changes
                             // happened in the list since: nothing to do again.
                             let once = ready_once_on && selected.is_empty() && !group.has_uav;
@@ -6252,15 +6349,18 @@ impl State {
                 }
                 if !cache_checked {
                     cache_checked = true;
-                    let eligible = table_cache && content_keyed && !share && !(group.has_cbv && !port_cbv_on);
+                    let eligible = table_cache
+                        && content_keyed
+                        && !share
+                        && !(group.has_cbv && !port_cbv_on && !native_cbv_256);
                     if eligible {
                         if bypass_on
                             && TABLE_CACHEABILITY.with(|cell| {
                                 cell.borrow_mut().should_bypass(
                                     group_tag,
                                     tbl_flags,
-                                    port_cbv_on,
-                                    port_cbv_in_place,
+                                    port_cbv_on || native_cbv_256,
+                                    cbv_direct_ok,
                                 )
                             })
                         {
@@ -6493,6 +6593,13 @@ impl State {
                                     ready0: initial_ready0,
                                 },
                             );
+                            if let Some(idx) = su_idx {
+                                stage_unions[idx].built_first = entry.first;
+                                stage_unions[idx].built_tex_mask = entry.tex_mask;
+                                stage_unions[idx].built_list_epoch = list.epoch();
+                                stage_unions[idx].built_wgen = GPU_WRITE_GEN.get();
+                                stage_unions[idx].built_valid = true;
+                            }
                             out.push((slot, entry.first * 32));
                             hit_done = true;
                             break;
@@ -6671,10 +6778,19 @@ impl State {
             let selected_empty = selected.is_empty();
             let effective_read_mask = group.read_mask | union_read_mask;
             let has_amd_direct = host.has_amd_direct();
+            let has_twins_table = host.has_raw_twins_for(first, n);
+            let cbv_ephemeral_ok = port_cbv_mode >= 2 && (port_cbv_mode == 5 || has_twins_table);
             let table_sec_dirty = has_amd_direct && host.any_sec_dirty(first, n);
             let table_twins_dirty = host.any_twin_set(first, n);
             let mut write_epoch = list.write_epoch();
             let mut wgen = GPU_WRITE_GEN.get();
+            let mut cbv_ip_cnt = 0u64;
+            let mut cbv_ip_bytes = 0u64;
+            let mut cbv_sh_cnt = 0u64;
+            let mut cbv_sh_bytes = 0u64;
+            let mut cbv_n256_cnt = 0u64;
+            let mut cbv_n256_bytes = 0u64;
+            let mut cbv_n256_fb = 0u64;
             let mut run_slot = |mut lv: Option<&mut crate::descriptor::host::ListViewsSession<'_>>,
                                 copy_batch: &mut crate::descriptor::host::CopyBatch,
                                 k: u32| {
@@ -6722,9 +6838,12 @@ impl State {
                     }
                     return;
                 }
-                // Fast path when `PORT_CBV=0`: inline constant views never live
-                // in `ListViews`, so skip the TLS HashMap miss + double `view_at`.
+                let kind_bits = words[2] >> crate::descriptor::KIND_SHIFT;
+                // Fast path when `PORT_CBV=0` and `VICTORY_NATIVE_CBV_256=0`: inline constant
+                // views never live in `ListViews`, so skip TLS HashMap miss + double `view_at`.
                 if !port_cbv_on
+                    && !native_cbv_256
+                    && kind_bits == crate::descriptor::CONSTANT
                     && let Some((address, size)) = crate::descriptor::inline_constant(words)
                 {
                     shareable = false;
@@ -6753,11 +6872,13 @@ impl State {
                     return;
                 }
                 // Zero-COM, zero-`ListViews`-HashMap AMD direct GPU-BAR path for
-                // ephemeral `View::Constant` (~31k/frame) and `View::Placed` raw /
-                // structured-as-raw buffer SRVs (~30k/frame), backed by a 4096-slot
-                // L2 MRU inside `ListViews` so repeated bindings skip `shadow::find`
-                // and `shadow::loose` completely.
-                let kind_bits = words[2] >> crate::descriptor::KIND_SHIFT;
+                // ephemeral `View::Constant` (~12.5k/frame) and `View::Placed` raw /
+                // structured-as-raw buffer SRVs (~42k/frame), backed by isolated 2-way
+                // L2 MRUs inside `ListViews`. Probes `placed_mru` FIRST (skipping
+                // `is_placed_buffer_srv_words` on all ~30k/f MRU hits), then guards
+                // `placed_mru` misses with the lock-free `PLACED_BUFFER_SHAPES` bitset
+                // BEFORE `inline_placed_buffer_meta` so placed textures never touch
+                // `TLS_VIEWS` or `VIEWS` `RwLock`.
                 let allow_placed_srv = used_kind != Some(ResourceType::Uav);
                 let needs_read = if k < 64 {
                     ((effective_read_mask >> k) & 1) != 0 || is_selected
@@ -6766,24 +6887,26 @@ impl State {
                 };
                 if !share
                     && has_amd_direct
-                    && (kind_bits == crate::descriptor::CONSTANT
-                        || (allow_placed_srv
+                    && ((kind_bits == crate::descriptor::CONSTANT && cbv_ephemeral_ok)
+                        || (kind_bits == crate::descriptor::PLACED
+                            && allow_placed_srv
                             && needs_read
-                            && crate::descriptor::is_placed_buffer_srv_words(words)))
+                            && has_twins_table))
                     && let Some(session) = lv.as_deref_mut()
                 {
                     match host.write_ephemeral_direct(
                         session,
                         list,
                         words,
+                        kind_bits,
                         index,
-                        port_cbv_on,
-                        allow_placed_srv,
-                        needs_read,
+                        port_cbv_mode,
+                        has_twins_table,
                         recording,
                         write_epoch,
                         wgen,
                         table_sec_dirty,
+                        table_twins_dirty,
                         copy_batch,
                         &mut table_shadows,
                     ) {
@@ -6798,7 +6921,8 @@ impl State {
                             }
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                            crate::port_cbv::in_place(sz);
+                            cbv_ip_cnt += 1;
+                            cbv_ip_bytes += u64::from(sz);
                             return;
                         }
                         crate::descriptor::host::EphemeralDirect::CbvInPlace(sz) => {
@@ -6807,7 +6931,33 @@ impl State {
                             }
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                            crate::port_cbv::in_place(sz);
+                            cbv_ip_cnt += 1;
+                            cbv_ip_bytes += u64::from(sz);
+                            return;
+                        }
+                        crate::descriptor::host::EphemeralDirect::CbvNative256Primary(sz) => {
+                            let p_ptr = session.primary_in_place_ptr();
+                            if !uses_primary_in_place {
+                                uses_primary_in_place = true;
+                                primary_cbv_slot = if k < 64 { k as u8 } else { u8::MAX };
+                                primary_cbv_ptr = p_ptr;
+                            } else if p_ptr != primary_cbv_ptr && k < 64 {
+                                in_place_cbv_mask |= 1u64 << k;
+                            }
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
+                            cbv_n256_cnt += 1;
+                            cbv_n256_bytes += u64::from(sz);
+                            return;
+                        }
+                        crate::descriptor::host::EphemeralDirect::CbvNative256(sz) => {
+                            if k < 64 {
+                                in_place_cbv_mask |= 1u64 << k;
+                            }
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
+                            crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
+                            cbv_n256_cnt += 1;
+                            cbv_n256_bytes += u64::from(sz);
                             return;
                         }
                         crate::descriptor::host::EphemeralDirect::CbvShadowReady(sz) => {
@@ -6821,7 +6971,8 @@ impl State {
                                 crate::phase2_prof::c::CBV_OK_SHADOW_BYTES,
                                 u64::from(sz),
                             );
-                            crate::port_cbv::shadow_direct(sz);
+                            cbv_sh_cnt += 1;
+                            cbv_sh_bytes += u64::from(sz);
                             return;
                         }
                         crate::descriptor::host::EphemeralDirect::CbvShadow(shadow, address, sz) => {
@@ -6836,7 +6987,9 @@ impl State {
                                 u64::from(sz),
                             );
                             self.refresh_cbv_pages(list, &shadow, address, sz);
-                            crate::port_cbv::shadow_direct(sz);
+                            write_epoch = list.write_epoch();
+                            cbv_sh_cnt += 1;
+                            cbv_sh_bytes += u64::from(sz);
                             return;
                         }
                         crate::descriptor::host::EphemeralDirect::NullCbv => {
@@ -6850,7 +7003,8 @@ impl State {
                 }
                 // A view this list has made before: its descriptor copied in a
                 // coalesced batch, and nothing more if nothing changed since.
-                if let Some(session) = lv.as_deref_mut()
+                if (port_cbv_on || kind_bits != crate::descriptor::CONSTANT)
+                    && let Some(session) = lv.as_deref_mut()
                     && let Some((made_idx, mut listed, read_target_opt)) = {
                         let _p2_li = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_LISTED);
                         session.make_listed_into(
@@ -6883,7 +7037,8 @@ impl State {
                             }
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_IN_PLACE);
                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                            crate::port_cbv::in_place(listed.cbv_size);
+                            cbv_ip_cnt += 1;
+                            cbv_ip_bytes += u64::from(listed.cbv_size);
                         } else {
                             shareable = false;
                             if k < 64 {
@@ -6901,7 +7056,8 @@ impl State {
                                 listed.ready = (write_epoch, wgen_usize, false);
                                 session.note_listed_at(made_idx, listed);
                             }
-                            crate::port_cbv::shadow_direct(listed.cbv_size);
+                            cbv_sh_cnt += 1;
+                            cbv_sh_bytes += u64::from(listed.cbv_size);
                         }
                         return;
                     }
@@ -6998,7 +7154,8 @@ impl State {
                                                 in_place_cbv_mask |= 1u64 << k;
                                             }
                                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_PLACE);
-                                            crate::port_cbv::in_place(size);
+                                            cbv_ip_cnt += 1;
+                                            cbv_ip_bytes += u64::from(size);
                                         } else {
                                             if k < 64 {
                                                 shadow_cbv_mask |= 1u64 << k;
@@ -7006,7 +7163,9 @@ impl State {
                                             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_OK_SHADOW);
                                             crate::phase2_prof::inc_by(crate::phase2_prof::c::CBV_OK_SHADOW_BYTES, u64::from(size));
                                             self.refresh_cbv_pages(list, &shadow, address, size);
-                                            crate::port_cbv::shadow_direct(size);
+                                            write_epoch = list.write_epoch();
+                                            cbv_sh_cnt += 1;
+                                            cbv_sh_bytes += u64::from(size);
                                         }
                                         return;
                                     }
@@ -7016,6 +7175,9 @@ impl State {
                                 }
                                 None => crate::port_cbv::copied(true),
                             }
+                        }
+                        if native_cbv_256 {
+                            cbv_n256_fb += 1;
                         }
                         has_deferred_cbv = true;
                         let _p2_cbv = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_CBV_DEFER);
@@ -7123,6 +7285,19 @@ impl State {
             {
                 let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
                 host.flush_copy_batch(&mut copy_batch);
+            }
+            if cbv_ip_cnt != 0 || cbv_sh_cnt != 0 {
+                crate::port_cbv::add_table_stats(cbv_ip_cnt, cbv_ip_bytes, cbv_sh_cnt, cbv_sh_bytes);
+            }
+            if cbv_n256_cnt != 0 || cbv_n256_fb != 0 {
+                crate::port_cbv::add_native_256_stats(cbv_n256_cnt, cbv_n256_bytes, cbv_n256_fb);
+            }
+            if let Some(idx) = su_idx {
+                stage_unions[idx].built_first = first;
+                stage_unions[idx].built_tex_mask = share_tex_mask;
+                stage_unions[idx].built_list_epoch = list.epoch();
+                stage_unions[idx].built_wgen = GPU_WRITE_GEN.get();
+                stage_unions[idx].built_valid = true;
             }
             let (initial_epoch, initial_ready_len, initial_ready0) = if once_new {
                 let depth = TESTED_DEPTH.get().1;
@@ -8648,14 +8823,22 @@ fn mask_for_n(n: u32) -> u64 {
 }
 
 #[inline]
-fn port_cbv_mode_tag(port_cbv_on: bool) -> u8 {
+fn port_cbv_mode_tag(port_cbv_on: bool, native_cbv_256: bool) -> u8 {
     if !port_cbv_on {
-        0
+        if native_cbv_256 { 5 } else { 0 }
     } else if !crate::port_cbv::in_place_on() {
         1
     } else {
         2u8.saturating_add(crate::port_cbv::shadow_mode())
     }
+}
+
+/// Env toggle (`VICTORY_SLICE4_UNION=0|1`, default `1`) for Stage 1 direct
+/// pure-CBV table handoff in `State::tables`.
+#[inline]
+fn slice4_union_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLICE4_UNION").is_none_or(|v| v != "0"))
 }
 
 /// Stage-union descriptor table specification accumulated across multiple
@@ -8672,6 +8855,11 @@ struct StageTableUnion {
     stage_count: u8,
     eligible: bool,
     has_cached: bool,
+    built_first: u32,
+    built_tex_mask: u64,
+    built_list_epoch: u64,
+    built_wgen: u64,
+    built_valid: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8708,6 +8896,11 @@ fn merge_stage_table_union(
             stage_count: 1,
             eligible,
             has_cached: false,
+            built_first: 0,
+            built_tex_mask: 0,
+            built_list_epoch: 0,
+            built_wgen: 0,
+            built_valid: false,
         };
         *len += 1;
     }
@@ -12621,6 +12814,68 @@ mod tests {
             super::resolve_rtas_slot_for_bind(0x5_0000_1000, true, || Some((400_000, 64)), |_| 17),
             400_017
         );
+    }
+
+    #[test]
+    fn state_bind_unchanged_root_sig_consts_hit_and_table_user_value() {
+        use super::{Root, State};
+        let mut s = State::default();
+        // 1. Unchanged interned root_id fast-path + full-elision `root_consts_hit`.
+        assert!(s.should_bind_root_sig(false, 0x101));
+        assert!(!s.should_bind_root_sig(false, 0x101));
+        // Initial bind misses and caches 0..6.
+        assert!(!s.root_consts_hit(false, 0, &[10, 20, 30, 40, 50, 60]));
+        // Exact repeat elides SetGraphicsRoot32BitConstants completely.
+        assert!(s.root_consts_hit(false, 0, &[10, 20, 30, 40, 50, 60]));
+        // Changing any dword misses (uploads full 0..6), then repeats hit.
+        assert!(!s.root_consts_hit(false, 0, &[99, 20, 30, 40, 50, 60]));
+        assert!(s.root_consts_hit(false, 0, &[99, 20, 30, 40, 50, 60]));
+        // Shorter PSO sharing same root_id hits cached prefix without clearing tail.
+        assert!(!s.should_bind_root_sig(false, 0x101));
+        assert!(s.root_consts_hit(false, 0, &[99, 20, 30, 40]));
+        assert!(s.root_consts_hit(false, 0, &[99, 20, 30, 40, 50, 60]));
+        // Switching root_id clears cached lengths and forces a re-upload.
+        assert!(s.should_bind_root_sig(false, 0x202));
+        assert!(!s.root_consts_hit(false, 0, &[99, 20, 30, 40, 50, 60]));
+
+        // 2. Pure heap-bounds `table_user_value_from` classifies view (idx 0) vs sampler (idx 1)
+        // without dereferencing `descriptor::Heap`.
+        let roots = [Root::Table(0x1000_0040), Root::Table(0x2000_0080), Root::None];
+        let bounds = [(0x1000_0000, 0x1010_0000), (0x2000_0000, 0x2001_0000)];
+        assert_eq!(State::table_user_value_from(&roots, bounds, 0), (Some(0x40), false));
+        assert_eq!(State::table_user_value_from(&roots, bounds, 1), (Some(0x80), true));
+        assert_eq!(State::table_user_value_from(&roots, bounds, 2), (None, false));
+
+        // 3. `port_cbv_mode_tag` cleanly isolates native 256B mode (5) from default off (0).
+        assert_eq!(super::port_cbv_mode_tag(false, false), 0);
+        assert_eq!(super::port_cbv_mode_tag(false, true), 5);
+    }
+
+    #[test]
+    fn stage_union_direct_handoff_fields_and_merge() {
+        use super::{StageTableUnion, mask_for_n, merge_stage_table_union};
+        let mut unions = [StageTableUnion::default(); 8];
+        let mut len = 0usize;
+        merge_stage_table_union(&mut unions, &mut len, 0x1000, 0x5000, 4, mask_for_n(4), 0b0101, true);
+        merge_stage_table_union(&mut unions, &mut len, 0x1000, 0x5000, 6, mask_for_n(6), 0b1100, true);
+        assert_eq!(len, 1);
+        assert!(!unions[0].built_valid);
+        assert_eq!(unions[0].built_list_epoch, 0);
+        assert_eq!(unions[0].built_wgen, 0);
+        assert_eq!(unions[0].stage_count, 2);
+        assert_eq!(unions[0].n, 6);
+        assert_eq!(unions[0].read_mask, 0b1101);
+        // Simulate Stage 0 completing and stamping direct handoff with epoch/wgen guard.
+        unions[0].built_first = 42_000;
+        unions[0].built_tex_mask = 0b1000;
+        unions[0].built_list_epoch = 7;
+        unions[0].built_wgen = 13;
+        unions[0].built_valid = true;
+        assert!(unions[0].built_valid);
+        assert_eq!(unions[0].built_first, 42_000);
+        assert_eq!(unions[0].built_tex_mask, 0b1000);
+        assert_eq!(unions[0].built_list_epoch, 7);
+        assert_eq!(unions[0].built_wgen, 13);
     }
 }
 

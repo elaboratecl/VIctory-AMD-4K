@@ -649,6 +649,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            name(&list, || "victory aside copy".to_owned());
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
             list.Close()?;
             *aside = Some(Aside {
@@ -1345,17 +1346,28 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
+/// Cached DRED report populated once by [`log_removal_context`] so concurrent
+/// callers of [`fail`] never race ahead and abort before DRED finishes logging.
+static CACHED_DRED: OnceLock<String> = OnceLock::new();
+
 /// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed.
+/// host device removed. Serialized by a mutex so a racing [`fail`] on another
+/// thread waits for the DRED dump to finish before aborting the process.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static LOGGED: Mutex<bool> = Mutex::new(false);
+    if !(trail_on() || dred_any()) {
         return;
     }
+    let mut done = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
+        return;
+    }
+    *done = true;
     tracing::error!("when the host device went: {}", removal_context());
     if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        let data = CACHED_DRED
+            .get_or_init(|| host().map(|h| h.removal_data(&[])).unwrap_or_default());
+        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { data.as_str() });
     }
 }
 
@@ -1562,6 +1574,15 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            if dred_any()
+                && !text.contains("breadcrumbs")
+                && !text.contains("page fault")
+            {
+                let data = CACHED_DRED.get_or_init(|| host.removal_data(&[]));
+                if !data.is_empty() {
+                    text.push_str(data);
+                }
+            }
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -2024,6 +2045,9 @@ pub(crate) struct HostList {
     prelude: Mutex<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// Lightweight per-marker pipeline trace (ONLY populated when `dred_light() && !dred_on()`;
+    /// 0 allocations / 0 locks in RT-OFF).
+    op_trace: std::sync::Arc<Mutex<LightOpTrace>>,
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
@@ -2073,6 +2097,10 @@ pub(crate) struct HostList {
     /// clobbered (heaps, root signature, PSO, render targets, viewport,
     /// scissor, topology).
     plane_clobbered: AtomicBool,
+    /// Per-list DXR 1.1 RTAS flight state (ring alloc IDs, pending postbuild readbacks,
+    /// two-stage compaction copies, retired AS slices). Strictly `None` / zero-cost in RT-OFF.
+    has_rtas_flight: AtomicBool,
+    rtas_flight: Mutex<Option<Box<crate::rtas::ListRtasFlight>>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2083,6 +2111,14 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        if let Some(flight) = self.take_rtas_flight() {
+            crate::rtas::cancel_flight(flight);
+        }
+    }
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -2828,14 +2864,43 @@ pub(crate) fn dred_on() -> bool {
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
 }
 
+/// Pure predicate for lightweight DRED (`AutoBreadcrumbs + PageFaultAllocationOutput`,
+/// no per-command marker strings): OFF by default in RT-OFF (`0` overhead), automatically
+/// ON in `VICTORY_RT_MODE=hw` (unless `VICTORY_DRED=0`) or when `VICTORY_DRED=1` is set
+/// (works in retail release builds without `D3D12SDKLayers.dll`!).
+pub(crate) fn dred_light_enabled(
+    dred_env: Option<&str>,
+    rt_hw: bool,
+    d3d12_dred_env: Option<&str>,
+    diagnostics_build: bool,
+) -> bool {
+    if let Some(v) = dred_env {
+        let t = v.trim();
+        if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+            return false;
+        }
+        if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") {
+            return true;
+        }
+    }
+    rt_hw || (diagnostics_build && d3d12_dred_env.is_some_and(|v| v.trim() == "light"))
+}
+
 /// Breadcrumbs and the faulting address, but no markers and no texts
-/// (`VICTORY_D3D12_DRED=light`): which list a removed device stopped in, at
-/// which of its commands, and the pipelines the list binds; formatting a text
-/// for every command is what makes the whole of it slow.
+/// (`VICTORY_DRED=1`, auto-enabled in `VICTORY_RT_MODE=hw`, or `VICTORY_D3D12_DRED=light`):
+/// which list a removed device stopped in, at which of its commands, and the pipelines the
+/// list binds; formatting a text for every command is what makes full `dred_on()` slow.
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
+        let dred_env = std::env::var("VICTORY_DRED").ok();
+        let d3d12_dred_env = std::env::var("VICTORY_D3D12_DRED").ok();
+        dred_light_enabled(
+            dred_env.as_deref(),
+            crate::rtas::hw_mode(),
+            d3d12_dred_env.as_deref(),
+            cfg!(feature = "diagnostics"),
+        )
     })
 }
 
@@ -2870,9 +2935,62 @@ static LIST_NOTES: Mutex<
     >,
 > = Mutex::new(std::collections::BTreeMap::new());
 
+/// Compact chronological pipeline/op marker log paired 1-to-1 with lightweight
+/// `SetMarker(0, None, 0)` breadcrumbs emitted ONLY when `dred_light() && !dred_on()`
+/// (auto-enabled in `VICTORY_RT_MODE=hw` or `VICTORY_DRED=1`; zero cost in RT-OFF).
+#[derive(Default)]
+pub(crate) struct LightOpTrace {
+    names: Vec<String>,
+    markers: Vec<u16>,
+}
+
+impl LightOpTrace {
+    const MAX_MARKERS: usize = 4096;
+
+    pub(crate) fn record(&mut self, label: &str) -> bool {
+        if self.markers.len() >= Self::MAX_MARKERS {
+            return false;
+        }
+        let idx = if let Some(pos) = self.names.iter().position(|n| n == label) {
+            pos
+        } else if self.names.len() < u16::MAX as usize {
+            let pos = self.names.len();
+            self.names.push(label.to_owned());
+            pos
+        } else {
+            return false;
+        };
+        self.markers.push(idx as u16);
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.names.clear();
+        self.markers.clear();
+    }
+
+    pub(crate) fn label_at(&self, marker_idx: usize) -> Option<&str> {
+        let name_idx = *self.markers.get(marker_idx)? as usize;
+        self.names.get(name_idx).map(String::as_str)
+    }
+}
+
+/// Registry of live `HostList::op_trace` instances keyed by `"victory host list N"`
+/// (populated ONLY when `dred_light() && !dred_on()`; zero cost in RT-OFF).
+static LIST_OP_TRACES: Mutex<
+    std::collections::BTreeMap<u32, std::sync::Weak<Mutex<LightOpTrace>>>,
+> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Release-build lightweight pipeline registry keyed by `"victory host list N"`
+/// (only populated when `dred_light()` is active; zero cost in RT-OFF).
+#[cfg(not(feature = "diagnostics"))]
+#[allow(clippy::type_complexity)]
+static LIST_PIPELINES: Mutex<
+    std::collections::BTreeMap<u32, std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>>,
+> = Mutex::new(std::collections::BTreeMap::new());
+
 /// The number in the name of a list of ours ("victory host list 7", which the
 /// debug layer ends with a note of its own in brackets).
-#[cfg(feature = "diagnostics")]
 fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("victory host list ")?;
     let digits = rest.split(' ').next()?;
@@ -6113,11 +6231,24 @@ impl Host {
             }
         };
         match try_make() {
-            Ok(list) => Ok(list),
+            Ok(list) => {
+                if dred_any() {
+                    static NUMBER: AtomicU32 = AtomicU32::new(0);
+                    let n = NUMBER.fetch_add(1, Ordering::Relaxed);
+                    name(&list, || format!("victory flight prelude {n}"));
+                }
+                Ok(list)
+            }
             Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
                 crate::residency::allocation_error(&e);
                 self.reclaim_for_oom();
-                try_make()
+                let list = try_make()?;
+                if dred_any() {
+                    static NUMBER: AtomicU32 = AtomicU32::new(0);
+                    let n = NUMBER.fetch_add(1, Ordering::Relaxed);
+                    name(&list, || format!("victory flight prelude {n}"));
+                }
+                Ok(list)
             }
             Err(e) => Err(e),
         }
@@ -6135,6 +6266,11 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                if dred_any() {
+                    static NUMBER: AtomicU32 = AtomicU32::new(0);
+                    let n = NUMBER.fetch_add(1, Ordering::Relaxed);
+                    name(&list, || format!("victory prelude {n}"));
+                }
                 list.Close()?;
                 Ok((allocator, list))
             }
@@ -6189,6 +6325,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
         let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+        let op_trace = std::sync::Arc::<Mutex<LightOpTrace>>::default();
         #[cfg(feature = "diagnostics")]
         let indirects = indirects::Shared::default();
         #[cfg(feature = "diagnostics")]
@@ -6208,6 +6345,29 @@ impl Host {
                     std::sync::Arc::downgrade(&indirects),
                 ),
             );
+            if dred_light() && !dred_on() {
+                let mut traces = LIST_OP_TRACES.lock().unwrap_or_else(|e| e.into_inner());
+                if number.is_multiple_of(256) {
+                    traces.retain(|_, t| t.strong_count() > 0);
+                }
+                traces.insert(number, std::sync::Arc::downgrade(&op_trace));
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if dred_light() {
+            static NUMBER: AtomicU32 = AtomicU32::new(0);
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+            name(&list, || format!("victory host list {number}"));
+            let mut all = LIST_PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
+            if number.is_multiple_of(256) {
+                all.retain(|_, p| p.strong_count() > 0);
+            }
+            all.insert(number, std::sync::Arc::downgrade(&pipelines));
+            let mut traces = LIST_OP_TRACES.lock().unwrap_or_else(|e| e.into_inner());
+            if number.is_multiple_of(256) {
+                traces.retain(|_, t| t.strong_count() > 0);
+            }
+            traces.insert(number, std::sync::Arc::downgrade(&op_trace));
         }
         Ok(HostList {
             allocator,
@@ -6218,6 +6378,7 @@ impl Host {
             twins: Mutex::default(),
             prelude,
             pipelines,
+            op_trace,
             #[cfg(feature = "diagnostics")]
             indirects,
             budget: OnceLock::new(),
@@ -6236,6 +6397,8 @@ impl Host {
             resets: std::sync::atomic::AtomicU32::new(0),
             oom_retired: AtomicBool::new(false),
             plane_clobbered: AtomicBool::new(false),
+            has_rtas_flight: AtomicBool::new(false),
+            rtas_flight: Mutex::new(None),
             _alive: Counted::new(),
             #[cfg(feature = "diagnostics")]
             notes,
@@ -6906,6 +7069,7 @@ impl Host {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                name(&list, || "victory relay fetch".to_owned());
                 list.Close()?;
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
@@ -8516,7 +8680,10 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             crate::gpudetile::commit_flight(*submitted);
-            crate::rtas::commit_flight(*submitted);
+            if crate::rtas::rt_mode().uses_dxr() {
+                let rtas_flights: Vec<_> = runs.iter().filter_map(|l| l.take_rtas_flight()).collect();
+                crate::rtas::commit_flights(rtas_flights, *submitted);
+            }
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -8624,7 +8791,10 @@ impl Host {
             let _ = (_i, started);
         }
         crate::gpudetile::reclaim_sync(*submitted);
-        crate::rtas::reclaim_sync(*submitted);
+        if crate::rtas::rt_mode().uses_dxr() {
+            let rtas_flights: Vec<_> = runs.iter().filter_map(|l| l.take_rtas_flight()).collect();
+            crate::rtas::reclaim_sync(rtas_flights, *submitted);
+        }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -8727,49 +8897,190 @@ impl Host {
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
-                && fault.PageFaultVA != 0
-            {
-                let va = fault.PageFaultVA;
+            let mut append_fault_nodes = |va: u64,
+                                          existing_head: *const D3D12_DRED_ALLOCATION_NODE1,
+                                          freed_head: *const D3D12_DRED_ALLOCATION_NODE1,
+                                          existing_head0: *const D3D12_DRED_ALLOCATION_NODE,
+                                          freed_head0: *const D3D12_DRED_ALLOCATION_NODE| {
                 fault_va = Some(va);
                 text.push_str(&format!("; page fault at {va:#x}"));
-                for (what, head) in [
-                    ("inside", fault.pHeadExistingAllocationNode),
-                    ("inside freed", fault.pHeadRecentFreedAllocationNode),
-                ] {
+                let mut any_node = false;
+                for (what, head) in [("inside", existing_head), ("inside freed", freed_head)] {
                     let mut names = Vec::new();
                     let mut node = head;
                     while let Some(n) = node.as_ref()
                         && names.len() < 8
                     {
-                        let name = if n.ObjectNameW.is_null() {
-                            "unnamed".to_owned()
-                        } else {
+                        let name = if !n.ObjectNameW.is_null() {
                             n.ObjectNameW.to_string().unwrap_or_default()
+                        } else if !n.ObjectNameA.is_null() {
+                            std::ffi::CStr::from_ptr(n.ObjectNameA.cast())
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            "unnamed".to_owned()
                         };
-                        names.push(format!("{name} (type {})", n.AllocationType.0));
+                        let ty = dred_alloc_type_name(n.AllocationType);
+                        names.push(format!("{name} ({ty})"));
                         node = n.pNext;
                     }
                     if !names.is_empty() {
+                        any_node = true;
                         text.push_str(&format!("; {what} {names:?}"));
                     }
                 }
+                if !any_node {
+                    for (what, head) in [("inside", existing_head0), ("inside freed", freed_head0)] {
+                        let mut names = Vec::new();
+                        let mut node = head;
+                        while let Some(n) = node.as_ref()
+                            && names.len() < 8
+                        {
+                            let name = if !n.ObjectNameW.is_null() {
+                                n.ObjectNameW.to_string().unwrap_or_default()
+                            } else if !n.ObjectNameA.is_null() {
+                                std::ffi::CStr::from_ptr(n.ObjectNameA.cast())
+                                    .to_string_lossy()
+                                    .into_owned()
+                            } else {
+                                "unnamed".to_owned()
+                            };
+                            let ty = dred_alloc_type_name(n.AllocationType);
+                            names.push(format!("{name} ({ty})"));
+                            node = n.pNext;
+                        }
+                        if !names.is_empty() {
+                            any_node = true;
+                            text.push_str(&format!("; {what} {names:?}"));
+                        }
+                    }
+                }
+                if !any_node {
+                    text.push_str("; (no DRED live/recent-freed allocation at VA)");
+                }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+                text.push_str(&crate::rtas::near_dred_va(va));
                 #[cfg(feature = "diagnostics")]
                 text.push_str(&crate::book::at_loss(va));
+            };
+            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+                && fault.PageFaultVA != 0
+            {
+                append_fault_nodes(
+                    fault.PageFaultVA,
+                    fault.pHeadExistingAllocationNode,
+                    fault.pHeadRecentFreedAllocationNode,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            } else if let Ok(fault) = dred.GetPageFaultAllocationOutput()
+                && fault.PageFaultVA != 0
+            {
+                append_fault_nodes(
+                    fault.PageFaultVA,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    fault.pHeadExistingAllocationNode,
+                    fault.pHeadRecentFreedAllocationNode,
+                );
             }
             // The plain output: the extended one (with marker texts) came
-            // back without stopped lists on this host.
+            // back without stopped lists on this host; fall back to Output1 if plain fails.
             if dred_faults() {
                 return text;
             }
             let crumbs = match dred.GetAutoBreadcrumbsOutput() {
-                Ok(crumbs) => crumbs,
+                Ok(crumbs) if !crumbs.pHeadAutoBreadcrumbNode.is_null() => Some(crumbs),
                 Err(e) => {
+                    if let Ok(c1) = dred.GetAutoBreadcrumbsOutput1()
+                        && !c1.pHeadAutoBreadcrumbNode.is_null()
+                    {
+                        let mut progress1 = Vec::new();
+                        let mut n1 = c1.pHeadAutoBreadcrumbNode;
+                        while let Some(p) = n1.as_ref() {
+                            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                            let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
+                            let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                            progress1.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
+                            n1 = p.pNext;
+                        }
+                        text.push_str(&format!("; breadcrumbs1 (done/count, list) {progress1:?}"));
+                        let mut n1 = c1.pHeadAutoBreadcrumbNode;
+                        while let Some(p) = n1.as_ref() {
+                            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                            if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                                let history = std::slice::from_raw_parts(
+                                    p.pCommandHistory,
+                                    p.BreadcrumbCount as usize,
+                                );
+                                if let Some(line) = stopped_command(history, done, p.BreadcrumbCount) {
+                                    text.push_str(&line);
+                                    if let Some(lbl) = dred_op_name(history[done as usize].0) {
+                                        text.push_str(&format!(" [{lbl}]"));
+                                    }
+                                    let named = if !p.pCommandListDebugNameW.is_null() {
+                                        p.pCommandListDebugNameW.to_string().unwrap_or_default()
+                                    } else if !p.pCommandListDebugNameA.is_null() {
+                                        std::ffi::CStr::from_ptr(p.pCommandListDebugNameA.cast())
+                                            .to_string_lossy()
+                                            .into_owned()
+                                    } else {
+                                        String::new()
+                                    };
+                                    text.push_str(&format!(" of \"{named}\""));
+                                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
+                                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                                    #[cfg(feature = "diagnostics")]
+                                    let by_name_pipes = list_number(&named).and_then(|num| {
+                                        LIST_NOTES
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get(&num)
+                                            .and_then(|(_, pipes, _)| pipes.upgrade())
+                                    });
+                                    #[cfg(not(feature = "diagnostics"))]
+                                    let by_name_pipes = list_number(&named).and_then(|num| {
+                                        LIST_PIPELINES
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get(&num)
+                                            .and_then(std::sync::Weak::upgrade)
+                                    });
+                                    let trace_arc = run.map(|r| r.op_trace.clone()).or_else(|| {
+                                        list_number(&named).and_then(|num| {
+                                            LIST_OP_TRACES
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .get(&num)
+                                                .and_then(std::sync::Weak::upgrade)
+                                        })
+                                    });
+                                    if let Some(tr) = trace_arc {
+                                        let tr = tr.lock().unwrap_or_else(|e| e.into_inner());
+                                        text.push_str(&format_op_window(history, done as usize, &tr));
+                                    }
+                                    if let Some(bound) =
+                                        run.map(|r| r.pipelines.clone()).or(by_name_pipes)
+                                    {
+                                        let pipelines =
+                                            bound.lock().unwrap_or_else(|e| e.into_inner());
+                                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                                    }
+                                }
+                            }
+                            n1 = p.pNext;
+                        }
+                        return text;
+                    }
                     text.push_str(&format!("; no breadcrumbs ({e})"));
                     return text;
                 }
+                Ok(_) => None,
+            };
+            let Some(crumbs) = crumbs else {
+                text.push_str("; breadcrumbs empty");
+                return text;
             };
             // Every list's progress (done/count), in the runtime's order.
             let mut progress = Vec::new();
@@ -8793,6 +9104,9 @@ impl Host {
                         continue;
                     };
                     text.push_str(&line);
+                    if let Some(lbl) = dred_op_name(history[done as usize].0) {
+                        text.push_str(&format!(" [{lbl}]"));
+                    }
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                     let named = [
@@ -8819,7 +9133,11 @@ impl Host {
                     });
                     #[cfg(not(feature = "diagnostics"))]
                     #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
+                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> =
+                        list_number(&named).and_then(|n| {
+                            let all = LIST_PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
+                            all.get(&n).and_then(std::sync::Weak::upgrade).map(|p| (None, Some(p)))
+                        });
                     #[cfg(feature = "diagnostics")]
                     let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
                     let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
@@ -8844,6 +9162,19 @@ impl Host {
                     let _ = fault_va;
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
+                    }
+                    let trace_arc = run.map(|r| r.op_trace.clone()).or_else(|| {
+                        list_number(&named).and_then(|num| {
+                            LIST_OP_TRACES
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&num)
+                                .and_then(std::sync::Weak::upgrade)
+                        })
+                    });
+                    if let Some(tr) = trace_arc {
+                        let tr = tr.lock().unwrap_or_else(|e| e.into_inner());
+                        text.push_str(&format_op_window(history, done as usize, &tr));
                     }
                     #[cfg(feature = "diagnostics")]
                     if let Some(indirects) = indirects {
@@ -9395,6 +9726,12 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(flight) = self.take_rtas_flight() {
+            crate::rtas::cancel_flight(flight);
+        }
+        if dred_light() && !dred_on() {
+            self.op_trace.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -10197,10 +10534,31 @@ impl HostList {
         }
     }
 
+    /// Emits a zero-payload `SetMarker(0, None, 0)` paired 1-to-1 with `label` in
+    /// `self.op_trace` ONLY when `dred_light() && !dred_on()` (auto-enabled in HWRT or
+    /// `VICTORY_DRED=1`; 0 overhead in RT-OFF). Gives exact 1-of-1 shader pinpoint accuracy
+    /// on any GPU TDR in release builds!
+    #[inline]
+    pub(crate) fn note_light_marker(&self, label: &str) {
+        if !dred_light() || dred_on() {
+            return;
+        }
+        let recorded = self
+            .op_trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(label);
+        if recorded {
+            // SAFETY: open command list; zero-payload marker does not flush barriers or read memory.
+            unsafe { self.list.raw().SetMarker(0, None, 0) };
+        }
+    }
+
     /// The list binds a pipeline: it and its root signature are kept until
     /// the list is reset, and its name noted, the first time only (a kept
     /// pipeline's address names no other).
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+        self.note_light_marker(name);
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {
@@ -10836,6 +11194,34 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Attaches RTAS flight state recorded on this `HostList` so `submit_with` commits ONLY
+    /// this list's ring slices, postbuild readbacks, compaction copies, and retired AS slices
+    /// behind its exact GPU fence (zero cross-submission race under parallel/speculative `thin`!).
+    pub(crate) fn append_rtas_flight(&self, flight: crate::rtas::ListRtasFlight) {
+        if flight.is_empty() {
+            return;
+        }
+        let mut slot = self.rtas_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_mut() {
+            existing.extend(flight);
+        } else {
+            *slot = Some(Box::new(flight));
+        }
+        self.has_rtas_flight.store(true, Ordering::Release);
+    }
+
+    /// Takes any uncommitted RTAS flight state owned by this `HostList` (O(1) lock-free no-op in RT-OFF).
+    pub(crate) fn take_rtas_flight(&self) -> Option<crate::rtas::ListRtasFlight> {
+        if !self.has_rtas_flight.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.rtas_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|b| *b)
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -14860,6 +15246,126 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
     text
 }
 
+/// Human-readable label for `D3D12_DRED_ALLOCATION_TYPE` using exact enum constants.
+fn dred_alloc_type_name(ty: D3D12_DRED_ALLOCATION_TYPE) -> &'static str {
+    use windows::Win32::Graphics::Direct3D12 as d3d12;
+    match ty {
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_COMMAND_QUEUE => "CommandQueue",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_COMMAND_ALLOCATOR => "CommandAllocator",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_PIPELINE_STATE => "PipelineState",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_COMMAND_LIST => "CommandList",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_FENCE => "Fence",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_DESCRIPTOR_HEAP => "DescriptorHeap",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_HEAP => "Heap",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_QUERY_HEAP => "QueryHeap",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_COMMAND_SIGNATURE => "CommandSignature",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_PIPELINE_LIBRARY => "PipelineLibrary",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_RESOURCE => "Resource",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_PASS => "Pass",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_STATE_OBJECT => "StateObject",
+        d3d12::D3D12_DRED_ALLOCATION_TYPE_METACOMMAND => "Metacommand",
+        _ => "Other",
+    }
+}
+
+/// Human-readable label for D3D12/DXR auto-breadcrumb opcodes using the exact
+/// `D3D12_AUTO_BREADCRUMB_OP_*` enum constants so values can never drift.
+fn dred_op_name(op: i32) -> Option<&'static str> {
+    use windows::Win32::Graphics::Direct3D12 as d3d12;
+    let op = d3d12::D3D12_AUTO_BREADCRUMB_OP(op);
+    Some(match op {
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_SETMARKER => "SetMarker",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT => "BeginEvent",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_ENDEVENT => "EndEvent",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED => "DrawInstanced",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED => "DrawIndexedInstanced",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT => "ExecuteIndirect",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_DISPATCH => "Dispatch",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION => "CopyBufferRegion",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION => "CopyTextureRegion",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE => "CopyResource",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_COPYTILES => "CopyTiles",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE => "ResolveSubresource",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW => "ClearRenderTargetView",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW => "ClearUnorderedAccessView",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW => "ClearDepthStencilView",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER => "ResourceBarrier",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_PRESENT => "Present",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA => "ResolveQueryData",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION => "BeginSubmission",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION => "EndSubmission",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT => "AtomicCopyBufferUint",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT64 => "AtomicCopyBufferUint64",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION => "ResolveSubresourceRegion",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE => "WriteBufferImmediate",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_SETPROTECTEDRESOURCESESSION => {
+            "SetProtectedResourceSession"
+        }
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE => {
+            "BuildRaytracingAccelerationStructure"
+        }
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO => {
+            "EmitRaytracingAccelerationStructurePostbuildInfo"
+        }
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE => {
+            "CopyRaytracingAccelerationStructure"
+        }
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS => "DispatchRays",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND => "InitializeMetacommand",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND => "ExecuteMetacommand",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1 => "SetPipelineState1",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH => "DispatchMesh",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_BARRIER => "Barrier",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST => "BeginCommandList",
+        d3d12::D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM => "SetProgram",
+        _ => return None,
+    })
+}
+
+/// Resolves the exact bound pipeline/op at DRED breadcrumb index `done` plus a `done-3..=done+3`
+/// window by pairing `D3D12_AUTO_BREADCRUMB_OP_SETMARKER` entries 1-to-1 with `trace`.
+fn format_op_window(
+    history: &[D3D12_AUTO_BREADCRUMB_OP],
+    done: usize,
+    trace: &LightOpTrace,
+) -> String {
+    if history.is_empty() || trace.markers.is_empty() || done >= history.len() {
+        return String::new();
+    }
+    let lo = done.saturating_sub(3);
+    let hi = (done + 3).min(history.len() - 1);
+    let mut marker_idx = 0usize;
+    let mut active: Option<&str> = None;
+    let mut at_done: Option<&str> = None;
+    let mut window = Vec::with_capacity(hi - lo + 1);
+
+    for (i, &op) in history.iter().enumerate() {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+            if let Some(lbl) = trace.label_at(marker_idx) {
+                active = Some(lbl);
+            }
+            marker_idx += 1;
+        }
+        if i == done {
+            at_done = active;
+        }
+        if (lo..=hi).contains(&i) {
+            let op_lbl = dred_op_name(op.0).unwrap_or("op");
+            let pipe = active.unwrap_or("<none>");
+            if i == done {
+                window.push(format!("*{i}:{op_lbl}({pipe})*"));
+            } else {
+                window.push(format!("{i}:{op_lbl}({pipe})"));
+            }
+        }
+        if i > hi {
+            break;
+        }
+    }
+    let at_lbl = at_done.unwrap_or("<none>");
+    format!(", at_op_{done}={at_lbl}, window=[{}]", window.join(", "))
+}
+
 /// The stop line for a list with `done` breadcrumbs completed. Microsoft
 /// documents `pLastBreadcrumbValue` as the *number* of completed ops: the
 /// last one that finished is at `done - 1`, and `history[done]` is the
@@ -14918,6 +15424,88 @@ mod breadcrumbs {
         assert_eq!(stopped_command(&history, 4, 4), None);
         assert_eq!(stopped_command(&history, 4, 8), None);
         assert_eq!(stopped_command(&history, u32::MAX, 4), None);
+    }
+
+    #[test]
+    fn dred_light_auto_enables_in_hwrt_and_stays_off_in_rt_off() {
+        use super::{dred_light_enabled, dred_op_name};
+
+        // Default RT-OFF: strictly disabled (0 overhead).
+        assert!(!dred_light_enabled(None, false, None, false));
+        assert!(!dred_light_enabled(None, false, None, true));
+        // Live HWRT: automatically enabled even in release builds without diagnostics feature!
+        assert!(dred_light_enabled(None, true, None, false));
+        // Explicit opt-out (`VICTORY_DRED=0`) disables even in HWRT.
+        assert!(!dred_light_enabled(Some("0"), true, None, false));
+        // Explicit opt-in (`VICTORY_DRED=1`) enables in RT-OFF release builds too.
+        assert!(dred_light_enabled(Some("1"), false, None, false));
+        // Legacy diagnostics `VICTORY_D3D12_DRED=light` preserved.
+        assert!(dred_light_enabled(None, false, Some("light"), true));
+        assert!(!dred_light_enabled(None, false, Some("light"), false));
+
+        // Key DXR / Compute DRED op labels using real D3D12_AUTO_BREADCRUMB_OP enum values.
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(dred_op_name(D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT.0), Some("ExecuteIndirect"));
+        assert_eq!(dred_op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCH.0), Some("Dispatch"));
+        assert_eq!(dred_op_name(D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER.0), Some("ResourceBarrier"));
+        assert_eq!(dred_op_name(D3D12_AUTO_BREADCRUMB_OP_BARRIER.0), Some("Barrier"));
+        assert_eq!(
+            dred_op_name(D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO.0),
+            Some("EmitRaytracingAccelerationStructurePostbuildInfo")
+        );
+        assert_eq!(
+            dred_op_name(D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE.0),
+            Some("CopyRaytracingAccelerationStructure")
+        );
+        assert_eq!(
+            dred_op_name(D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE.0),
+            Some("BuildRaytracingAccelerationStructure")
+        );
+        assert_eq!(dred_op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS.0), Some("DispatchRays"));
+        assert_eq!(dred_op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH.0), Some("DispatchMesh"));
+        assert_eq!(
+            dred_op_name(D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST.0),
+            Some("BeginCommandList")
+        );
+        assert_eq!(dred_op_name(46), Some("BeginCommandList"));
+        assert_eq!(super::dred_alloc_type_name(D3D12_DRED_ALLOCATION_TYPE_RESOURCE), "Resource");
+        assert_eq!(super::dred_alloc_type_name(D3D12_DRED_ALLOCATION_TYPE_HEAP), "Heap");
+    }
+
+    #[test]
+    fn light_op_trace_pinpoints_exact_shader_at_dred_stop_index() {
+        use super::{LightOpTrace, format_op_window};
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let mut trace = LightOpTrace::default();
+        assert!(trace.record("rtas:build_blas"));
+        assert!(trace.record("[compute 32ed072b9f845048]"));
+        assert!(trace.record("[compute 3592426e3e9142d8]"));
+        // Repeat bind of earlier shader reuses its deduped string slot cleanly.
+        assert!(trace.record("[compute 32ed072b9f845048]"));
+
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER, // 0: rtas:build_blas
+            D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE, // 1
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER, // 2: 32ed
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,  // 3
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER, // 4: 3592
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 5
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT, // 6 <- stopped here!
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,   // 7
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER, // 8: 32ed again
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,  // 9
+        ];
+
+        let out = format_op_window(&history, 6, &trace);
+        assert!(out.contains("at_op_6=[compute 3592426e3e9142d8]"), "{out}");
+        assert!(out.contains("*6:ExecuteIndirect([compute 3592426e3e9142d8])*"), "{out}");
+        assert!(out.contains("3:Dispatch([compute 32ed072b9f845048])"), "{out}");
+        assert!(out.contains("9:Dispatch([compute 32ed072b9f845048])"), "{out}");
+
+        // Clear resets for HostList reuse.
+        trace.clear();
+        assert_eq!(format_op_window(&history, 6, &trace), "");
     }
 }
 

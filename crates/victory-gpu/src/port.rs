@@ -50,9 +50,9 @@
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
@@ -88,10 +88,17 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1") || all())
 }
 
-/// `VICTORY_PORT1_NO_OP2`: excludes pure GPU-only Op-2 (`Segment::GpuArenaNoCpu`
-/// with `inplace::pages_of(page).len() <= 1`, preserving dual-mapped Op-0 Bink)
-/// from Port 1 so Op-2 allocations route directly into `CardCpu::Direct` VRAM
-/// instead of over-pinning 2 MiB Shared L0 slabs. Default ON; `=0` rolls back.
+/// `VICTORY_PORT1_NO_OP2`: excludes Pool-4 `GPU_ARENA` (`Segment::GpuArenaNoCpu`,
+/// `0x0801`, `0x5..0x8`) `LOOSE` windows (`window == true`) whose only title views
+/// are in `GPU_ARENA` and/or `CPU_ARENA` (`0x1..0x4`, `Segment::CpuOnly`) from
+/// Port 1 so they route directly into `CardCpu::Direct` VRAM (capped `<=86%` VRAM)
+/// instead of over-pinning 2 MiB Shared L0 slabs.
+///
+/// Named title `BUFFERS` (`window == false`, e.g. UAV-written `0x725800000` 4.7 MiB)
+/// stay on Port 1 so we never trigger 73+ GPU compare passes/f or `card_steps` settles.
+/// Dynamic CPU-written `LOOSE` windows that refresh across `>=6` distinct frames are
+/// promoted back to Port 1 via [`note_op2_hot`] (capped at [`MAX_OP2_HOT_SLABS`] =
+/// `<= 192 MiB` Shared L0). Default ON; `=0` rolls back.
 #[inline]
 fn parse_no_op2(val: Option<&str>) -> bool {
     !val.is_some_and(|v| v.trim() == "0")
@@ -102,20 +109,160 @@ pub(crate) fn no_op2() -> bool {
     *ON.get_or_init(|| parse_no_op2(std::env::var("VICTORY_PORT1_NO_OP2").ok().as_deref()))
 }
 
+/// Optional minimum window size in KiB (`VICTORY_PORT1_NO_OP2_MIN_KB`, default `0`)
+/// for excluding Pool-4 `LOOSE` windows from Port 1.
 #[inline]
-fn is_op2_excluded_with_views(seg: crate::wc::Segment, page_views: usize, no_op2_on: bool) -> bool {
-    no_op2_on && seg == crate::wc::Segment::GpuArenaNoCpu && page_views <= 1
+fn parse_no_op2_min_bytes(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1 << 10)
+}
+
+fn no_op2_min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| parse_no_op2_min_bytes(std::env::var("VICTORY_PORT1_NO_OP2_MIN_KB").ok().as_deref()))
+}
+
+/// Maximum number of `2 MiB`-aligned `0x5..0x8` VA slabs dynamically promoted back
+/// to Port 1 due to frequent CPU writes (`96 * 2 MiB = 192 MiB` hard Shared L0 cap).
+const MAX_OP2_HOT_SLABS: usize = 96;
+static OP2_HOT_SLABS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static OP2_HOT_SLABS: LazyLock<RwLock<HashSet<u64>>> = LazyLock::new(|| RwLock::new(HashSet::new()));
+
+#[inline]
+fn op2_slab_key(va: u64) -> u64 {
+    va & !(SLAB_SIZE - 1)
+}
+
+fn insert_hot_slabs_bounded(set: &mut HashSet<u64>, start: u64, len: u64, cap: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let first = op2_slab_key(start);
+    let last = op2_slab_key(start.saturating_add(len - 1));
+    let mut needed = 0usize;
+    let mut k = first;
+    loop {
+        if !set.contains(&k) {
+            needed += 1;
+        }
+        if k == last {
+            break;
+        }
+        match k.checked_add(SLAB_SIZE) {
+            Some(next) => k = next,
+            None => break,
+        }
+    }
+    if set.len().saturating_add(needed) > cap {
+        return false;
+    }
+    let mut k = first;
+    loop {
+        set.insert(k);
+        if k == last {
+            break;
+        }
+        match k.checked_add(SLAB_SIZE) {
+            Some(next) => k = next,
+            None => break,
+        }
+    }
+    true
+}
+
+/// Marks the `2 MiB` VA slab(s) covering `[start, start + len)` as dynamically
+/// CPU-hot so subsequent `loose_create` calls place them zero-copy on Port 1
+/// instead of incurring repeated VEH faults and `CardCpu::Direct` uploads.
+/// Returns `true` iff all covering slabs are tracked within [`MAX_OP2_HOT_SLABS`].
+pub(crate) fn note_op2_hot(start: u64, len: u64) -> bool {
+    if len == 0 || start < LOW {
+        return false;
+    }
+    let mut set = OP2_HOT_SLABS.write().unwrap_or_else(|e| e.into_inner());
+    let ok = insert_hot_slabs_bounded(&mut set, start, len, MAX_OP2_HOT_SLABS);
+    OP2_HOT_SLABS_COUNT.store(set.len(), Ordering::Release);
+    ok
 }
 
 #[inline]
-fn is_op2_excluded(seg: crate::wc::Segment, at: u64, no_op2_on: bool) -> bool {
-    if !no_op2_on || seg != crate::wc::Segment::GpuArenaNoCpu {
+fn is_op2_hot(at: u64) -> bool {
+    if OP2_HOT_SLABS_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    OP2_HOT_SLABS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&op2_slab_key(at))
+}
+
+const SEGMENTS: usize = 8;
+const SEG_NAMES: [&str; SEGMENTS] = ["unk", "cpu", "wc", "ro", "coh", "mbx", "gpu_arena", "pool2"];
+
+#[inline]
+fn segment_index(seg: crate::wc::Segment) -> usize {
+    (seg as usize).min(SEGMENTS - 1)
+}
+
+#[inline]
+fn pages_views_bucket(view_count: usize) -> usize {
+    view_count.min(2)
+}
+
+#[inline]
+fn is_pool4_only_alias(va: u64, seg: crate::wc::Segment) -> bool {
+    va >= LOW
+        && matches!(
+            seg,
+            crate::wc::Segment::GpuArenaNoCpu | crate::wc::Segment::CpuOnly
+        )
+}
+
+#[inline]
+fn is_op2_excluded_with_policy(
+    seg: crate::wc::Segment,
+    len: u64,
+    window: bool,
+    is_hot: bool,
+    min_bytes: u64,
+    views: impl IntoIterator<Item = (u64, crate::wc::Segment)>,
+    no_op2_on: bool,
+) -> bool {
+    if !no_op2_on
+        || !window
+        || seg != crate::wc::Segment::GpuArenaNoCpu
+        || is_hot
+        || len < min_bytes
+    {
+        return false;
+    }
+    views.into_iter().all(|(va, vseg)| is_pool4_only_alias(va, vseg))
+}
+
+#[inline]
+fn is_op2_excluded(seg: crate::wc::Segment, at: u64, len: u64, window: bool, no_op2_on: bool) -> bool {
+    if !no_op2_on
+        || !window
+        || seg != crate::wc::Segment::GpuArenaNoCpu
+        || len < no_op2_min_bytes()
+        || is_op2_hot(at)
+    {
         return false;
     }
     let page = (at & !(K64 - 1)) as usize;
-    let excluded = is_op2_excluded_with_views(seg, crate::inplace::pages_of(page).len(), true);
+    let views = crate::inplace::pages_of(page);
+    let excluded = is_op2_excluded_with_policy(
+        seg,
+        len,
+        true,
+        false,
+        0,
+        views.iter().map(|&va| (va as u64, crate::wc::segment(va))),
+        true,
+    );
     if excluded {
         EXCLUDED_OP2.fetch_add(1, Ordering::Relaxed);
+        EXCLUDED_OP2_VIEWS[pages_views_bucket(views.len())].fetch_add(1, Ordering::Relaxed);
     }
     excluded
 }
@@ -137,6 +284,8 @@ struct Region {
     sec_end: u64,
     owner: Arc<OwnedView>,
     idle_since_ms: AtomicU64,
+    seg: u8,
+    views_bucket: u8,
 }
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
@@ -144,6 +293,9 @@ static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 struct SlabEntry {
     owner: Arc<OwnedView>,
     idle_since_ms: AtomicU64,
+    seg: u8,
+    views_bucket: u8,
+    bytes: u64,
 }
 
 /// Committed section slabs `(section_handle, slab_offset, slab_len) -> SlabEntry`, kept
@@ -186,6 +338,67 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 static REFUSED_BUDGET: AtomicU64 = AtomicU64::new(0);
 static EXCLUDED_OP2: AtomicU64 = AtomicU64::new(0);
+/// `is_op2_excluded` hits bucketed by `pages_of(page).len()`: `[0, 1, 2+]`.
+static EXCLUDED_OP2_VIEWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Live Port-1 regions/slabs and bytes bucketed by `wc::Segment` (`0..SEGMENTS`).
+static LIVE_SEG_REGIONS: [AtomicU64; SEGMENTS] = [const { AtomicU64::new(0) }; SEGMENTS];
+static LIVE_SEG_BYTES: [AtomicU64; SEGMENTS] = [const { AtomicU64::new(0) }; SEGMENTS];
+/// Live Port-1 regions/slabs and bytes bucketed by `pages_of(page).len()`: `[0, 1, 2+]`.
+static LIVE_VIEW_REGIONS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LIVE_VIEW_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline]
+fn census_record_open(seg: u8, views_bucket: u8, bytes: u64) {
+    let s = (seg as usize).min(SEGMENTS - 1);
+    let v = (views_bucket as usize).min(2);
+    LIVE_SEG_REGIONS[s].fetch_add(1, Ordering::Relaxed);
+    LIVE_SEG_BYTES[s].fetch_add(bytes, Ordering::Relaxed);
+    LIVE_VIEW_REGIONS[v].fetch_add(1, Ordering::Relaxed);
+    LIVE_VIEW_BYTES[v].fetch_add(bytes, Ordering::Relaxed);
+}
+
+#[inline]
+fn census_record_retire(seg: u8, views_bucket: u8, bytes: u64) {
+    let s = (seg as usize).min(SEGMENTS - 1);
+    let v = (views_bucket as usize).min(2);
+    LIVE_SEG_REGIONS[s].fetch_sub(1, Ordering::Relaxed);
+    LIVE_SEG_BYTES[s].fetch_sub(bytes, Ordering::Relaxed);
+    LIVE_VIEW_REGIONS[v].fetch_sub(1, Ordering::Relaxed);
+    LIVE_VIEW_BYTES[v].fetch_sub(bytes, Ordering::Relaxed);
+}
+
+fn format_port1_census(
+    seg_regions: &[u64; SEGMENTS],
+    seg_bytes: &[u64; SEGMENTS],
+    view_regions: &[u64; 3],
+    view_bytes: &[u64; 3],
+    op2_excl_views: &[u64; 3],
+    op2_hot_slabs: usize,
+) -> String {
+    let mut segs = Vec::new();
+    for i in 0..SEGMENTS {
+        if seg_regions[i] > 0 || seg_bytes[i] > 0 {
+            segs.push(format!("{}:{}/{}MB", SEG_NAMES[i], seg_regions[i], seg_bytes[i] >> 20));
+        }
+    }
+    let seg_list = if segs.is_empty() {
+        "none".to_owned()
+    } else {
+        segs.join(", ")
+    };
+    format!(
+        "live_by_seg=[{seg_list}], live_views=[0:{}/{}MB, 1:{}/{}MB, 2+:{}/{}MB], op2_excl_views=[0:{}, 1:{}, 2+:{}], op2_hot_slabs={op2_hot_slabs}/{MAX_OP2_HOT_SLABS}",
+        view_regions[0],
+        view_bytes[0] >> 20,
+        view_regions[1],
+        view_bytes[1] >> 20,
+        view_regions[2],
+        view_bytes[2] >> 20,
+        op2_excl_views[0],
+        op2_excl_views[1],
+        op2_excl_views[2],
+    )
+}
 
 #[inline]
 fn shared_budget_limit_pct(first: u64, s_budget: u64) -> u64 {
@@ -200,12 +413,12 @@ fn shared_budget_limit_pct(first: u64, s_budget: u64) -> u64 {
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory, or 64-bit non-write-combined sections (WC transient render-graph
-/// pools and `>= card_limits().0` buffers stay in local VRAM instead of PCIe L0).
+/// pools and Pool-4 `LOOSE` windows stay in local VRAM instead of PCIe L0).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    wanted_with_wc(at, len, false)
+    wanted_for(at, len, true, false)
 }
 
-pub(crate) fn wanted_with_wc(at: u64, len: u64, allow_wc: bool) -> bool {
+pub(crate) fn wanted_for(at: u64, len: u64, window: bool, allow_wc: bool) -> bool {
     on() && at.checked_add(len).is_some_and(|end| {
         len > 0
             && (end <= LOW
@@ -216,7 +429,7 @@ pub(crate) fn wanted_with_wc(at: u64, len: u64, allow_wc: bool) -> bool {
                         !matches!(
                             seg,
                             crate::wc::Segment::GpuWriteCombined | crate::wc::Segment::GpuTransientPool
-                        ) && !is_op2_excluded(seg, at, no_op2())
+                        ) && !is_op2_excluded(seg, at, len, window, no_op2())
                     }
                     && (allow_wc || crate::wc::kind(at as usize) != crate::wc::Kind::WriteCombined)))
     })
@@ -233,7 +446,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// the buffer is too small for local VRAM (`< card_limits().0`) and would
 /// otherwise fall back to a CPU-snapshotted, CPU-diffed D3D12 shared copy.
 pub(crate) fn place_for_allow_wc(start: u64, len: u64, window: bool, allow_wc: bool) -> Option<Placed> {
-    if !wanted_with_wc(start, len, allow_wc) {
+    if !wanted_for(start, len, window, allow_wc) {
         return None;
     }
     let host = crate::host::host()?;
@@ -370,11 +583,18 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
                                 break winner;
                             }
                             std::collections::hash_map::Entry::Vacant(e) => {
+                                let seg = segment_index(crate::wc::segment(at as usize)) as u8;
+                                let views_bucket =
+                                    pages_views_bucket(crate::inplace::pages_of(at as usize).len()) as u8;
                                 STATS[0].fetch_add(1, Ordering::Relaxed);
                                 STATS[1].fetch_add(slab_len, Ordering::Relaxed);
+                                census_record_open(seg, views_bucket, slab_len);
                                 e.insert(SlabEntry {
                                     owner: fresh.clone(),
                                     idle_since_ms: AtomicU64::new(0),
+                                    seg,
+                                    views_bucket,
+                                    bytes: slab_len,
                                 });
                                 break fresh;
                             }
@@ -482,6 +702,9 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
                     drop(fresh);
                     break (winner, off);
                 } else {
+                    let seg = segment_index(crate::wc::segment(first as usize)) as u8;
+                    let views_bucket =
+                        pages_views_bucket(crate::inplace::pages_of(first as usize).len()) as u8;
                     regions.push(Region {
                         start: first,
                         end: first + bytes,
@@ -490,9 +713,12 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
                         sec_end: offset + bytes,
                         owner: fresh.clone(),
                         idle_since_ms: AtomicU64::new(0),
+                        seg,
+                        views_bucket,
                     });
                     STATS[0].fetch_add(1, Ordering::Relaxed);
                     STATS[1].fetch_add(bytes, Ordering::Relaxed);
+                    census_record_open(seg, views_bucket, bytes);
                     expand_bounds(first, first + bytes);
                     break (fresh, at - first);
                 }
@@ -709,7 +935,12 @@ fn trim_slabs_inner(force: bool, max_evict: usize) {
             remaining = remaining.saturating_sub(idle_keys.len());
             idle_keys
                 .into_iter()
-                .filter_map(|(_, k)| slabs.remove(&k).map(|e| e.owner))
+                .filter_map(|(_, k)| {
+                    slabs.remove(&k).map(|e| {
+                        census_record_retire(e.seg, e.views_bucket, e.bytes);
+                        e.owner
+                    })
+                })
                 .collect()
         }
     };
@@ -728,6 +959,7 @@ fn trim_slabs_inner(force: bool, max_evict: usize) {
                         grace_ms,
                     )
                 {
+                    census_record_retire(r.seg, r.views_bucket, r.end.saturating_sub(r.start));
                     retired.push(r.owner);
                     remaining -= 1;
                 } else {
@@ -755,7 +987,12 @@ pub(crate) fn forget_section(section: usize) {
         let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(usize, u64, u64)> = slabs.keys().copied().filter(|&(sec, _, _)| sec == section).collect();
         keys.into_iter()
-            .filter_map(|k| slabs.remove(&k).map(|e| e.owner))
+            .filter_map(|k| {
+                slabs.remove(&k).map(|e| {
+                    census_record_retire(e.seg, e.views_bucket, e.bytes);
+                    e.owner
+                })
+            })
             .collect()
     };
     {
@@ -765,6 +1002,7 @@ pub(crate) fn forget_section(section: usize) {
             let mut kept = Vec::with_capacity(before);
             for r in regions.drain(..) {
                 if r.section == section {
+                    census_record_retire(r.seg, r.views_bucket, r.end.saturating_sub(r.start));
                     retired.push(r.owner);
                 } else {
                     kept.push(r);
@@ -802,6 +1040,7 @@ pub(crate) fn forget(at: usize, len: usize) {
             if r.end <= at || r.start >= end {
                 kept.push(r);
             } else {
+                census_record_retire(r.seg, r.views_bucket, r.end.saturating_sub(r.start));
                 retired_owners.push(r.owner);
             }
         }
@@ -844,11 +1083,25 @@ pub(crate) fn log(frames: f64) {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let seg_regions = std::array::from_fn(|i| LIVE_SEG_REGIONS[i].load(Ordering::Relaxed));
+    let seg_bytes = std::array::from_fn(|i| LIVE_SEG_BYTES[i].load(Ordering::Relaxed));
+    let view_regions = std::array::from_fn(|i| LIVE_VIEW_REGIONS[i].load(Ordering::Relaxed));
+    let view_bytes = std::array::from_fn(|i| LIVE_VIEW_BYTES[i].load(Ordering::Relaxed));
+    let op2_excl_views = std::array::from_fn(|i| EXCLUDED_OP2_VIEWS[i].load(Ordering::Relaxed));
+    let op2_hot_slabs = OP2_HOT_SLABS_COUNT.load(Ordering::Relaxed);
+    let census = format_port1_census(
+        &seg_regions,
+        &seg_bytes,
+        &view_regions,
+        &view_bytes,
+        &op2_excl_views,
+        op2_hot_slabs,
+    );
     tracing::info!(
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer, {} budget-guarded, {} op2-excluded; {} regions \
-         forgotten (other pages mapped there)",
+         forgotten (other pages mapped there); {census}",
         s[0],
         s[1] >> 20,
         s[2],
@@ -981,6 +1234,8 @@ mod tests {
 
     #[test]
     fn op2_port1_exclusion_preserves_slab_invariants_and_rollback() {
+        use crate::wc::Segment;
+
         // Hard W25 live regression invariants: slab sizes and grace windows stay untouched.
         assert_eq!(SLAB_SIZE, 2 << 20);
         assert_eq!(SLAB_SIZE_HIGH, 2 << 20);
@@ -993,18 +1248,186 @@ mod tests {
         assert!(parse_no_op2(Some("")));
         assert!(!parse_no_op2(Some("0")));
         assert!(!parse_no_op2(Some(" 0 ")));
+        assert_eq!(parse_no_op2_min_bytes(None), 0);
+        assert_eq!(parse_no_op2_min_bytes(Some("256")), 256 << 10);
 
-        // Pure GPU-only Op-2 (`GpuArenaNoCpu` with <=1 view) excluded when ON.
-        assert!(is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 0, true));
-        assert!(is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 1, true));
-        // Dual-mapped Op-0 (e.g. Bink video frames, pages_of.len() >= 2) stays on Port 1.
-        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 2, true));
-        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 4, true));
-        // Rollback (`VICTORY_PORT1_NO_OP2=0`) restores Op-2 onto Port 1.
-        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuArenaNoCpu, 1, false));
-        // Other segments are unaffected.
-        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuCoherent, 1, true));
-        assert!(!is_op2_excluded_with_views(crate::wc::Segment::GpuReadOnly, 1, true));
-        assert!(!is_op2_excluded_with_views(crate::wc::Segment::Unknown, 1, true));
+        // Pure GPU-only Op-2 `LOOSE` window (`window == true`) excluded when ON.
+        assert!(is_op2_excluded_with_policy(Segment::GpuArenaNoCpu, 64 << 10, true, false, 0, [], true));
+        assert!(is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            64 << 10,
+            true,
+            false,
+            0,
+            [(0x5_2a58_0000, Segment::GpuArenaNoCpu)],
+            true,
+        ));
+        // Pool-4 `GPU_ARENA` + `CPU_ARENA` (`0x1..0x4` `CpuOnly`, 99.9% of streamed `LOOSE` windows):
+        // excluded from Port 1 -> routes to `CardCpu::Direct` VRAM (with `watch::protect_aliases`).
+        assert!(is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            512 << 10,
+            true,
+            false,
+            0,
+            [
+                (0x1_2a58_0000, Segment::CpuOnly),
+                (0x5_2a58_0000, Segment::GpuArenaNoCpu),
+            ],
+            true,
+        ));
+        // Named title `BUFFERS` (`window == false`, e.g. UAV-written `0x725800000` 4.7 MiB):
+        // MUST stay on Port 1 so they never trigger 73+ GPU compare passes/f or `card_steps` settles.
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            4_745_040,
+            false,
+            false,
+            0,
+            [
+                (0x1_2a58_0000, Segment::CpuOnly),
+                (0x7_2580_0000, Segment::GpuArenaNoCpu),
+            ],
+            true,
+        ));
+        // Dynamically CPU-hot `LOOSE` window (`is_hot == true`): promoted back to Port 1.
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            512 << 10,
+            true,
+            true,
+            0,
+            [
+                (0x1_2a58_0000, Segment::CpuOnly),
+                (0x5_2a58_0000, Segment::GpuArenaNoCpu),
+            ],
+            true,
+        ));
+        // Optional min-size threshold (`VICTORY_PORT1_NO_OP2_MIN_KB`) honored.
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            64 << 10,
+            true,
+            false,
+            256 << 10,
+            [(0x5_2a58_0000, Segment::GpuArenaNoCpu)],
+            true,
+        ));
+        // Aliased into `<4 GiB` or a GPU-writable CPU-visible segment (`GpuCoherent`/`GpuReadOnly`/
+        // `GpuUncachedMailbox`/`Unknown`): stays on Port 1.
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            512 << 10,
+            true,
+            false,
+            0,
+            [
+                (0x0_34e1_0000, Segment::GpuCoherent),
+                (0x5_2a58_0000, Segment::GpuArenaNoCpu),
+            ],
+            true,
+        ));
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            512 << 10,
+            true,
+            false,
+            0,
+            [
+                (0x9_1000_0000, Segment::GpuCoherent),
+                (0x5_2a58_0000, Segment::GpuArenaNoCpu),
+            ],
+            true,
+        ));
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            512 << 10,
+            true,
+            false,
+            0,
+            [
+                (0x9_9870_0000, Segment::GpuUncachedMailbox),
+                (0x5_2a58_0000, Segment::GpuArenaNoCpu),
+            ],
+            true,
+        ));
+        // Rollback (`VICTORY_PORT1_NO_OP2=0`) restores Pool-4 onto Port 1.
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuArenaNoCpu,
+            512 << 10,
+            true,
+            false,
+            0,
+            [(0x1_2a58_0000, Segment::CpuOnly), (0x5_2a58_0000, Segment::GpuArenaNoCpu)],
+            false,
+        ));
+        // Non-`GpuArenaNoCpu` segments are unaffected.
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuCoherent,
+            512 << 10,
+            true,
+            false,
+            0,
+            [(0x9_0000_0000, Segment::GpuCoherent)],
+            true,
+        ));
+        assert!(!is_op2_excluded_with_policy(
+            Segment::GpuReadOnly,
+            512 << 10,
+            true,
+            false,
+            0,
+            [(0x0_00b1_0000, Segment::GpuReadOnly)],
+            true,
+        ));
+        assert!(!is_op2_excluded_with_policy(
+            Segment::Unknown,
+            512 << 10,
+            true,
+            false,
+            0,
+            [(0x5_0000_0000, Segment::Unknown)],
+            true,
+        ));
+    }
+
+    #[test]
+    fn port1_hot_slab_promotion_is_strictly_bounded() {
+        let mut set = HashSet::new();
+        assert!(insert_hot_slabs_bounded(&mut set, 0x5_0010_0000, 512 << 10, 2));
+        assert_eq!(set.len(), 1);
+        // Re-inserting same slab succeeds without consuming extra cap.
+        assert!(insert_hot_slabs_bounded(&mut set, 0x5_0018_0000, 64 << 10, 2));
+        assert_eq!(set.len(), 1);
+        // Second distinct 2 MiB slab fits inside cap=2.
+        assert!(insert_hot_slabs_bounded(&mut set, 0x5_0020_0000, 64 << 10, 2));
+        assert_eq!(set.len(), 2);
+        // Third distinct slab is refused without mutating the set.
+        assert!(!insert_hot_slabs_bounded(&mut set, 0x5_0040_0000, 64 << 10, 2));
+        assert_eq!(set.len(), 2);
+        // Cross-slab span that would exceed cap is rejected atomically.
+        let mut set2 = HashSet::new();
+        assert!(!insert_hot_slabs_bounded(&mut set2, 0x5_001f_0000, 128 << 10, 1));
+        assert!(set2.is_empty());
+    }
+
+    #[test]
+    fn port1_segment_and_views_census_formatting() {
+        assert_eq!(pages_views_bucket(0), 0);
+        assert_eq!(pages_views_bucket(1), 1);
+        assert_eq!(pages_views_bucket(2), 2);
+        assert_eq!(pages_views_bucket(7), 2);
+
+        let mut seg_r = [0u64; SEGMENTS];
+        let mut seg_b = [0u64; SEGMENTS];
+        seg_r[segment_index(crate::wc::Segment::GpuReadOnly)] = 1;
+        seg_b[segment_index(crate::wc::Segment::GpuReadOnly)] = 185 << 20;
+        seg_r[segment_index(crate::wc::Segment::GpuArenaNoCpu)] = 2;
+        seg_b[segment_index(crate::wc::Segment::GpuArenaNoCpu)] = 4 << 20;
+        let line = format_port1_census(&seg_r, &seg_b, &[0, 1, 2], &[0, 185 << 20, 4 << 20], &[0, 6, 5192], 12);
+        assert_eq!(
+            line,
+            "live_by_seg=[ro:1/185MB, gpu_arena:2/4MB], live_views=[0:0/0MB, 1:1/185MB, 2+:2/4MB], op2_excl_views=[0:0, 1:6, 2+:5192], op2_hot_slabs=12/96"
+        );
     }
 }
