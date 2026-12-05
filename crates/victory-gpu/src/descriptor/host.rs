@@ -14264,6 +14264,7 @@ impl ListViews {
             e.cbv_shadow = None;
             e.read_target = ReadTarget::None;
             self.free_entries.push(idx);
+            bump_list_views_local_gen();
         }
     }
 

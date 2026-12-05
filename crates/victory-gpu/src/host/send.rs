@@ -321,7 +321,7 @@ pub(super) fn trim() {
     } else if critical {
         0
     } else {
-        (128 << 20).min(kept())
+        kept()
     };
     let stale_floor = if on_card() { 64 << 20 } else { 48 << 20 };
     let dropped = {

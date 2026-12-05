@@ -588,6 +588,7 @@ impl Host {
     /// next [`flush_mapped`] makes all queued objects resident in one batched
     /// `MakeResident` call and waits for their GPU page-table mappings before
     /// `ExecuteCommandLists`.
+    #[allow(dead_code)]
     pub(crate) fn queue_resident(&self, obj: ID3D12Pageable) {
         if !wait_resident() {
             return;
@@ -637,6 +638,11 @@ pub(crate) fn flush_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         record_resident_stats(us);
         if let Err(e) = made {
             tracing::warn!(count = batch.len(), error = %e, "batched MakeResident failed");
+            {
+                let mut pending = PENDING_RESIDENT.lock().unwrap_or_else(|e| e.into_inner());
+                pending.0.extend(batch);
+                RESIDENT_PENDING.store(true, Ordering::Release);
+            }
             if need_mapped {
                 MAPPED_PENDING.store(true, Ordering::Release);
             }

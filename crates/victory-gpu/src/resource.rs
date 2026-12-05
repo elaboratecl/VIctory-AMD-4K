@@ -553,8 +553,10 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    if let Ok(pageable) = windows::core::Interface::cast::<ID3D12Pageable>(&texture) {
-        host.queue_resident(pageable);
+    if let Err(e) =
+        crate::host::resident(&host.device, &texture).and_then(|()| crate::host::mapped(&host.device))
+    {
+        tracing::warn!(error = %e, desc = ?d, "depth twin not resident");
     }
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
@@ -616,8 +618,10 @@ fn twin_texture(
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
-            if let Ok(pageable) = windows::core::Interface::cast::<ID3D12Pageable>(&texture) {
-                host.queue_resident(pageable);
+            if let Err(e) = crate::host::resident(&host.device, &texture)
+                .and_then(|()| crate::host::mapped(&host.device))
+            {
+                tracing::warn!(error = %e, desc = ?d, "depth plane twin not resident");
             }
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
@@ -1623,6 +1627,7 @@ pub(crate) fn want_level(this: This, first: u32) {
             r.host.pool2_state.store(POOL2_STATE_UNKNOWN, Relaxed);
         }
         RESOURCE_EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        crate::descriptor::host::bump_texture_view_epoch();
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -5014,11 +5019,10 @@ fn host_texture_as(
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
+        && let Err(e) =
+            crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
-        if let Ok(pageable) = windows::core::Interface::cast::<ID3D12Pageable>(t) {
-            host.queue_resident(pageable);
-        }
-        crate::host::mark_mapped_pending();
+        tracing::warn!(error = %e, desc = ?d, "host texture not resident");
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
@@ -5232,6 +5236,7 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             textures().remove(&address);
             if self.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::descriptor::host::bump_texture_view_epoch();
                 let mut by_addr = PLACED_BY_ADDR.lock().unwrap_or_else(|e| e.into_inner());
                 let key = self.data() as u64;
                 if let Some(list) = by_addr.get_mut(&key) {
