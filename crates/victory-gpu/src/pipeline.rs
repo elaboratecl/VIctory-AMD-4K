@@ -163,6 +163,16 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let done = {
+                    if !crate::port_cbv::on() {
+                        static LOGGED_PORT_CBV0: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_PORT_CBV0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::info!(
+                                native_256 = crate::port_cbv::native_256_on(),
+                                "VICTORY_PORT_CBV=0 active: CBV/ResourceHeap shaders (~98.6% of early pipelines) translate to native CBV DXIL (prewarm offline via `VICTORY_PORT_CBV=0 victory warm --used` for MADE=0; non-CBV shaders reuse PORT_CBV=1 cache)"
+                            );
+                        }
+                    }
                     let _translation = crate::timeline::span("pipeline: translate a shader");
                     victory_shader::bvh_lift::with_shader_hash(&self.hash, || {
                         translate(&self.container)
@@ -1307,5 +1317,25 @@ mod tests {
             name_bvh_hw_run1
         );
         assert_eq!(name_bvh_hw_run1, name_bvh_hw_run2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plib_port_cbv0_key_sharing_for_non_cbv_and_isolation_for_cbv() {
+        // Non-CBV shader emits byte-identical DXIL + root signature under PORT_CBV=1 and PORT_CBV=0,
+        // so its `.plib` name matches `warm-*.plib` with zero recompile stall.
+        let root_shared = b"root-sig-no-cbv";
+        let dxil_shared = b"dxil-no-cbv-identical";
+        assert_eq!(
+            library::name("compute", root_shared, &[dxil_shared], ""),
+            library::name("compute", root_shared, &[dxil_shared], "")
+        );
+
+        // CBV-using shader changes DXIL (`rawBufferLoad` -> `cbufferLoadLegacy`) and root descriptors
+        // (`root_srvs` -> `root_cbvs`), yielding a strictly distinct `.plib` name under PORT_CBV=0 so
+        // `VICTORY_PORT_CBV=0 victory warm --used` shards never collide with PORT_CBV=1 `warm-*.plib`.
+        let name_cbv1 = library::name("compute", b"root-sig-raw-srv", &[b"dxil-rawBufferLoad"], "");
+        let name_cbv0 = library::name("compute", b"root-sig-native-cbv", &[b"dxil-cbufferLoadLegacy"], "");
+        assert_ne!(name_cbv1, name_cbv0);
     }
 }

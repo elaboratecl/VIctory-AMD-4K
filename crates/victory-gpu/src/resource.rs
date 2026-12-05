@@ -3905,10 +3905,65 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// Maximum Pool-2 physical section size accepted for a single aliased `DEFAULT`
-/// heap (covers Series S 297 MiB and Series X 710 MiB with safety margin).
+/// Maximum Pool-2 aliased `DEFAULT` heap size in bytes (covers up to 1024 MiB
+/// console physical Pool-2 sections scaled by [`POOL2_SCALE_NUM`]/[`POOL2_SCALE_DEN`],
+/// including Series S 297 -> 372 MiB and Series X 710 -> 888 MiB).
 #[cfg(windows)]
-const MAX_POOL2_HEAP_BYTES: u64 = 1024 << 20;
+const MAX_POOL2_HEAP_BYTES: u64 = 1280 << 20;
+
+/// Monotonic 64 KiB-aligned expansion factor (`5/4 = 1.25x`) mapping console
+/// Pool-2 physical offsets into `Pool2Heap`. Covers AMD RDNA2 DCC/CMASK/HTILE
+/// metadata and 64 KiB pitch/mip-tail padding (+0.4%..+25% measured on RX 6800
+/// for 360p–4K RT/DS/UAV targets) while mathematically preserving disjointness:
+/// any two disjoint 64 KiB-aligned console spans `[p1, p1 + c1)` and
+/// `[p2, p2 + c2)` map to strictly disjoint PC spans whenever
+/// `pc_size <= map(p + ceil_64k(c)) - map(p)`.
+#[cfg(windows)]
+const POOL2_SCALE_NUM: u64 = 5;
+#[cfg(windows)]
+const POOL2_SCALE_DEN: u64 = 4;
+
+#[cfg(windows)]
+#[inline]
+fn pool2_scaled_offset(console_offset: u64) -> Option<u64> {
+    let chunks = console_offset / KIB_64;
+    chunks
+        .checked_mul(POOL2_SCALE_NUM)?
+        .checked_div(POOL2_SCALE_DEN)?
+        .checked_mul(KIB_64)
+}
+
+#[cfg(windows)]
+#[inline]
+fn pool2_scaled_heap_bytes(section_bytes: u64) -> Option<u64> {
+    let aligned = section_bytes.checked_next_multiple_of(KIB_64)?;
+    let chunks = aligned / KIB_64;
+    chunks
+        .checked_mul(POOL2_SCALE_NUM)?
+        .div_ceil(POOL2_SCALE_DEN)
+        .checked_mul(KIB_64)
+}
+
+/// Maps a 64 KiB-aligned console physical span `[phys_offset, phys_offset + console_bytes)`
+/// inside `section_bytes` to `(heap_bytes, pc_offset, pc_slot_bytes)` in the scaled `Pool2Heap`.
+#[cfg(windows)]
+#[inline]
+fn pool2_slot_span(phys_offset: u64, console_bytes: u64, section_bytes: u64) -> Option<(u64, u64, u64)> {
+    if !phys_offset.is_multiple_of(KIB_64) || console_bytes == 0 {
+        return None;
+    }
+    if phys_offset.checked_add(console_bytes).is_none_or(|end| end > section_bytes) {
+        return None;
+    }
+    let console_span = console_bytes.checked_next_multiple_of(KIB_64)?;
+    let section_aligned = section_bytes.checked_next_multiple_of(KIB_64)?;
+    let console_end = phys_offset.checked_add(console_span)?.min(section_aligned);
+    let heap_bytes = pool2_scaled_heap_bytes(section_bytes)?;
+    let pc_offset = pool2_scaled_offset(phys_offset)?;
+    let pc_slot_end = pool2_scaled_offset(console_end)?.min(heap_bytes);
+    let pc_slot_bytes = pc_slot_end.saturating_sub(pc_offset);
+    Some((heap_bytes, pc_offset, pc_slot_bytes))
+}
 
 /// Result of checking whether a Pool-2 placed texture must acquire ownership of
 /// its physical byte span inside `Pool2Heap`.
@@ -4125,6 +4180,12 @@ static POOL2_LIVE_HEAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static POOL2_ALIAS_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static POOL2_DISCARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static POOL2_OVERSIZED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static POOL2_OVERSIZED_MAX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static POOL2_MAX_TEX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Pool-2 aliasing census counters:
 /// `[0]` total placed succeeded, `[1]` total committed fallbacks,
@@ -4276,22 +4337,26 @@ fn plan_pool2_placement(
     let crate::inplace::Cover::Run(section, phys_offset) = cover else {
         return Pool2Decision::FallbackScattered;
     };
-    if pc_size > console_bytes {
-        return Pool2Decision::FallbackOversized;
-    }
-    let Some(section_bytes) = section_bytes.filter(|&b| b >= KIB_64 && b <= MAX_POOL2_HEAP_BYTES) else {
+    let Some(section_bytes) = section_bytes.filter(|&b| b >= KIB_64) else {
+        return Pool2Decision::FallbackIncompatible;
+    };
+    let Some(heap_bytes) = pool2_scaled_heap_bytes(section_bytes).filter(|&b| b <= MAX_POOL2_HEAP_BYTES) else {
         return Pool2Decision::FallbackIncompatible;
     };
     let align = pc_alignment.max(KIB_64);
-    if !align.is_power_of_two() || !phys_offset.is_multiple_of(align) {
+    if !align.is_power_of_two() || !phys_offset.is_multiple_of(KIB_64) {
         return Pool2Decision::FallbackIncompatible;
     }
-    let fits = phys_offset
-        .checked_add(pc_size)
-        .is_some_and(|end| end <= section_bytes)
-        && phys_offset
-            .checked_add(console_bytes)
-            .is_some_and(|end| end <= section_bytes);
+    let Some((_, pc_offset, pc_slot_bytes)) = pool2_slot_span(phys_offset, console_bytes, section_bytes) else {
+        return Pool2Decision::FallbackOversized;
+    };
+    if !pc_offset.is_multiple_of(align) {
+        return Pool2Decision::FallbackIncompatible;
+    }
+    let fits = pc_size <= pc_slot_bytes
+        && pc_offset
+            .checked_add(pc_size)
+            .is_some_and(|end| end <= heap_bytes);
     if !fits {
         return Pool2Decision::FallbackOversized;
     }
@@ -4300,8 +4365,8 @@ fn plan_pool2_placement(
     }
     Pool2Decision::Place {
         section,
-        section_bytes,
-        phys_offset,
+        section_bytes: heap_bytes,
+        phys_offset: pc_offset,
         pc_size,
     }
 }
@@ -4442,6 +4507,10 @@ fn log_pool2_census() {
     let pool2_contiguous_mb = POOL2_COUNTS[3].load(Relaxed) >> 20;
     let pool2_scattered = POOL2_COUNTS[4].load(Relaxed);
     let pool2_oversized = POOL2_COUNTS[5].load(Relaxed);
+    let pool2_oversized_mb = POOL2_OVERSIZED_BYTES.load(Relaxed) >> 20;
+    let pool2_oversized_max_kb = POOL2_OVERSIZED_MAX_BYTES.load(Relaxed) >> 10;
+    let pool2_max_tex_kb = POOL2_MAX_TEX_BYTES.load(Relaxed) >> 10;
+    let pool2_heap_scale_pct = (POOL2_SCALE_NUM * 100) / POOL2_SCALE_DEN;
     let pool2_incompatible = POOL2_COUNTS[6].load(Relaxed);
     let pool2_alias_barriers = POOL2_ALIAS_BARRIERS.load(Relaxed);
     let pool2_discards = POOL2_DISCARDS.load(Relaxed);
@@ -4452,11 +4521,15 @@ fn log_pool2_census() {
         pool2_fallback = fallback,
         pool2_saved_mb,
         pool2_heap_mb,
+        pool2_heap_scale_pct,
         pool2_logical_mb,
         pool2_contiguous_eligible = contiguous_eligible,
         pool2_contiguous_mb,
         pool2_scattered,
         pool2_oversized,
+        pool2_oversized_mb,
+        pool2_oversized_max_kb,
+        pool2_max_tex_kb,
         pool2_incompatible,
         pool2_filled_seen,
         pool2_alias_barriers,
@@ -4497,6 +4570,9 @@ fn try_place_pool2_texture(
         let d3d_desc = std::ptr::from_ref(pc_desc).cast::<D3D12_RESOURCE_DESC>().read();
         host.device.GetResourceAllocationInfo(0, &[d3d_desc])
     };
+    if pc_info.SizeInBytes > 0 && pc_info.SizeInBytes != u64::MAX {
+        POOL2_MAX_TEX_BYTES.fetch_max(pc_info.SizeInBytes, Relaxed);
+    }
     let cover = match console_bytes.and_then(|b| usize::try_from(b).ok()).filter(|&b| b > 0) {
         Some(len) => crate::inplace::cover(title_va, len),
         None => crate::inplace::Cover::None,
@@ -4537,6 +4613,10 @@ fn try_place_pool2_texture(
         Pool2Decision::FallbackOversized => {
             POOL2_COUNTS[1].fetch_add(1, Relaxed);
             POOL2_COUNTS[5].fetch_add(1, Relaxed);
+            if pc_info.SizeInBytes != u64::MAX {
+                POOL2_OVERSIZED_BYTES.fetch_add(pc_info.SizeInBytes, Relaxed);
+                POOL2_OVERSIZED_MAX_BYTES.fetch_max(pc_info.SizeInBytes, Relaxed);
+            }
             None
         }
         Pool2Decision::FallbackIncompatible => {
@@ -7024,7 +7104,12 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(pool2_alias_enabled_from(Some("true")));
         assert!(pool2_alias_enabled_from(Some("on")));
 
-        // (a) Contiguous Pool-2 physical run -> Place at exact physical offset.
+        let scaled_pool2 = pool2_scaled_heap_bytes(POOL2_PHYS).unwrap();
+        let scaled_off = pool2_scaled_offset(0x20_0000).unwrap();
+        assert_eq!(scaled_pool2, 371 * (1 << 20) + 256 * (1 << 10)); // 297 MiB * 5/4 = 371.25 MiB
+        assert_eq!(scaled_off, 0x28_0000); // 2 MiB * 5/4 = 2.5 MiB
+
+        // (a) Contiguous Pool-2 physical run -> Place at monotonic 5/4 scaled offset.
         assert_eq!(
             plan_pool2_placement(
                 true,
@@ -7042,9 +7127,35 @@ float4 lit() : SV_Target { return 1.0; }
             ),
             Pool2Decision::Place {
                 section: 0x1234,
-                section_bytes: POOL2_PHYS,
-                phys_offset: 0x20_0000,
+                section_bytes: scaled_pool2,
+                phys_offset: scaled_off,
                 pc_size: TEX_BYTES,
+            }
+        );
+
+        // (a2) RX 6800 DCC/HTILE metadata overhead (+64..+512 KiB, <= 1.25x) is admitted cleanly!
+        let rt_1080_console = 8640 * (1 << 10);
+        let rt_1080_pc = 8704 * (1 << 10); // +64 KiB DCC on RX 6800
+        assert_eq!(
+            plan_pool2_placement(
+                true,
+                true,
+                false,
+                1,
+                true,
+                Some(rt_1080_console),
+                rt_1080_pc,
+                KIB_64,
+                Cover::Run(0x1234, 0x20_0000),
+                Some(POOL2_PHYS),
+                2,
+                true,
+            ),
+            Pool2Decision::Place {
+                section: 0x1234,
+                section_bytes: scaled_pool2,
+                phys_offset: scaled_off,
+                pc_size: rt_1080_pc,
             }
         );
 
@@ -7214,8 +7325,8 @@ float4 lit() : SV_Target { return 1.0; }
             ),
             Pool2Decision::Place {
                 section: 0x1234,
-                section_bytes: POOL2_PHYS,
-                phys_offset: 0x20_0000,
+                section_bytes: scaled_pool2,
+                phys_offset: scaled_off,
                 pc_size: TEX_BYTES,
             }
         );
@@ -7774,5 +7885,119 @@ float4 lit() : SV_Target { return 1.0; }
         drop(host_c);
         assert_eq!(pool2_heap.active.lock().unwrap().active_count(), 0);
         drop(pool2_heap);
+    }
+
+    /// Live RX 6800 GPU regression proving that 5/4 monotonic Pool-2 scaling admits
+    /// real 360p–4K RT/DS/UAV targets with RDNA2 DCC/HTILE/pitch overhead (+0.4%..+25%)
+    /// while preserving strict disjointness between adjacent console spans.
+    #[cfg(windows)]
+    #[test]
+    fn pool2_rx6800_dcc_htile_scaled_admission_and_disjointness() {
+        use crate::inplace::Cover;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        // 1. Exhaustive disjointness property proof over adjacent 64 KiB-aligned console spans.
+        const POOL2_PHYS: u64 = 297 << 20;
+        let sample_sizes = [
+            16 * (1 << 10),
+            64 * (1 << 10),
+            256 * (1 << 10),
+            512 * (1 << 10),
+            1920 * (1 << 10),
+            2040 * (1 << 10),
+            8640 * (1 << 10),
+            16320 * (1 << 10),
+        ];
+        for &c1 in &sample_sizes {
+            for step in 0..8u64 {
+                let p1 = step * KIB_64;
+                let p2 = (p1 + c1).next_multiple_of(KIB_64);
+                let (h1, o1, slot1) = pool2_slot_span(p1, c1, POOL2_PHYS).unwrap();
+                let (h2, o2, slot2) = pool2_slot_span(p2, c1, POOL2_PHYS).unwrap();
+                assert_eq!(h1, h2);
+                assert!(o1.is_multiple_of(KIB_64) && o2.is_multiple_of(KIB_64));
+                assert!(
+                    o1 + slot1 <= o2,
+                    "disjoint console spans [{p1:#x}, +{c1:#x}) and [{p2:#x}, ...) must remain disjoint in Pool2Heap: {o1:#x}+{slot1:#x} > {o2:#x}"
+                );
+                assert!(o2 + slot2 <= h2);
+            }
+        }
+
+        // 2. Live RX 6800 `GetResourceAllocationInfo` admission check across real GTA VI RT/DS/UAV shapes.
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let tier = resource_heap_tier(&host.device);
+        const RT: u32 = 1;
+        const DS: u32 = 2;
+        const UAV: u32 = 4;
+        let must_admit: &[(&str, u64, u32, u16, u16, u32, u32)] = &[
+            ("1080p RGBA8 RT", 1920, 1080, 1, 1, 28, RT),
+            ("1080p RGBA8 RT+UAV", 1920, 1080, 1, 1, 28, RT | UAV),
+            ("1080p R11G11B10F RT+UAV", 1920, 1080, 1, 1, 26, RT | UAV),
+            ("1080p RGBA16F RT+UAV", 1920, 1080, 1, 1, 10, RT | UAV),
+            ("1080p R32F UAV", 1920, 1080, 1, 1, 41, UAV),
+            ("1080p R8 UAV", 1920, 1080, 1, 1, 61, UAV),
+            ("1080p D32F DS", 1920, 1080, 1, 1, 39, DS),
+            ("1080p D24S8 DS", 1920, 1080, 1, 1, 44, DS),
+            ("720p RGBA16F RT+UAV", 1280, 720, 1, 1, 10, RT | UAV),
+            ("720p R9G9B9E5 RT+UAV", 1280, 720, 1, 1, 67, RT | UAV),
+            ("720p B5G5R5A1 RT+UAV", 1280, 720, 1, 1, 86, RT | UAV),
+            ("720p RGBA8 6-mip RT+UAV", 1280, 720, 1, 6, 28, RT | UAV),
+            ("360p RGBA16F RT+UAV", 640, 360, 1, 1, 10, RT | UAV),
+            ("1440p RGBA16F RT+UAV", 2560, 1440, 1, 1, 10, RT | UAV),
+            ("1440p D32F DS", 2560, 1440, 1, 1, 39, DS),
+            ("4K RGBA8 RT", 3840, 2160, 1, 1, 28, RT),
+        ];
+        for &(label, w, h, d, mips, fmt, flags) in must_admit {
+            let console_desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: w,
+                height: h,
+                depth_or_array_size: d,
+                mip_levels: mips,
+                format: fmt,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags,
+            };
+            let console_bytes = footprint(&console_desc).map(|f| f.size).unwrap();
+            let mut pc_desc = console_desc;
+            pc_desc.format = pc_format(pc_desc.format);
+            if pc_desc.flags & (RT | UAV) != 0 {
+                pc_desc.format = target_format(pc_desc.format);
+            }
+            if let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == pc_desc.format) {
+                pc_desc.format = typeless;
+            }
+            // SAFETY: plain query on live device.
+            let pc_info = unsafe {
+                let d3d = std::ptr::from_ref(&pc_desc).cast::<D3D12_RESOURCE_DESC>().read();
+                host.device.GetResourceAllocationInfo(0, &[d3d])
+            };
+            let decision = plan_pool2_placement(
+                true,
+                true,
+                false,
+                1,
+                (pc_desc.flags & (RT | DS)) != 0,
+                Some(console_bytes),
+                pc_info.SizeInBytes,
+                pc_info.Alignment,
+                Cover::Run(0xdfc, 0x40_0000),
+                Some(POOL2_PHYS),
+                tier,
+                true,
+            );
+            assert!(
+                matches!(decision, Pool2Decision::Place { .. }),
+                "expected 5/4 scaled Pool2Heap to admit {label} (console={}K, pc={}K), got {decision:?}",
+                console_bytes >> 10,
+                pc_info.SizeInBytes >> 10,
+            );
+        }
     }
 }

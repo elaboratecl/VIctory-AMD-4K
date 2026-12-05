@@ -3488,11 +3488,15 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
-        let mut stage_unions = [StageTableUnion::default(); 8];
+        let mut stage_unions = [const { std::mem::MaybeUninit::<StageTableUnion>::uninit() }; 8];
         let union_len = if table_cache_on() && p.stages.len() >= 2 {
             self.compute_stage_unions(p, compute, &mut stage_unions)
         } else {
             0
+        };
+        // SAFETY: `compute_stage_unions` initialized `stage_unions[..union_len]`.
+        let active_unions: &mut [StageTableUnion] = unsafe {
+            std::slice::from_raw_parts_mut(stage_unions.as_mut_ptr().cast(), union_len)
         };
         let mut stage_tables = FlatTables::new();
         let mut stage_ends = [0usize; 8];
@@ -3509,7 +3513,7 @@ impl State {
                 &stage.shader,
                 &t.tables,
                 compute,
-                &mut stage_unions[..union_len],
+                active_unions,
                 &mut stage_tables,
             ) {
                 STORES.set(true);
@@ -3642,11 +3646,11 @@ impl State {
                 let mut room = [const { std::mem::MaybeUninit::<u32>::uninit() }; 64];
                 let mut more = Vec::new();
                 let values: &mut [u32] = if (dwords as usize) <= room.len() {
-                    for slot_val in &mut room[..dwords as usize] {
-                        slot_val.write(0);
+                    // SAFETY: `0..dwords` lies inside `room` and is zero-initialized before slice creation.
+                    unsafe {
+                        std::ptr::write_bytes(room.as_mut_ptr(), 0, dwords as usize);
+                        std::slice::from_raw_parts_mut(room.as_mut_ptr().cast(), dwords as usize)
                     }
-                    // SAFETY: indices `0..dwords` were initialized above.
-                    unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast(), dwords as usize) }
                 } else {
                     more.resize(dwords as usize, 0);
                     &mut more
@@ -5858,7 +5862,7 @@ impl State {
         &self,
         p: &HostPipeline,
         compute: bool,
-        out: &mut [StageTableUnion; 8],
+        out: &mut [std::mem::MaybeUninit<StageTableUnion>; 8],
     ) -> usize {
         let roots = self.roots_ref(compute);
         if p.stages.len() == 2 {
@@ -5940,7 +5944,16 @@ impl State {
                 };
                 let read_mask = if eligible { group.read_mask } else { 0 };
                 let heap_ptr = std::ptr::from_ref(heap) as usize;
-                merge_stage_table_union(out, &mut len, heap_ptr, table, n, active_mask, read_mask, eligible);
+                merge_stage_table_union_uninit(
+                    out,
+                    &mut len,
+                    heap_ptr,
+                    table,
+                    n,
+                    active_mask,
+                    read_mask,
+                    eligible,
+                );
             }
         }
         len
@@ -6239,26 +6252,26 @@ impl State {
                                 unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
                             }
                         };
-                        let cur_list_epoch = list.epoch();
+                        let cur_write_epoch = list.write_epoch();
                         let cur_wgen = GPU_WRITE_GEN.get();
                         let mut cbv_ok = true;
                         if known.uses_primary_in_place
                             || known.in_place_cbv_mask != 0
                             || known.shadow_cbv_mask != 0
                         {
-                            let list_cut = known.cbv_epoch != cur_list_epoch;
+                            let write_cut = known.cbv_epoch != cur_write_epoch;
                             let wgen_changed =
                                 known.shadow_cbv_mask != 0 && known.shadow_cbv_wgen != cur_wgen;
-                            if list_cut || wgen_changed {
+                            if write_cut || wgen_changed {
                                 let cbv_refresh_epoch = &mut self.cbv_refresh_epoch;
                                 let cbv_pages = &mut self.cbv_pages;
                                 cbv_ok = crate::descriptor::host::sync_cached_table_cbvs(
                                     list,
                                     recording,
-                                    cur_list_epoch,
-                                    list.write_epoch(),
+                                    cur_write_epoch,
+                                    crate::shadow::buffers_removed() as u32,
                                     cur_wgen,
-                                    list_cut,
+                                    write_cut,
                                     known.uses_primary_in_place,
                                     known.primary_cbv_slot,
                                     known.in_place_cbv_mask,
@@ -6276,7 +6289,7 @@ impl State {
                                     },
                                 );
                                 if cbv_ok {
-                                    known.cbv_epoch = cur_list_epoch;
+                                    known.cbv_epoch = cur_write_epoch;
                                     known.shadow_cbv_wgen = GPU_WRITE_GEN.get();
                                 }
                             }
@@ -6615,7 +6628,7 @@ impl State {
                         clear_shared_hit_mirror();
                     }
                     if let Some((entry, slab)) = tls_hit {
-                        let cur_list_epoch = list.epoch();
+                        let cur_write_epoch = list.write_epoch();
                         let cur_wgen = GPU_WRITE_GEN.get();
                         let cbv_ok = if entry.uses_primary_in_place
                             || entry.in_place_cbv_mask != 0
@@ -6626,10 +6639,10 @@ impl State {
                             crate::descriptor::host::sync_cached_table_cbvs(
                                 list,
                                 recording,
-                                cur_list_epoch,
-                                list.write_epoch(),
+                                cur_write_epoch,
+                                cur_sg as u32,
                                 cur_wgen,
-                                true,
+                                false,
                                 entry.uses_primary_in_place,
                                 entry.primary_cbv_slot,
                                 entry.in_place_cbv_mask,
@@ -6747,7 +6760,7 @@ impl State {
                                     in_place_cbv_mask: entry.in_place_cbv_mask,
                                     shadow_cbv_mask: entry.shadow_cbv_mask,
                                     tex_mask: entry.tex_mask,
-                                    cbv_epoch: cur_list_epoch,
+                                    cbv_epoch: cur_write_epoch,
                                     shadow_cbv_wgen: GPU_WRITE_GEN.get(),
                                     ready_len: initial_ready_len,
                                     ready_overflow_head: u32::MAX,
@@ -6828,7 +6841,7 @@ impl State {
                             in_place_cbv_mask: 0,
                             shadow_cbv_mask: 0,
                             tex_mask: shared.tex_mask,
-                            cbv_epoch: list.epoch(),
+                            cbv_epoch: list.write_epoch(),
                             shadow_cbv_wgen: GPU_WRITE_GEN.get(),
                             ready_len: 0,
                             ready_overflow_head: u32::MAX,
@@ -7489,10 +7502,28 @@ impl State {
                     while m != 0 {
                         let k = m.trailing_zeros();
                         m &= m - 1;
+                        if m != 0
+                            && has_amd_direct
+                            && let Some(session) = lv.as_deref()
+                        {
+                            let next_k = m.trailing_zeros() as usize;
+                            if next_k < cached_len {
+                                // SAFETY: `next_k` bit is set in `sparse_mask` so initialized by `hash_table_records_masked*`.
+                                session.prefetch_slot_words(unsafe { cached_words[next_k].assume_init() });
+                            }
+                        }
                         run_slot(lv.as_deref_mut(), copy_batch, k);
                     }
                 } else {
                     for k in 0..n {
+                        let next_k = (k as usize) + 1;
+                        if next_k < cached_len
+                            && has_amd_direct
+                            && let Some(session) = lv.as_deref()
+                        {
+                            // SAFETY: `0..cached_len` were initialized by `hash_table_records*`.
+                            session.prefetch_slot_words(unsafe { cached_words[next_k].assume_init() });
+                        }
                         run_slot(lv.as_deref_mut(), copy_batch, k);
                     }
                 }
@@ -7579,7 +7610,7 @@ impl State {
                     in_place_cbv_mask,
                     shadow_cbv_mask,
                     tex_mask: share_tex_mask,
-                    cbv_epoch: end_list_epoch_new,
+                    cbv_epoch: list.write_epoch(),
                     shadow_cbv_wgen: GPU_WRITE_GEN.get(),
                     ready_len: initial_ready_len,
                     ready_overflow_head: u32::MAX,
@@ -8770,7 +8801,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// `State::bind` call (avoids `[Option<Few<(u8, u32), 4>>; 4]` + per-stage `Vec`
 /// drop checks).
 struct FlatTables {
-    buf: [(u8, u32); 16],
+    buf: [std::mem::MaybeUninit<(u8, u32)>; 16],
     len: usize,
     overflow: Vec<(u8, u32)>,
 }
@@ -8779,7 +8810,7 @@ impl FlatTables {
     #[inline]
     fn new() -> Self {
         Self {
-            buf: [(0, 0); 16],
+            buf: [const { std::mem::MaybeUninit::uninit() }; 16],
             len: 0,
             overflow: Vec::new(),
         }
@@ -8797,11 +8828,14 @@ impl FlatTables {
     #[inline]
     fn push(&mut self, item: (u8, u32)) {
         if self.overflow.is_empty() && self.len < self.buf.len() {
-            self.buf[self.len] = item;
+            self.buf[self.len].write(item);
             self.len += 1;
         } else {
             if self.overflow.is_empty() {
-                self.overflow.extend_from_slice(&self.buf[..self.len]);
+                // SAFETY: `buf[..self.len]` was initialized via `.write(...)`.
+                let init: &[(u8, u32)] =
+                    unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast(), self.len) };
+                self.overflow.extend_from_slice(init);
             }
             self.overflow.push(item);
         }
@@ -8810,7 +8844,11 @@ impl FlatTables {
     #[inline]
     fn slice(&self, start: usize, end: usize) -> &[(u8, u32)] {
         if self.overflow.is_empty() {
-            &self.buf[start..end]
+            debug_assert!(start <= end && end <= self.len);
+            // SAFETY: `buf[..self.len]` was initialized via `.write(...)`.
+            let init: &[(u8, u32)] =
+                unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast(), self.len) };
+            &init[start..end]
         } else {
             &self.overflow[start..end]
         }
@@ -9196,6 +9234,54 @@ struct StageTableUnion {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+fn merge_stage_table_union_uninit(
+    out: &mut [std::mem::MaybeUninit<StageTableUnion>; 8],
+    len: &mut usize,
+    heap_ptr: usize,
+    table: u64,
+    n: u32,
+    active_mask: u64,
+    read_mask: u64,
+    eligible: bool,
+) {
+    // SAFETY: `out[..*len]` was initialized on prior calls to this helper.
+    let initialized: &mut [StageTableUnion] =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), *len) };
+    for entry in initialized {
+        if entry.table == table && entry.heap_ptr == heap_ptr {
+            entry.n = entry.n.max(n);
+            entry.active_mask |= active_mask;
+            entry.read_mask |= read_mask;
+            entry.stage_count = entry.stage_count.saturating_add(1);
+            entry.eligible &= eligible;
+            return;
+        }
+    }
+    if *len < out.len() {
+        out[*len].write(StageTableUnion {
+            table,
+            heap_ptr,
+            n,
+            active_mask,
+            read_mask,
+            cached_hash: 0,
+            cached_flags: 0,
+            stage_count: 1,
+            eligible,
+            has_cached: false,
+            built_first: 0,
+            built_tex_mask: 0,
+            built_list_epoch: 0,
+            built_wgen: 0,
+            built_valid: false,
+        });
+        *len += 1;
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
 fn merge_stage_table_union(
     out: &mut [StageTableUnion; 8],
     len: &mut usize,
@@ -9238,6 +9324,107 @@ fn merge_stage_table_union(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bytes_eq_avx2(a: *const u8, b: *const u8, byte_len: usize) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+    debug_assert!(byte_len >= 32);
+    if byte_len <= 64 {
+        // Overlapping 32-byte head + tail compare covers 3..=5 descriptor slots in 1 branch.
+        // SAFETY: `byte_len >= 32` so both `[0..32]` and `[byte_len-32..byte_len]` are in bounds.
+        let tail = byte_len - 32;
+        let eq0 = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(a.cast::<__m256i>()),
+                _mm256_loadu_si256(b.cast::<__m256i>()),
+            )
+        };
+        let eq1 = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(a.add(tail).cast::<__m256i>()),
+                _mm256_loadu_si256(b.add(tail).cast::<__m256i>()),
+            )
+        };
+        return _mm256_movemask_epi8(_mm256_and_si256(eq0, eq1)) == -1i32;
+    }
+    let mut off = 0usize;
+    let limit = byte_len - 32;
+    while off < limit {
+        // SAFETY: `off + 32 < byte_len`.
+        let eq = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(a.add(off).cast::<__m256i>()),
+                _mm256_loadu_si256(b.add(off).cast::<__m256i>()),
+            )
+        };
+        if _mm256_movemask_epi8(eq) != -1i32 {
+            return false;
+        }
+        off += 32;
+    }
+    // SAFETY: `limit + 32 == byte_len`.
+    let eq_tail = unsafe {
+        _mm256_cmpeq_epi8(
+            _mm256_loadu_si256(a.add(limit).cast::<__m256i>()),
+            _mm256_loadu_si256(b.add(limit).cast::<__m256i>()),
+        )
+    };
+    _mm256_movemask_epi8(eq_tail) == -1i32
+}
+
+#[inline(always)]
+unsafe fn words_eq_contiguous(a: *const u8, b: *const u8, count: usize) -> bool {
+    let byte_len = count * 12;
+    match count {
+        0 => true,
+        1 => {
+            // SAFETY: 12 bytes valid at `a` and `b`.
+            let d64 = unsafe { a.cast::<u64>().read_unaligned() ^ b.cast::<u64>().read_unaligned() };
+            let d32 = unsafe {
+                a.add(8).cast::<u32>().read_unaligned() ^ b.add(8).cast::<u32>().read_unaligned()
+            };
+            (d64 | u64::from(d32)) == 0
+        }
+        2 => {
+            // SAFETY: 24 bytes valid at `a` and `b`.
+            let d0 = unsafe { a.cast::<u64>().read_unaligned() ^ b.cast::<u64>().read_unaligned() };
+            let d1 = unsafe {
+                a.add(8).cast::<u64>().read_unaligned() ^ b.add(8).cast::<u64>().read_unaligned()
+            };
+            let d2 = unsafe {
+                a.add(16).cast::<u64>().read_unaligned() ^ b.add(16).cast::<u64>().read_unaligned()
+            };
+            (d0 | d1 | d2) == 0
+        }
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2_fast() {
+                // SAFETY: runtime verified AVX2 and `byte_len >= 36 >= 32`.
+                return unsafe { bytes_eq_avx2(a, b, byte_len) };
+            }
+            let mut off = 0usize;
+            while off + 8 <= byte_len {
+                // SAFETY: `off + 8 <= byte_len`.
+                if unsafe {
+                    a.add(off).cast::<u64>().read_unaligned() != b.add(off).cast::<u64>().read_unaligned()
+                } {
+                    return false;
+                }
+                off += 8;
+            }
+            if off < byte_len {
+                // SAFETY: `byte_len` is a multiple of 4 so `off + 4 == byte_len`.
+                return unsafe {
+                    a.add(off).cast::<u32>().read_unaligned() == b.add(off).cast::<u32>().read_unaligned()
+                };
+            }
+            true
+        }
+    }
+}
+
 #[inline]
 fn words_match_slice(
     slice: &[[u32; 3]],
@@ -9249,13 +9436,15 @@ fn words_match_slice(
         if slice.len() != cached_len {
             return false;
         }
-        for (i, w) in slice.iter().enumerate() {
-            // SAFETY: `0..cached_len` were initialized by `hash_table_records`.
-            if unsafe { cached_words[i].assume_init() } != *w {
-                return false;
-            }
+        // SAFETY: `slice` has `cached_len` items and `cached_words[..cached_len]` were
+        // initialized by `hash_table_records*`.
+        unsafe {
+            words_eq_contiguous(
+                slice.as_ptr().cast::<u8>(),
+                cached_words.as_ptr().cast::<u8>(),
+                cached_len,
+            )
         }
-        true
     } else {
         let mut m = sparse_mask;
         let mut idx = 0usize;
@@ -9263,8 +9452,12 @@ fn words_match_slice(
             let k = m.trailing_zeros() as usize;
             m &= m - 1;
             if k < cached_len {
-                // SAFETY: set-bit indices were initialized by `hash_table_records_masked`.
-                if slice.get(idx) != Some(&unsafe { cached_words[k].assume_init() }) {
+                let Some(sw) = slice.get(idx) else {
+                    return false;
+                };
+                // SAFETY: set-bit indices were initialized by `hash_table_records_masked*`.
+                let cw = unsafe { cached_words[k].assume_init() };
+                if ((sw[0] ^ cw[0]) | (sw[1] ^ cw[1]) | (sw[2] ^ cw[2])) != 0 {
                     return false;
                 }
                 idx += 1;
@@ -9286,18 +9479,17 @@ fn push_active_words_into(
 ) -> (u32, u16) {
     let off = arena.len() as u32;
     if sparse_mask == 0 {
-        arena.reserve(cached_len);
-        for slot in &cached_words[..cached_len] {
-            // SAFETY: `0..cached_len` were initialized by `hash_table_records`.
-            arena.push(unsafe { slot.assume_init() });
-        }
+        // SAFETY: `0..cached_len` were initialized by `hash_table_records*`.
+        let init: &[[u32; 3]] =
+            unsafe { std::slice::from_raw_parts(cached_words.as_ptr().cast(), cached_len) };
+        arena.extend_from_slice(init);
     } else {
         let mut m = sparse_mask;
         while m != 0 {
             let k = m.trailing_zeros() as usize;
             m &= m - 1;
             if k < cached_len {
-                // SAFETY: set-bit indices were initialized by `hash_table_records_masked`.
+                // SAFETY: set-bit indices were initialized by `hash_table_records_masked*`.
                 arena.push(unsafe { cached_words[k].assume_init() });
             }
         }
@@ -11169,28 +11361,24 @@ const TBL_FLAG_HAS_CONSTANT: u8 = 1 << 0;
 const TBL_FLAG_HAS_RING_CBV: u8 = 1 << 1;
 const TBL_FLAG_HAS_NON_INLINE: u8 = 1 << 2;
 
-/// Extracts table-level cacheability and view-kind flags from a 12-byte descriptor
-/// record header already in registers (zero extra memory reads).
+/// Extracts table-level cacheability and view-kind flags branchlessly from a
+/// 12-byte descriptor record header already in registers (zero extra memory reads).
 #[inline(always)]
 fn record_word_flags(w: [u32; 3]) -> u8 {
-    if w[0] != crate::descriptor::VIEW_TAG {
-        return 0;
-    }
+    const _: () = assert!(crate::descriptor::CONSTANT != crate::descriptor::PLACED);
+    let is_view = u8::from(w[0] == crate::descriptor::VIEW_TAG);
     let kind = w[2] >> crate::descriptor::KIND_SHIFT;
-    if kind == crate::descriptor::CONSTANT {
-        // In `constant_of`, bits `0..47` hold the address (`w[1]` = bits 0..32,
-        // `w[2] & 0x7FFF` = bits 32..47). Addresses in `< 4 GiB` belong to the
-        // title's 174 MiB per-frame dynamic constant ring.
-        if (w[2] & 0x7FFF) == 0 && w[1] != 0 {
-            TBL_FLAG_HAS_CONSTANT | TBL_FLAG_HAS_RING_CBV
-        } else {
-            TBL_FLAG_HAS_CONSTANT
-        }
-    } else if kind == crate::descriptor::PLACED {
-        0
-    } else {
-        TBL_FLAG_HAS_NON_INLINE
-    }
+    let is_const = u8::from(kind == crate::descriptor::CONSTANT);
+    let is_placed = u8::from(kind == crate::descriptor::PLACED);
+    // In `constant_of`, bits `0..47` hold the address (`w[1]` = bits 0..32,
+    // `w[2] & 0x7FFF` = bits 32..47). Addresses in `< 4 GiB` belong to the
+    // title's 174 MiB per-frame dynamic constant ring.
+    let is_ring = u8::from((w[2] & 0x7FFF) == 0 && w[1] != 0) & is_const;
+    let is_non_inline = 1 ^ is_const ^ is_placed;
+    let raw = (is_const * TBL_FLAG_HAS_CONSTANT)
+        | (is_ring * TBL_FLAG_HAS_RING_CBV)
+        | (is_non_inline * TBL_FLAG_HAS_NON_INLINE);
+    raw & 0u8.wrapping_sub(is_view)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -11532,10 +11720,23 @@ fn has_sse42_fast() -> bool {
     yes
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2_fast() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    let yes = std::arch::is_x86_feature_detected!("avx2");
+    STATE.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+    yes
+}
+
 /// Reads and hashes `n` descriptor records starting at `table` (32B stride),
 /// caching the first `n.min(64)` records into `cached_words` and simultaneously
 /// accumulating `TBL_FLAG_*` cacheability/view-kind flags with zero extra memory
-/// reads. Uses hardware SSE4.2 `crc32` (2 parallel lanes) when available.
+/// reads. Uses 4-lane unrolled hardware SSE4.2 `crc32` (2 records/iter) when available.
 #[inline]
 fn hash_table_records_with_flags(
     table: u64,
@@ -11573,30 +11774,74 @@ unsafe fn hash_table_records_sse42_with_flags(
     use std::arch::x86_64::_mm_crc32_u64;
     let mut h0 = 0x2d35_8dcc_aa6c_78a5u64;
     let mut h1 = 0x8bb8_4b93_962e_acc9u64;
+    let mut h2 = 0x4b33_a62e_d433_d4a3u64;
+    let mut h3 = 0x4d5a_2da5_1de1_aa47u64;
     let mut flags = 0u8;
-    let cached_n = n.min(64);
-    for k in 0..cached_n {
-        let at = table + u64::from(k) * 32;
-        // SAFETY: a descriptor slot in title memory.
-        let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-        cached_words[k as usize].write(w);
-        flags |= record_word_flags(w);
-        let ab = u64::from(w[0]) | (u64::from(w[1]) << 32);
-        h0 = _mm_crc32_u64(h0, ab);
-        h1 = _mm_crc32_u64(h1, u64::from(w[2]) ^ (u64::from(k) << 32));
+    let cached_n = n.min(64) as usize;
+    let base = table as *const u8;
+    let mut k = 0usize;
+    while k + 1 < cached_n {
+        // SAFETY: descriptor slots `k` and `k + 1` in live title table memory.
+        let p0 = unsafe { base.add(k * 32) };
+        let p1 = unsafe { p0.add(32) };
+        let ab0 = unsafe { p0.cast::<u64>().read_unaligned() };
+        let c0 = unsafe { p0.add(8).cast::<u32>().read_unaligned() };
+        let ab1 = unsafe { p1.cast::<u64>().read_unaligned() };
+        let c1 = unsafe { p1.add(8).cast::<u32>().read_unaligned() };
+        let w0 = [ab0 as u32, (ab0 >> 32) as u32, c0];
+        let w1 = [ab1 as u32, (ab1 >> 32) as u32, c1];
+        cached_words[k].write(w0);
+        cached_words[k + 1].write(w1);
+        flags |= record_word_flags(w0) | record_word_flags(w1);
+        h0 = _mm_crc32_u64(h0, ab0);
+        h1 = _mm_crc32_u64(h1, u64::from(c0) ^ ((k as u64) << 32));
+        h2 = _mm_crc32_u64(h2, ab1);
+        h3 = _mm_crc32_u64(h3, u64::from(c1) ^ (((k + 1) as u64) << 32));
+        k += 2;
+    }
+    if k < cached_n {
+        // SAFETY: descriptor slot `k` in live title table memory.
+        let p0 = unsafe { base.add(k * 32) };
+        let ab0 = unsafe { p0.cast::<u64>().read_unaligned() };
+        let c0 = unsafe { p0.add(8).cast::<u32>().read_unaligned() };
+        let w0 = [ab0 as u32, (ab0 >> 32) as u32, c0];
+        cached_words[k].write(w0);
+        flags |= record_word_flags(w0);
+        h0 = _mm_crc32_u64(h0, ab0);
+        h1 = _mm_crc32_u64(h1, u64::from(c0) ^ ((k as u64) << 32));
     }
     if n > 64 {
-        for k in 64..n {
-            let at = table + u64::from(k) * 32;
-            // SAFETY: a descriptor slot in title memory.
-            let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-            flags |= record_word_flags(w);
-            let ab = u64::from(w[0]) | (u64::from(w[1]) << 32);
-            h0 = _mm_crc32_u64(h0, ab);
-            h1 = _mm_crc32_u64(h1, u64::from(w[2]) ^ (u64::from(k) << 32));
+        let mut k = 64usize;
+        let total = n as usize;
+        while k + 1 < total {
+            // SAFETY: descriptor slots `k` and `k + 1` in live title table memory.
+            let p0 = unsafe { base.add(k * 32) };
+            let p1 = unsafe { p0.add(32) };
+            let ab0 = unsafe { p0.cast::<u64>().read_unaligned() };
+            let c0 = unsafe { p0.add(8).cast::<u32>().read_unaligned() };
+            let ab1 = unsafe { p1.cast::<u64>().read_unaligned() };
+            let c1 = unsafe { p1.add(8).cast::<u32>().read_unaligned() };
+            flags |= record_word_flags([ab0 as u32, (ab0 >> 32) as u32, c0])
+                | record_word_flags([ab1 as u32, (ab1 >> 32) as u32, c1]);
+            h0 = _mm_crc32_u64(h0, ab0);
+            h1 = _mm_crc32_u64(h1, u64::from(c0) ^ ((k as u64) << 32));
+            h2 = _mm_crc32_u64(h2, ab1);
+            h3 = _mm_crc32_u64(h3, u64::from(c1) ^ (((k + 1) as u64) << 32));
+            k += 2;
+        }
+        if k < total {
+            // SAFETY: descriptor slot `k` in live title table memory.
+            let p0 = unsafe { base.add(k * 32) };
+            let ab0 = unsafe { p0.cast::<u64>().read_unaligned() };
+            let c0 = unsafe { p0.add(8).cast::<u32>().read_unaligned() };
+            flags |= record_word_flags([ab0 as u32, (ab0 >> 32) as u32, c0]);
+            h0 = _mm_crc32_u64(h0, ab0);
+            h1 = _mm_crc32_u64(h1, u64::from(c0) ^ ((k as u64) << 32));
         }
     }
-    (h0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ h1.rotate_left(32) ^ h1, flags)
+    let lo = h0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ h2.rotate_left(17);
+    let hi = h1.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ h3.rotate_left(31);
+    (lo ^ hi.rotate_left(32) ^ hi, flags)
 }
 
 /// Reads and hashes only the bit-set descriptor slots in `mask` (`0..64`),
@@ -11639,18 +11884,20 @@ unsafe fn hash_table_records_masked_sse42_with_flags(
     let mut h0 = 0x2d35_8dcc_aa6c_78a5u64;
     let mut h1 = 0x8bb8_4b93_962e_acc9u64;
     let mut flags = 0u8;
+    let base = table as *const u8;
     let mut m = mask;
     while m != 0 {
-        let k = m.trailing_zeros();
+        let k = m.trailing_zeros() as usize;
         m &= m - 1;
-        let at = table + u64::from(k) * 32;
-        // SAFETY: a descriptor slot in title memory.
-        let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-        cached_words[k as usize].write(w);
+        // SAFETY: descriptor slot `k` in live title table memory.
+        let p = unsafe { base.add(k * 32) };
+        let ab = unsafe { p.cast::<u64>().read_unaligned() };
+        let c = unsafe { p.add(8).cast::<u32>().read_unaligned() };
+        let w = [ab as u32, (ab >> 32) as u32, c];
+        cached_words[k].write(w);
         flags |= record_word_flags(w);
-        let ab = u64::from(w[0]) | (u64::from(w[1]) << 32);
         h0 = _mm_crc32_u64(h0, ab);
-        h1 = _mm_crc32_u64(h1, u64::from(w[2]) ^ (u64::from(k) << 32));
+        h1 = _mm_crc32_u64(h1, u64::from(c) ^ ((k as u64) << 32));
     }
     (h0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ h1.rotate_left(32) ^ h1, flags)
 }
@@ -13929,5 +14176,116 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    #[test]
+    fn fast_hash_words_match_branchless_flags_and_uninit_bind_containers() {
+        use super::{
+            FlatTables, StageTableUnion, TBL_FLAG_HAS_CONSTANT, TBL_FLAG_HAS_NON_INLINE,
+            TBL_FLAG_HAS_RING_CBV, hash_table_records_masked_with_flags,
+            hash_table_records_with_flags, merge_stage_table_union_uninit, push_active_words_into,
+            record_word_flags, words_match_slice,
+        };
+
+        // 1. Exhaustive branchless `record_word_flags` check.
+        let tag = crate::descriptor::VIEW_TAG;
+        let kshift = crate::descriptor::KIND_SHIFT;
+        let ring_cbv = [tag, 0x1234_0000, (crate::descriptor::CONSTANT << kshift) | (4 << 15)];
+        let zero_cbv = [tag, 0, crate::descriptor::CONSTANT << kshift];
+        let high_cbv = [tag, 0x1234_0000, (crate::descriptor::CONSTANT << kshift) | 0x0001];
+        let placed = [tag, 0xDEAD_BEEF, (crate::descriptor::PLACED << kshift) | 7];
+        let other = [tag, 42, (crate::descriptor::CONSTANT.max(crate::descriptor::PLACED) + 1) << kshift];
+        let nontag = [0u32, 0x1234_0000, crate::descriptor::CONSTANT << kshift];
+        assert_eq!(record_word_flags(ring_cbv), TBL_FLAG_HAS_CONSTANT | TBL_FLAG_HAS_RING_CBV);
+        assert_eq!(record_word_flags(zero_cbv), TBL_FLAG_HAS_CONSTANT);
+        assert_eq!(record_word_flags(high_cbv), TBL_FLAG_HAS_CONSTANT);
+        assert_eq!(record_word_flags(placed), 0);
+        assert_eq!(record_word_flags(other), TBL_FLAG_HAS_NON_INLINE);
+        assert_eq!(record_word_flags(nontag), 0);
+
+        // 2. 4-lane SSE4.2 `hash_table_records_with_flags`, `push_active_words_into`,
+        //    and AVX2/word-at-a-time `words_match_slice` across odd/even sizes (0..=70).
+        let mut table = [[0u32; 8]; 70];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let w = match i % 4 {
+                0 => [tag, (i as u32 + 1) << 8, (crate::descriptor::CONSTANT << kshift) | 1],
+                1 => [tag, (i as u32 + 1) << 4, (crate::descriptor::PLACED << kshift) | 3],
+                2 => [tag, (i as u32 + 1) << 8, crate::descriptor::CONSTANT << kshift],
+                _ => [tag, i as u32, 0],
+            };
+            slot[0] = w[0];
+            slot[1] = w[1];
+            slot[2] = w[2];
+        }
+        let table_va = table.as_ptr() as u64;
+        for &n in &[0u32, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 31, 32, 63, 64, 70] {
+            let mut cached = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
+            let (h1, flags1) = hash_table_records_with_flags(table_va, n, &mut cached);
+            let cached_len = (n as usize).min(64);
+            let mut arena = Vec::new();
+            let (off, len) = push_active_words_into(&mut arena, &cached, cached_len, 0);
+            assert_eq!(off, 0);
+            assert_eq!(usize::from(len), cached_len);
+            assert!(words_match_slice(&arena, &cached, cached_len, 0), "dense match n={n}");
+            if cached_len > 0 {
+                // Single-bit mismatch at first, middle, and last record must return false.
+                for &flip_idx in &[0usize, cached_len / 2, cached_len - 1] {
+                    for word_i in 0..3 {
+                        arena[flip_idx][word_i] ^= 1;
+                        assert!(
+                            !words_match_slice(&arena, &cached, cached_len, 0),
+                            "mismatch n={n} idx={flip_idx} w={word_i}"
+                        );
+                        arena[flip_idx][word_i] ^= 1;
+                    }
+                }
+                // Mutating one record in the source table changes the 4-lane hash.
+                let mut mutated = table;
+                mutated[n as usize - 1][1] ^= 0x8000_0001;
+                let mut cached2 = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
+                let (h2, _) = hash_table_records_with_flags(mutated.as_ptr() as u64, n, &mut cached2);
+                assert_ne!(h1, h2, "single-word flip at tail slot must alter hash for n={n}");
+            }
+            if n >= 4 {
+                assert_eq!(
+                    flags1,
+                    TBL_FLAG_HAS_CONSTANT | TBL_FLAG_HAS_RING_CBV | TBL_FLAG_HAS_NON_INLINE
+                );
+            }
+        }
+
+        // 3. Sparse masked hash + match roundtrip.
+        let mask = 0b1010_0101u64;
+        let mut cached_s = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
+        let (hs1, _) = hash_table_records_masked_with_flags(table_va, mask, &mut cached_s);
+        let mut s_arena = Vec::new();
+        let (_, slen) = push_active_words_into(&mut s_arena, &cached_s, 8, mask);
+        assert_eq!(slen, 4);
+        assert!(words_match_slice(&s_arena, &cached_s, 8, mask));
+        s_arena[2][2] ^= 1;
+        assert!(!words_match_slice(&s_arena, &cached_s, 8, mask));
+        let mut mutated = table;
+        mutated[7][2] ^= 1;
+        let mut cached_s2 = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
+        let (hs2, _) = hash_table_records_masked_with_flags(mutated.as_ptr() as u64, mask, &mut cached_s2);
+        assert_ne!(hs1, hs2);
+
+        // 4. `FlatTables` (MaybeUninit inline + spill past 16) and `merge_stage_table_union_uninit`.
+        let mut ft = FlatTables::new();
+        for i in 0..20u8 {
+            ft.push((i, u32::from(i) * 32));
+        }
+        assert_eq!(ft.len(), 20);
+        assert_eq!(ft.slice(0, 3), &[(0, 0), (1, 32), (2, 64)]);
+        assert_eq!(ft.slice(17, 20), &[(17, 544), (18, 576), (19, 608)]);
+
+        let mut unions = [const { std::mem::MaybeUninit::<StageTableUnion>::uninit() }; 8];
+        let mut ulen = 0usize;
+        merge_stage_table_union_uninit(&mut unions, &mut ulen, 0x1000, 0x2000, 4, 0b0011, 0b0001, true);
+        merge_stage_table_union_uninit(&mut unions, &mut ulen, 0x1000, 0x2000, 6, 0b1100, 0b0100, true);
+        assert_eq!(ulen, 1);
+        // SAFETY: `unions[0]` was initialized above.
+        let u0 = unsafe { unions[0].assume_init() };
+        assert_eq!((u0.n, u0.active_mask, u0.read_mask, u0.stage_count), (6, 0b1111, 0b0101, 2));
     }
 }

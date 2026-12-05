@@ -62,6 +62,7 @@ mod book;
 mod framegen;
 #[cfg(windows)]
 pub(crate) mod gpudetile;
+mod gpu_desc_reloc;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

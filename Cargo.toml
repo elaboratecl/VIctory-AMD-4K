@@ -88,3 +88,13 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Fast optimized development loop (`cargo build --profile dev-fast --offline --locked --bin victory`):
+# full release codegen without LTO, parallel 16-CGU + incremental builds in its own target dir
+# so `[profile.release]` (`lto = "thin", codegen-units = 1`) stays completely intact.
+[profile.dev-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"

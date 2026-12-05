@@ -49,6 +49,11 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 static STALE: AtomicU64 = AtomicU64::new(0);
 static REFRESHED: AtomicU64 = AtomicU64::new(0);
 static CHANGED: AtomicU64 = AtomicU64::new(0);
+/// Under `VICTORY_PORT_CBV=0`: shaders proven byte-identical to `PORT_CBV=1`
+/// that reused the pre-warmed `PORT_CBV=1` cache key vs. CBV/heap-using
+/// shaders isolated under the `PORT_CBV=0` native-CBV cache key.
+static PORT_CBV0_REUSED: AtomicU64 = AtomicU64::new(0);
+static PORT_CBV0_ISOLATED: AtomicU64 = AtomicU64::new(0);
 
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
 const SOURCE: &str = env!("VICTORY_TRANSLATOR");
@@ -85,6 +90,15 @@ pub(crate) fn counts() -> (u64, u64) {
 /// those of them translated again, and those that came out different.
 pub fn stale_counts() -> (u64, u64, u64) {
     (STALE.load(Ordering::Relaxed), REFRESHED.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
+}
+
+/// Under `VICTORY_PORT_CBV=0`: `(reused_from_port_cbv1, isolated_native_cbv)`
+/// shader lookups since process start (both 0 when `VICTORY_PORT_CBV=1`).
+pub(crate) fn port_cbv0_reuse_counts() -> (u64, u64) {
+    (
+        PORT_CBV0_REUSED.load(Ordering::Relaxed),
+        PORT_CBV0_ISOLATED.load(Ordering::Relaxed),
+    )
 }
 
 /// Normalized `VICTORY_RT_MODE` value (`"off"` when unset, empty, `"0"`, or
@@ -310,64 +324,144 @@ pub(crate) fn container_has_bvh(container: &[u8]) -> bool {
     })
 }
 
-fn fixed_settings() -> &'static [u8] {
-    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
-    FIXED
-        .get_or_init(|| {
-            let limit = victory_shader::emit::loop_limit();
-            if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
-                tracing::warn!(
-                    limit,
-                    "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
-                );
-            }
-            let mut bytes = if keyed_by_source() {
-                SOURCE.as_bytes().to_vec()
-            } else {
-                format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes()
-            };
-            bytes.extend_from_slice(&FORMAT.to_le_bytes());
-            bytes.extend_from_slice(&limit.to_le_bytes());
-            // Which group barriers wait is part of the translation too.
-            bytes.push(victory_shader::emit::group_sync());
-            // So are the switches that pick the form of a wave64 program:
-            // without them here a run with `VICTORY_WAVE_WIDE=0` was
-            // served the translations an earlier run of the same
-            // executable had cached with the switch unset.
-            for name in [
-                "VICTORY_WAVE_WIDE",
-                "VICTORY_SCALAR_SPLITS",
-                "VICTORY_WAVE_DEEP_SKIPS",
-                "VICTORY_WAVE_OWN_BITS",
-                "VICTORY_WAVE_LOCAL",
-                "VICTORY_LDS_FLAGS",
-                "VICTORY_F16_NEAREST",
-                "VICTORY_HELPER_OWN",
-                "VICTORY_FIRSTLANE_OWN",
-                "VICTORY_FIRST_HALF",
-                "VICTORY_STRICT_JOINS",
-                "VICTORY_MESH_OUTPUT_STRICT",
-                "VICTORY_BVH_FENCES",
-                "VICTORY_BVH_BOUNDS",
-            ] {
-                bytes.extend_from_slice(name.as_bytes());
-                bytes.push(b'=');
-                if let Some(value) = std::env::var_os(name) {
-                    bytes.extend_from_slice(value.as_encoded_bytes());
+/// Returns `true` iff any native GFX10 program in `container` can produce
+/// different DXIL or root-signature metadata between `VICTORY_PORT_CBV=1`
+/// (raw-twin constant buffers) and `VICTORY_PORT_CBV=0` (native 256B CBVs).
+///
+/// Mirrors every `victory_shader::emit::shader::constants_raw()` branch in
+/// `victory_shader::emit::lower`:
+/// 1. Any `ResourceType::Cbv` in `program.used` (table or root constant buffer,
+///    SMEM or MUBUF load).
+/// 2. Any `RootType::ResourceHeap` in `program.layout` (untyped SMEM loads
+///    through the SM 6.6 resource heap switch between `t255` elision / raw twin
+///    and CBV fallback).
+/// 3. Any `RootType::Descriptor` in `program.layout` whose `used` entry is
+///    `Cbv` or absent (`matches!(kind, Some(ResourceType::Cbv) | None)`).
+/// 4. Any `RootType::Table` in `program.layout` paired with an `Encoding::Smem`
+///    `s_buffer_load_*` instruction (conservatively covers unlisted table CBVs).
+///
+/// Returns `true` conservatively if the container fails to parse or decode so
+/// a shader that depends on `VICTORY_PORT_CBV` never collides across modes.
+pub(crate) fn container_uses_port_cbv(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return true;
+    };
+    let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = victory_shader::native_programs(part.data) else {
+        return true;
+    };
+    programs.iter().any(|p| {
+        if p.used.iter().any(|u| u.kind == ResourceType::Cbv) {
+            return true;
+        }
+        if p.layout.iter().any(|rp| rp.root == RootType::ResourceHeap) {
+            return true;
+        }
+        if p.layout.iter().any(|rp| {
+            rp.root == RootType::Descriptor
+                && p.used
+                    .iter()
+                    .find(|u| u.user_data == rp.user_data)
+                    .is_none_or(|u| u.kind == ResourceType::Cbv)
+        }) {
+            return true;
+        }
+        if p.layout.iter().any(|rp| rp.root == RootType::Table) {
+            // Fast GFX10 SMEM pre-filter: 64-bit SMEM words start with bits[31:26] == 0x3D.
+            let maybe_smem = p.code.chunks_exact(4).any(|b| {
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (w >> 26) == 0x3D
+            });
+            if maybe_smem {
+                let Ok(code) = victory_shader::gfx10::decode(&p.code) else {
+                    return true;
+                };
+                if code.iter().any(|i| {
+                    i.encoding == victory_shader::gfx10::Encoding::Smem
+                        && i.name().is_none_or(|n| n.starts_with("s_buffer_load"))
+                }) {
+                    return true;
                 }
-                bytes.push(0);
             }
-            // And which clean-up passes ran over the translated code.
-            bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        }
+        false
+    })
+}
+
+fn fixed_settings_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let limit = victory_shader::emit::loop_limit();
+        if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
+            tracing::warn!(
+                limit,
+                "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
+            );
+        }
+        let mut bytes = if keyed_by_source() {
+            SOURCE.as_bytes().to_vec()
+        } else {
+            format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes()
+        };
+        bytes.extend_from_slice(&FORMAT.to_le_bytes());
+        bytes.extend_from_slice(&limit.to_le_bytes());
+        // Which group barriers wait is part of the translation too.
+        bytes.push(victory_shader::emit::group_sync());
+        // So are the switches that pick the form of a wave64 program:
+        // without them here a run with `VICTORY_WAVE_WIDE=0` was
+        // served the translations an earlier run of the same
+        // executable had cached with the switch unset.
+        for name in [
+            "VICTORY_WAVE_WIDE",
+            "VICTORY_SCALAR_SPLITS",
+            "VICTORY_WAVE_DEEP_SKIPS",
+            "VICTORY_WAVE_OWN_BITS",
+            "VICTORY_WAVE_LOCAL",
+            "VICTORY_LDS_FLAGS",
+            "VICTORY_F16_NEAREST",
+            "VICTORY_HELPER_OWN",
+            "VICTORY_FIRSTLANE_OWN",
+            "VICTORY_FIRST_HALF",
+            "VICTORY_STRICT_JOINS",
+            "VICTORY_MESH_OUTPUT_STRICT",
+            "VICTORY_BVH_FENCES",
+            "VICTORY_BVH_BOUNDS",
+        ] {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(b'=');
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(value.as_encoded_bytes());
+            }
+            bytes.push(0);
+        }
+        // And which clean-up passes ran over the translated code.
+        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        bytes
+    })
+    .as_slice()
+}
+
+fn fixed_settings_with_port_cbv(port_cbv_on: bool) -> &'static [u8] {
+    if !port_cbv_on {
+        return fixed_settings_base();
+    }
+    static WITH_PORT_CBV: OnceLock<Vec<u8>> = OnceLock::new();
+    WITH_PORT_CBV
+        .get_or_init(|| {
+            let mut bytes = fixed_settings_base().to_vec();
             // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
             // bytes. Only when on, so the translations cached without it keep
             // their key.
-            if victory_shader::emit::constants_raw() {
-                bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
-            }
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
             bytes
         })
         .as_slice()
+}
+
+fn fixed_settings() -> &'static [u8] {
+    fixed_settings_with_port_cbv(victory_shader::emit::constants_raw())
 }
 
 /// Non-RT translation fingerprint (identical to `VICTORY_RT_MODE=off` default).
@@ -411,7 +505,7 @@ fn build() -> [u8; BUILD_LEN] {
 /// live-range CSE barrier re-translate only the 64 BVH shaders cleanly without
 /// reusing stale Wave-32 `hw_v2` entries, while RT-OFF and all 19,067 non-BVH
 /// shaders remain 100% byte-identical.
-const HWRT_BVH_CACHE_TAG: &str = "hw_v3";
+const HWRT_BVH_CACHE_TAG: &str = "hw_v4";
 
 /// Thresholds matching `victory_shader::emit::lower::{PATHOLOGICAL_CFG_BLOCKS, PATHOLOGICAL_CFG_PREDS}`
 /// guarding `amdxc64.dll` against legacy `VSH2`/`VSH3` cache entries for pathological huge-CFG
@@ -512,11 +606,62 @@ fn build_for_bvh() -> [u8; BUILD_LEN] {
     }
 }
 
+fn parse_port_cbv0_reuse_enabled(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// When `VICTORY_PORT_CBV=0`, whether shaders proven unaffected by `PORT_CBV`
+/// (`!container_uses_port_cbv`) reuse the pre-warmed `PORT_CBV=1` disk shader
+/// cache and `.plib` entries. Default `true`; set `VICTORY_PORT_CBV0_REUSE=0`
+/// for strict full isolation. Has zero effect when `VICTORY_PORT_CBV=1` (default).
+fn port_cbv0_reuse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_port_cbv0_reuse_enabled(std::env::var("VICTORY_PORT_CBV0_REUSE").ok().as_deref())
+    })
+}
+
+fn build_with_settings(fixed: &[u8], bvh_isolated: bool) -> [u8; BUILD_LEN] {
+    crate::descriptor::host::probe_view_limit();
+    let host_settings = victory_shader::emit::host_settings();
+    if !rt_overrides_active() {
+        return fingerprint_bytes(fixed, None, non_rt_extra_fingerprint_tags(), &host_settings);
+    }
+    if bvh_isolated {
+        let mode = rt_mode();
+        let extra = extra_fingerprint_tags();
+        if let Some(gen_tag) = bvh_rt_gen_tag(Some(mode)) {
+            let mut tags = Vec::with_capacity(extra.len() + 1);
+            tags.extend_from_slice(extra);
+            tags.push(gen_tag);
+            fingerprint_bytes(fixed, Some(mode), &tags, &host_settings)
+        } else {
+            fingerprint_bytes(fixed, Some(mode), extra, &host_settings)
+        }
+    } else if rt_nonbvh_reuse_enabled() {
+        fingerprint_bytes(fixed, None, non_rt_extra_fingerprint_tags(), &host_settings)
+    } else {
+        fingerprint_bytes(fixed, Some(rt_mode()), extra_fingerprint_tags(), &host_settings)
+    }
+}
+
 fn build_for_container(container: &[u8]) -> [u8; BUILD_LEN] {
+    let bvh_isolated = rt_overrides_active() && container_has_bvh(container);
+    if !victory_shader::emit::constants_raw() {
+        if port_cbv0_reuse_enabled() && !container_uses_port_cbv(container) {
+            PORT_CBV0_REUSED.fetch_add(1, Ordering::Relaxed);
+            return build_with_settings(fixed_settings_with_port_cbv(true), bvh_isolated);
+        }
+        PORT_CBV0_ISOLATED.fetch_add(1, Ordering::Relaxed);
+        return build_with_settings(fixed_settings_with_port_cbv(false), bvh_isolated);
+    }
     if !rt_overrides_active() {
         return build_non_rt();
     }
-    if container_has_bvh(container) {
+    if bvh_isolated {
         build_for_bvh()
     } else if rt_nonbvh_reuse_enabled() {
         build_non_rt()
@@ -527,10 +672,21 @@ fn build_for_container(container: &[u8]) -> [u8; BUILD_LEN] {
 
 /// Selects the cache build fingerprint for a linked mesh + pixel shader pair.
 fn build_for_linked(ms: &[u8], ps: Option<&[u8]>) -> [u8; BUILD_LEN] {
+    let bvh_isolated =
+        rt_overrides_active() && (container_has_bvh(ms) || ps.is_some_and(container_has_bvh));
+    if !victory_shader::emit::constants_raw() {
+        let uses_cbv = container_uses_port_cbv(ms) || ps.is_some_and(container_uses_port_cbv);
+        if port_cbv0_reuse_enabled() && !uses_cbv {
+            PORT_CBV0_REUSED.fetch_add(1, Ordering::Relaxed);
+            return build_with_settings(fixed_settings_with_port_cbv(true), bvh_isolated);
+        }
+        PORT_CBV0_ISOLATED.fetch_add(1, Ordering::Relaxed);
+        return build_with_settings(fixed_settings_with_port_cbv(false), bvh_isolated);
+    }
     if !rt_overrides_active() {
         return build_non_rt();
     }
-    if container_has_bvh(ms) || ps.is_some_and(container_has_bvh) {
+    if bvh_isolated {
         build_for_bvh()
     } else if rt_nonbvh_reuse_enabled() {
         build_non_rt()
@@ -2112,7 +2268,7 @@ mod tests {
 
         // 3. `hw_v3` isolates BVH entries from stale `hw_v2` and RT-OFF; `VICTORY_RT_SKIP_FAR=1`
         //    isolates BVH entries from default `hw_v3`.
-        assert_eq!(HWRT_BVH_CACHE_TAG, "hw_v3");
+        assert_eq!(HWRT_BVH_CACHE_TAG, "hw_v4");
         let base = b"version 5\x02\x00\x00\x00";
         let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
         let fp_off = fingerprint_bytes(base, None, &[], &host);
@@ -2129,5 +2285,212 @@ mod tests {
         assert_ne!(fp_hw_v3, fp_hw_v2);
         assert_ne!(fp_hw_v3_skip_far, fp_hw_v3);
         assert_ne!(fp_hw_v3_skip_far, fp_off);
+    }
+
+    #[test]
+    fn port_cbv0_reuse_predicate_and_corpus_audit() {
+        assert!(parse_port_cbv0_reuse_enabled(None));
+        assert!(parse_port_cbv0_reuse_enabled(Some("1")));
+        assert!(!parse_port_cbv0_reuse_enabled(Some("0")));
+        assert!(!parse_port_cbv0_reuse_enabled(Some("off")));
+        assert!(!parse_port_cbv0_reuse_enabled(Some("FALSE")));
+        // Invalid container conservatively returns true so it never aliases across modes.
+        assert!(container_uses_port_cbv(b"not a dxbc container"));
+
+        let base = b"version 5\x02\x00\x00\x00";
+        let mut with_cbv = base.to_vec();
+        with_cbv.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
+        let fp_cbv1 = fingerprint_bytes(&with_cbv, None, &[], &host);
+        let fp_cbv0 = fingerprint_bytes(base, None, &[], &host);
+        assert_ne!(fp_cbv1, fp_cbv0);
+
+        let shaders_path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(shaders_path) else {
+            return;
+        };
+        let mut pos = 0usize;
+        let mut total = 0usize;
+        let mut uses_cbv_any = 0usize;
+        let mut has_explicit_cbv = 0usize;
+        let mut has_res_heap_only = 0usize;
+        let mut has_untyped_desc_only = 0usize;
+        let mut has_table_smem_only = 0usize;
+        let mut by_hash: std::collections::HashMap<[u8; 32], bool> = std::collections::HashMap::new();
+        let mut sample_non_cbv: Option<Vec<u8>> = None;
+        let mut sample_cbv: Option<Vec<u8>> = None;
+        while pos + 37 <= data.len() {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&data[pos + 1..pos + 33]);
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            total += 1;
+            let uses = container_uses_port_cbv(blob);
+            by_hash.insert(hash, uses);
+            if uses {
+                uses_cbv_any += 1;
+                if sample_cbv.is_none() {
+                    sample_cbv = Some(blob.to_vec());
+                }
+                if let Ok(c) = Container::parse(blob)
+                    && let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))
+                    && let Ok(progs) = victory_shader::native_programs(part.data)
+                {
+                    if progs.iter().any(|p| p.used.iter().any(|u| u.kind == ResourceType::Cbv)) {
+                        has_explicit_cbv += 1;
+                    } else if progs.iter().any(|p| p.layout.iter().any(|rp| rp.root == RootType::ResourceHeap)) {
+                        has_res_heap_only += 1;
+                    } else if progs.iter().any(|p| {
+                        p.layout.iter().any(|rp| {
+                            rp.root == RootType::Descriptor
+                                && p.used
+                                    .iter()
+                                    .find(|u| u.user_data == rp.user_data)
+                                    .is_none_or(|u| u.kind == ResourceType::Cbv)
+                        })
+                    }) {
+                        has_untyped_desc_only += 1;
+                    } else {
+                        has_table_smem_only += 1;
+                    }
+                }
+            } else if sample_non_cbv.is_none() {
+                sample_non_cbv = Some(blob.to_vec());
+            }
+        }
+        let reusable = total - uses_cbv_any;
+
+        // Verify disk cache reuse for non-CBV shader across PORT_CBV=1 -> PORT_CBV=0
+        // and strict isolation for CBV shader across PORT_CBV=1 -> PORT_CBV=0.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let pick_fp = |c: &[u8], port_cbv_on: bool| {
+            if port_cbv_on || !container_uses_port_cbv(c) {
+                fp_cbv1
+            } else {
+                fp_cbv0
+            }
+        };
+        let non_cbv = sample_non_cbv.expect("at least one non-CBV shader in corpus");
+        let cbv = sample_cbv.expect("at least one CBV shader in corpus");
+        assert_eq!(pick_fp(&non_cbv, true), pick_fp(&non_cbv, false));
+        assert_ne!(pick_fp(&cbv, true), pick_fp(&cbv, false));
+
+        let mut s_shared = shader();
+        s_shared.dxil = b"DXBC-NON-CBV-SHARED".to_vec();
+        let runs = AtomicU64::new(0);
+        let got_1 = cached(
+            &cache,
+            &pick_fp(&non_cbv, true),
+            &non_cbv,
+            |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(s_shared.clone())
+            },
+            false,
+        )
+        .unwrap();
+        let got_0 = cached(
+            &cache,
+            &pick_fp(&non_cbv, false),
+            &non_cbv,
+            |_| unreachable!("non-CBV shader must reuse PORT_CBV=1 cache under PORT_CBV=0"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(got_1.dxil, got_0.dxil);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let mut s_cbv1 = shader();
+        s_cbv1.dxil = b"DXBC-CBV-RAW-TWIN".to_vec();
+        let mut s_cbv0 = shader();
+        s_cbv0.dxil = b"DXBC-CBV-NATIVE-256".to_vec();
+        assert_eq!(
+            cached(&cache, &pick_fp(&cbv, true), &cbv, |_| Ok(s_cbv1.clone()), false)
+                .unwrap()
+                .dxil,
+            b"DXBC-CBV-RAW-TWIN"
+        );
+        assert_eq!(
+            cached(&cache, &pick_fp(&cbv, false), &cbv, |_| Ok(s_cbv0.clone()), false)
+                .unwrap()
+                .dxil,
+            b"DXBC-CBV-NATIVE-256"
+        );
+
+        // Also check early pipelines (`early-pipelines.txt` + `known-pipelines.bin`)!
+        let mut early_total = 0usize;
+        let mut early_reusable = 0usize;
+        let mut early_needs_cbv0 = 0usize;
+        let early_path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\early-pipelines.txt",
+        );
+        let pipes_path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-pipelines.bin",
+        );
+        if let (Ok(early_txt), Ok(pipes_bin)) = (std::fs::read_to_string(early_path), std::fs::read(pipes_path)) {
+            let mut early_keys: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+            for line in early_txt.lines() {
+                let s = line.trim();
+                if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let mut k = [0u8; 16];
+                    for i in 0..16 {
+                        k[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+                    }
+                    early_keys.insert(k);
+                }
+            }
+            let mut ppos = 0usize;
+            while ppos + 4 <= pipes_bin.len() {
+                let elen = u32::from_le_bytes(pipes_bin[ppos..ppos + 4].try_into().unwrap()) as usize;
+                ppos += 4;
+                if ppos + elen > pipes_bin.len() {
+                    break;
+                }
+                let entry = &pipes_bin[ppos..ppos + elen];
+                ppos += elen;
+                if entry.len() < 17 {
+                    continue;
+                }
+                let key: [u8; 16] = entry[..16].try_into().unwrap();
+                if !early_keys.contains(&key) {
+                    continue;
+                }
+                let n_stages = entry[16] as usize;
+                let mut off = 17usize;
+                let mut pipe_uses = false;
+                for _ in 0..n_stages {
+                    if off + 33 > entry.len() {
+                        pipe_uses = true;
+                        break;
+                    }
+                    let shash: [u8; 32] = entry[off + 1..off + 33].try_into().unwrap();
+                    off += 33;
+                    if *by_hash.get(&shash).unwrap_or(&true) {
+                        pipe_uses = true;
+                    }
+                }
+                early_total += 1;
+                if pipe_uses {
+                    early_needs_cbv0 += 1;
+                } else {
+                    early_reusable += 1;
+                }
+            }
+        }
+        eprintln!(
+            "PORT_CBV_CORPUS_AUDIT: total_shaders={total}, reusable_non_cbv={reusable} ({:.1}%), needs_cbv0={uses_cbv_any} ({:.1}%) [explicit_cbv={has_explicit_cbv}, res_heap_only={has_res_heap_only}, untyped_desc_only={has_untyped_desc_only}, table_smem_only={has_table_smem_only}] | early_pipelines={early_total}, early_reusable={early_reusable} ({:.1}%), early_needs_cbv0={early_needs_cbv0}",
+            100.0 * reusable as f64 / total.max(1) as f64,
+            100.0 * uses_cbv_any as f64 / total.max(1) as f64,
+            100.0 * early_reusable as f64 / early_total.max(1) as f64,
+        );
+        assert!(total > 1000);
     }
 }

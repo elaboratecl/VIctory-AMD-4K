@@ -266,19 +266,38 @@ pub(crate) fn raw_ok(gpu: u64) -> bool {
     gpu.is_multiple_of(16)
 }
 
+/// Pure helper computing native 256B direct CBV hit percentage (`0.0..=100.0`).
+#[inline]
+pub(crate) fn native_256_hit_rate(hits: f64, fallbacks: f64) -> f64 {
+    let total = hits + fallbacks;
+    if total > 0.0 {
+        100.0 * hits / total
+    } else {
+        0.0
+    }
+}
+
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
     if native_256_on() && !on() {
         let hits = NATIVE_256_STATS[0].swap(0, Relaxed) as f64 / frames.max(1e-9);
         let kb = NATIVE_256_STATS[1].swap(0, Relaxed) as f64 / frames.max(1e-9) / 1024.0;
         let fb = NATIVE_256_STATS[2].swap(0, Relaxed) as f64 / frames.max(1e-9);
-        let pct = if hits + fb > 0.0 { 100.0 * hits / (hits + fb) } else { 0.0 };
+        let pct = native_256_hit_rate(hits, fb);
+        let (reused, isolated) = crate::shader_cache::port_cbv0_reuse_counts();
+        #[cfg(windows)]
+        let making = crate::pipeline::making();
+        #[cfg(not(windows))]
+        let making = 0u64;
         tracing::info!(
-            "native 256B CBV direct (VICTORY_NATIVE_CBV_256=1, PORT_CBV=0) per frame: {:.0} direct ({:.1} KB, {:.1}% hit, 0 twin writes), {:.0} scratch fallbacks",
+            "native 256B CBV direct (VICTORY_NATIVE_CBV_256=1, PORT_CBV=0) per frame: {:.0} direct ({:.1} KB, {:.1}% hit, 0 twin writes), {:.0} scratch fallbacks; port_cbv0 shaders: {} reused / {} isolated (pipelines making={})",
             hits,
             kb,
             pct,
             fb,
+            reused,
+            isolated,
+            making,
         );
     }
     if !on() {
@@ -314,5 +333,15 @@ mod tests {
         assert!(raw_ok(0x3500_0100));
         assert!(!raw_ok(0x3500_0008));
         assert!(!raw_ok(0x3500_0004));
+    }
+
+    #[test]
+    fn native_256_hit_rate_and_default_off() {
+        assert_eq!(native_256_hit_rate(0.0, 0.0), 0.0);
+        assert!((native_256_hit_rate(1036.0, 360.0) - 74.21203438).abs() < 1e-4);
+        assert!((native_256_hit_rate(16456.0, 378.0) - 97.75454437).abs() < 1e-4);
+        if std::env::var_os("VICTORY_NATIVE_CBV_256").is_none() {
+            assert!(!native_256_on());
+        }
     }
 }

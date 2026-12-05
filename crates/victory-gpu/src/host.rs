@@ -32,6 +32,22 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
+/// Hard sanity ceiling for any single D3D12 committed buffer allocation (`1 GiB`).
+/// No legitimate single buffer on a 16 GiB Xbox Scarlett exceeds `1 GiB`; rejecting
+/// absurd/wrapped sizes (e.g. `17,166,237,696` bytes = `0x3_ff30_0000`) before
+/// `CreateCommittedResource` prevents `amdxc64` `0x887A0020` (`DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
+pub(crate) const MAX_HOST_BUFFER_BYTES: u64 = 1 << 30;
+
+/// Returns `Ok(size)` iff `size <= MAX_HOST_BUFFER_BYTES`, otherwise `Err(size)`.
+#[inline]
+pub(crate) const fn check_host_buffer_size(size: u64) -> Result<u64, u64> {
+    if size > MAX_HOST_BUFFER_BYTES {
+        Err(size)
+    } else {
+        Ok(size)
+    }
+}
+
 /// CPU-only descriptor slots held until their commands are recorded (#2844).
 const CPU_VIEW_SLOTS: u32 = 1024;
 
@@ -5261,8 +5277,10 @@ fn land() {
     if let Some(h) = host() {
         // SAFETY: free-threaded D3D12 fence read.
         let completed = unsafe { h.fence.GetCompletedValue() };
-        crate::gpudetile::reclaim(completed);
-        crate::rtas::reclaim(completed);
+        if completed != u64::MAX {
+            crate::gpudetile::reclaim(completed);
+            crate::rtas::reclaim(completed);
+        }
     }
     for preludes in landed_preludes {
         preludes.recycle_after_gpu();
@@ -6236,6 +6254,7 @@ impl Host {
             self.settle(&mut sub, WHY_SYNC);
         }
         if force_settle && STARTED.load(Ordering::Acquire) == FINISHED.load(Ordering::Acquire) {
+            crate::rtas::wait_q3_cpu_idle();
             bury_raw(u64::MAX);
         } else {
             bury(FINISHED.load(Ordering::Acquire));
@@ -6256,6 +6275,7 @@ impl Host {
             crate::resource::let_go_idle();
         }
         if force_settle && STARTED.load(Ordering::Acquire) == FINISHED.load(Ordering::Acquire) {
+            crate::rtas::wait_q3_cpu_idle();
             bury_raw(u64::MAX);
         } else {
             bury(FINISHED.load(Ordering::Acquire));
@@ -14155,7 +14175,18 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
+        if check_host_buffer_size(size).is_err() {
+            tracing::warn!(
+                size,
+                max = MAX_HOST_BUFFER_BYTES,
+                caller = %at,
+                "refusing absurd read_back_buffer allocation exceeding MAX_HOST_BUFFER_BYTES"
+            );
+            return None;
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -14197,6 +14228,15 @@ impl Host {
     #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        if check_host_buffer_size(size).is_err() {
+            tracing::warn!(
+                size,
+                max = MAX_HOST_BUFFER_BYTES,
+                caller = %at,
+                "refusing absurd upload_buffer allocation exceeding MAX_HOST_BUFFER_BYTES"
+            );
+            return None;
+        }
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[0].fetch_add(1, Ordering::Relaxed);
@@ -15561,6 +15601,15 @@ impl Host {
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        if check_host_buffer_size(size).is_err() {
+            tracing::warn!(
+                size,
+                max = MAX_HOST_BUFFER_BYTES,
+                caller = %at,
+                "refusing absurd shared_buffer allocation exceeding MAX_HOST_BUFFER_BYTES"
+            );
+            return None;
+        }
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
@@ -15655,6 +15704,15 @@ impl Host {
     #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        if check_host_buffer_size(size).is_err() {
+            tracing::warn!(
+                size,
+                max = MAX_HOST_BUFFER_BYTES,
+                caller = %at,
+                "refusing absurd mapped_card_buffer allocation exceeding MAX_HOST_BUFFER_BYTES"
+            );
+            return None;
+        }
         if !self.mapped_card_memory() {
             return None;
         }
@@ -15721,7 +15779,18 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
+        if check_host_buffer_size(size).is_err() {
+            tracing::warn!(
+                size,
+                max = MAX_HOST_BUFFER_BYTES,
+                caller = %at,
+                "refusing absurd uav_buffer allocation exceeding MAX_HOST_BUFFER_BYTES"
+            );
+            return None;
+        }
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
@@ -17841,6 +17910,48 @@ mod w27_host_preludes_tests {
         with_copy.close();
         assert!(!with_copy.deferred().no_blocking_steps, "Step::Copy must clear no_blocking_steps");
         assert_eq!(blocked_by(&written, &[&pure, &with_copy], false), Some(WHY_READ));
+    }
+
+    #[test]
+    fn w34_max_host_buffer_bytes_rejects_17gb_before_d3d12() {
+        const ABSURD_17GB: u64 = 17_166_237_696; // 0x3_ff30_0000 from bench-20261205-191628.log
+        assert_eq!(MAX_HOST_BUFFER_BYTES, 1 << 30);
+        assert_eq!(check_host_buffer_size(0), Ok(0));
+        assert_eq!(check_host_buffer_size(64 << 20), Ok(64 << 20));
+        assert_eq!(check_host_buffer_size(MAX_HOST_BUFFER_BYTES), Ok(MAX_HOST_BUFFER_BYTES));
+        assert_eq!(
+            check_host_buffer_size(MAX_HOST_BUFFER_BYTES + 1),
+            Err(MAX_HOST_BUFFER_BYTES + 1)
+        );
+        assert_eq!(check_host_buffer_size(ABSURD_17GB), Err(ABSURD_17GB));
+
+        if let Some(h) = host() {
+            assert!(
+                h.shared_buffer(ABSURD_17GB).is_none(),
+                "shared_buffer must reject 17 GB before D3D12 CreateCommittedResource"
+            );
+            assert!(
+                h.uav_buffer(ABSURD_17GB).is_none(),
+                "uav_buffer must reject 17 GB before D3D12 CreateCommittedResource"
+            );
+            assert!(
+                h.mapped_card_buffer(ABSURD_17GB, false).is_none(),
+                "mapped_card_buffer must reject 17 GB before D3D12 CreateCommittedResource"
+            );
+            assert!(
+                h.upload_buffer(ABSURD_17GB).is_none(),
+                "upload_buffer must reject 17 GB before D3D12 CreateCommittedResource"
+            );
+            assert!(
+                h.read_back_buffer(ABSURD_17GB).is_none(),
+                "read_back_buffer must reject 17 GB before D3D12 CreateCommittedResource"
+            );
+            // SAFETY: verify the D3D12 device was never touched/removed by the rejected calls.
+            assert!(
+                unsafe { h.device.GetDeviceRemovedReason() }.is_ok(),
+                "D3D12 device must stay healthy after rejecting absurd 17 GB allocations"
+            );
+        }
     }
 }
 

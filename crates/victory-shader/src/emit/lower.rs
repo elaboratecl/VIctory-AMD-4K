@@ -15513,16 +15513,39 @@ impl<'a> Lower<'a> {
         let q_end = self.cur;
         self.s.m.terminate(q_end, Term::Br(dec_join));
 
-        // Standard `R32G32B32_FLOAT` (`vfmt == 6`) + fallback for compact UNORM/SNORM formats.
+        // Standard `R32G32B32_FLOAT` (`vfmt == 6`) fast-path vs compact UNORM (`11/24/28`) fallback:
+        // branching on `vfmt == 6` avoids ~110 redundant UNORM decode ALU ops on every float3 triangle hit.
         self.cur = raw_blk;
-        let vb_h_raw = self.s.heap_handle(raw_blk, vb_slot, false, true, (11, 0));
+        let k6_fmt = self.s.m.i32(6);
+        let is_float3 = self.s.m.cmp(raw_blk, pred::EQ, vfmt, k6_fmt);
+        let raw_f32_blk = self.s.m.new_block();
+        let raw_unorm_blk = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(raw_blk, Term::CondBr(is_float3, raw_f32_blk, raw_unorm_blk));
+
+        self.cur = raw_f32_blk;
+        let vb_h_f32 = self.s.heap_handle(raw_f32_blk, vb_slot, false, true, (11, 0));
+        let mut f32_verts = [[zero; 3]; 3];
+        for (vi, &vid) in vids.iter().enumerate() {
+            let b = self.cur;
+            let off = self.s.m.bin(b, Bin::Mul, vid, stride);
+            let addr = self.s.m.bin(b, Bin::Add, vb_off, off);
+            let w = self.raw_dwords(vb_h_f32, addr, 3);
+            f32_verts[vi] = [w[0], w[1], w[2]];
+        }
+        let raw_f32_end = self.cur;
+        self.s.m.terminate(raw_f32_end, Term::Br(dec_join));
+
+        self.cur = raw_unorm_blk;
+        let vb_h_raw = self.s.heap_handle(raw_unorm_blk, vb_slot, false, true, (11, 0));
         let mut r_verts = [[zero; 3]; 3];
         let k11 = self.s.m.i32(11);
         let k24_fmt = self.s.m.i32(24);
         let k28 = self.s.m.i32(28);
-        let is_unorm16 = self.s.m.cmp(raw_blk, pred::EQ, vfmt, k11);
-        let is_unorm10 = self.s.m.cmp(raw_blk, pred::EQ, vfmt, k24_fmt);
-        let is_unorm8 = self.s.m.cmp(raw_blk, pred::EQ, vfmt, k28);
+        let is_unorm16 = self.s.m.cmp(raw_unorm_blk, pred::EQ, vfmt, k11);
+        let is_unorm10 = self.s.m.cmp(raw_unorm_blk, pred::EQ, vfmt, k24_fmt);
+        let is_unorm8 = self.s.m.cmp(raw_unorm_blk, pred::EQ, vfmt, k28);
         let inv65535 = self.s.m.f32((1.0f32 / 65535.0f32).to_bits());
         let inv1023 = self.s.m.f32((1.0f32 / 1023.0f32).to_bits());
         let inv255 = self.s.m.f32((1.0f32 / 255.0f32).to_bits());
@@ -15583,9 +15606,14 @@ impl<'a> Lower<'a> {
         for vi in 0..3 {
             for comp in 0..3 {
                 let p = self.s.m.phi(dec_join, i32t);
-                self.s
-                    .m
-                    .set_phi(p, vec![(q_verts[vi][comp], q_end), (r_verts[vi][comp], raw_end)]);
+                self.s.m.set_phi(
+                    p,
+                    vec![
+                        (q_verts[vi][comp], q_end),
+                        (f32_verts[vi][comp], raw_f32_end),
+                        (r_verts[vi][comp], raw_end),
+                    ],
+                );
                 dec_verts[vi][comp] = p;
             }
         }

@@ -5064,8 +5064,6 @@ impl HostHeap {
         let cur_sg = session.cur_sg as u32;
         let write_epoch_u32 = write_epoch as u32;
         let wgen_u32 = wgen as u32;
-        let list_epoch = list.epoch();
-        let list_epoch_u32 = list_epoch as u32;
 
         if kind_bits == super::CONSTANT {
             let native_256 = cbv_mode == 5;
@@ -5100,13 +5098,13 @@ impl HostHeap {
                     } else {
                         session.views.primary_checked_sg = cur_sg;
                         if session.views.primary_kept_rec != recording
-                            || session.views.primary_kept_epoch != list_epoch
+                            || session.views.primary_kept_epoch != write_epoch
                         {
                             if let Some(ref primary) = session.views.primary_in_place {
                                 list.keep_in_place(primary);
                             }
                             session.views.primary_kept_rec = recording;
-                            session.views.primary_kept_epoch = list_epoch;
+                            session.views.primary_kept_epoch = write_epoch;
                         }
                         let mru = &session.views.cbv_mru[slot_idx];
                         let cbv_size = mru.cbv_size;
@@ -5161,10 +5159,10 @@ impl HostHeap {
                     } else {
                         let mru = &mut session.views.cbv_mru[slot_idx];
                         if let Some(ref shadow) = mru.shadow {
-                            if mru.ready_recording != recording || mru.ready_epoch != list_epoch_u32 {
+                            if mru.ready_recording != recording || mru.ready_epoch != write_epoch_u32 {
                                 list.keep_in_place(shadow);
                                 mru.ready_recording = recording;
-                                mru.ready_epoch = list_epoch_u32;
+                                mru.ready_epoch = write_epoch_u32;
                             }
                             if shadows.is_enabled() {
                                 shadows.note(shadow);
@@ -5352,13 +5350,13 @@ impl HostHeap {
                 let (res, mru_shadow, mru_kind) = match source {
                     ShadowSource::Fast(FastShadowHit::Primary) => {
                         if session.views.primary_kept_rec != recording
-                            || session.views.primary_kept_epoch != list_epoch
+                            || session.views.primary_kept_epoch != write_epoch
                         {
                             if let Some(ref primary) = session.views.primary_in_place {
                                 list.keep_in_place(primary);
                             }
                             session.views.primary_kept_rec = recording;
-                            session.views.primary_kept_epoch = list_epoch;
+                            session.views.primary_kept_epoch = write_epoch;
                         }
                         (
                             EphemeralDirect::CbvNative256Primary(size),
@@ -5367,7 +5365,7 @@ impl HostHeap {
                         )
                     }
                     ShadowSource::Fast(hit) => {
-                        let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, list_epoch);
+                        let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, write_epoch);
                         (
                             EphemeralDirect::CbvNative256(size),
                             Some(shadow),
@@ -5408,7 +5406,7 @@ impl HostHeap {
                         gpu,
                         shadow: mru_shadow,
                         checked_sg: cur_sg,
-                        ready_epoch: if is_primary_cbv { 0 } else { list_epoch_u32 },
+                        ready_epoch: if is_primary_cbv { 0 } else { write_epoch_u32 },
                         ready_wgen: 0,
                         cbv_size: size,
                         twin_bytes: 0,
@@ -5465,13 +5463,13 @@ impl HostHeap {
             let (res, mru_shadow, mru_kind) = match source {
                 ShadowSource::Fast(FastShadowHit::Primary) => {
                     if session.views.primary_kept_rec != recording
-                        || session.views.primary_kept_epoch != list_epoch
+                        || session.views.primary_kept_epoch != write_epoch
                     {
                         if let Some(ref primary) = session.views.primary_in_place {
                             list.keep_in_place(primary);
                         }
                         session.views.primary_kept_rec = recording;
-                        session.views.primary_kept_epoch = list_epoch;
+                        session.views.primary_kept_epoch = write_epoch;
                     }
                     (
                         EphemeralDirect::CbvInPlacePrimary(size),
@@ -5481,7 +5479,7 @@ impl HostHeap {
                 }
                 ShadowSource::Fast(hit) => {
                     if in_place {
-                        let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, list_epoch);
+                        let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, write_epoch);
                         (EphemeralDirect::CbvInPlace(size), Some(shadow), CBV_KIND_IN_PLACE)
                     } else {
                         let shadow = session.views.fast_shadow_arc(hit).clone();
@@ -5531,13 +5529,7 @@ impl HostHeap {
                     gpu,
                     shadow: mru_shadow,
                     checked_sg: cur_sg,
-                    ready_epoch: if is_primary_cbv {
-                        0
-                    } else if in_place {
-                        list_epoch_u32
-                    } else {
-                        write_epoch_u32
-                    },
+                    ready_epoch: if is_primary_cbv { 0 } else { write_epoch_u32 },
                     ready_wgen: if in_place { 0 } else { wgen_u32 },
                     cbv_size: size,
                     twin_bytes: bytes_u32,
@@ -5572,13 +5564,13 @@ impl HostHeap {
                 } else {
                     session.views.primary_checked_sg = cur_sg;
                     if session.views.primary_kept_rec != recording
-                        || session.views.primary_kept_epoch != list_epoch
+                        || session.views.primary_kept_epoch != write_epoch
                     {
                         if let Some(ref primary) = session.views.primary_in_place {
                             list.keep_in_place(primary);
                         }
                         session.views.primary_kept_rec = recording;
-                        session.views.primary_kept_epoch = list_epoch;
+                        session.views.primary_kept_epoch = write_epoch;
                     }
                     true
                 }
@@ -5593,12 +5585,12 @@ impl HostHeap {
                         false
                     } else {
                         entry.checked_sg = cur_sg;
-                        if entry.ready_recording != recording || entry.ready_epoch != list_epoch_u32 {
+                        if entry.ready_recording != recording || entry.ready_epoch != write_epoch_u32 {
                             if let Some(ref shadow) = entry.shadow {
                                 list.keep_in_place(shadow);
                             }
                             entry.ready_recording = recording;
-                            entry.ready_epoch = list_epoch_u32;
+                            entry.ready_epoch = write_epoch_u32;
                         }
                         true
                     }
@@ -5732,13 +5724,13 @@ impl HostHeap {
         let (is_primary, mru_shadow) = match source {
             PlacedShadowSource::Fast(FastShadowHit::Primary) => {
                 if session.views.primary_kept_rec != recording
-                    || session.views.primary_kept_epoch != list_epoch
+                    || session.views.primary_kept_epoch != write_epoch
                 {
                     if let Some(ref primary) = session.views.primary_in_place {
                         list.keep_in_place(primary);
                     }
                     session.views.primary_kept_rec = recording;
-                    session.views.primary_kept_epoch = list_epoch;
+                    session.views.primary_kept_epoch = write_epoch;
                 }
                 if shadows.is_enabled() {
                     if let Some(ref primary) = session.views.primary_in_place {
@@ -5751,7 +5743,7 @@ impl HostHeap {
             }
             PlacedShadowSource::Fast(hit) => {
                 if in_place {
-                    let s_ref = session.views.keep_fast_in_place_ref(hit, list, recording, list_epoch);
+                    let s_ref = session.views.keep_fast_in_place_ref(hit, list, recording, write_epoch);
                     if shadows.is_enabled() {
                         shadows.note(s_ref);
                     }
@@ -5794,7 +5786,7 @@ impl HostHeap {
                     shadow: mru_shadow,
                     main_rec_q,
                     checked_sg: cur_sg,
-                    ready_epoch: if in_place { list_epoch_u32 } else { write_epoch_u32 },
+                    ready_epoch: write_epoch_u32,
                     len_u32,
                 },
             );
@@ -10356,6 +10348,10 @@ struct AmdRecBuf {
     data: [std::mem::MaybeUninit<[u8; 32]>; CopyBatch::CAP],
     dst: [std::mem::MaybeUninit<u32>; CopyBatch::CAP],
     len: usize,
+    /// True while every pushed slot satisfies `dst[i] == dst[0] + i`, enabling
+    /// 64B-aligned 4×32B unrolled contiguous WC GPU-BAR streaming without per-slot
+    /// destination lookups.
+    contiguous: bool,
 }
 
 impl AmdRecBuf {
@@ -10365,14 +10361,27 @@ impl AmdRecBuf {
             data: [const { std::mem::MaybeUninit::uninit() }; CopyBatch::CAP],
             dst: [const { std::mem::MaybeUninit::uninit() }; CopyBatch::CAP],
             len: 0,
+            contiguous: true,
         }
+    }
+
+    #[inline(always)]
+    fn note_dst(&mut self, idx: usize, dst: u32) {
+        if idx > 0 {
+            // SAFETY: `idx - 1` was written on the preceding push.
+            let prev = unsafe { self.dst[idx - 1].assume_init() };
+            if dst != prev.wrapping_add(1) {
+                self.contiguous = false;
+            }
+        }
+        self.dst[idx].write(dst);
     }
 
     #[inline(always)]
     fn push_qwords(&mut self, dst: u32, q0: u64, q1: u64) {
         debug_assert!(self.len < CopyBatch::CAP);
         let idx = self.len;
-        self.dst[idx].write(dst);
+        self.note_dst(idx, dst);
         // SAFETY: `self.data[idx]` is 32-byte aligned (`#[repr(align(32))]`).
         unsafe {
             let p = self.data[idx].as_mut_ptr().cast::<u64>();
@@ -10388,7 +10397,7 @@ impl AmdRecBuf {
     fn push_bytes(&mut self, dst: u32, rec: [u8; 32]) {
         debug_assert!(self.len < CopyBatch::CAP);
         let idx = self.len;
-        self.dst[idx].write(dst);
+        self.note_dst(idx, dst);
         self.data[idx].write(rec);
         self.len = idx + 1;
     }
@@ -10397,7 +10406,7 @@ impl AmdRecBuf {
     unsafe fn push_from(&mut self, dst: u32, src_rec: usize) {
         debug_assert!(self.len < CopyBatch::CAP);
         let idx = self.len;
-        self.dst[idx].write(dst);
+        self.note_dst(idx, dst);
         // SAFETY: `src_rec` is a valid 32B CPU descriptor slot and `self.data[idx]` is valid.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -10415,11 +10424,13 @@ impl AmdRecBuf {
         if len == 0 {
             return;
         }
+        let contiguous = self.contiguous;
         // SAFETY: indices `0..len` were initialized via `push_*`.
         let dsts: &[u32] = unsafe { std::slice::from_raw_parts(self.dst.as_ptr().cast(), len) };
         let recs: &[[u8; 32]] = unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast(), len) };
-        CopyBatch::flush_amd_soa(rec_base, dsts, recs);
+        CopyBatch::flush_amd_soa(rec_base, dsts, recs, contiguous);
         self.len = 0;
+        self.contiguous = true;
     }
 }
 
@@ -10510,8 +10521,67 @@ impl CopyBatch {
         self.twin_len += 1;
     }
 
-    /// Streams 32B-aligned SoA descriptors to GPU-BAR using aligned AVX2 loads
-    /// and 64-byte paired non-temporal WC stores on contiguous slot pairs.
+    /// Streams a strictly contiguous run of 32B-aligned SoA descriptors to GPU-BAR,
+    /// aligning an odd starting slot to a 64B WC cache-line boundary and then emitting
+    /// unrolled 128B (2 full 64B WC cache lines) / 64B non-temporal bursts.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn flush_amd_soa_avx2_contig(rec_base: usize, first_dst: u32, recs: &[[u8; 32]]) {
+        use std::arch::x86_64::{__m256i, _mm256_load_si256, _mm256_stream_si256};
+        let len = recs.len();
+        let mut src = recs.as_ptr().cast::<__m256i>();
+        let mut dst = (rec_base + first_dst as usize * 32) as *mut __m256i;
+        let mut rem = len;
+        if rem > 0 && ((dst as usize) & 63) != 0 {
+            // Align `dst` to a 64B WC cache-line boundary so subsequent pairs fill whole lines.
+            // SAFETY: `src` and `dst` are 32B-aligned and `rem >= 1`.
+            unsafe {
+                let v0 = _mm256_load_si256(src);
+                _mm256_stream_si256(dst, v0);
+                src = src.add(1);
+                dst = dst.add(1);
+            }
+            rem -= 1;
+        }
+        while rem >= 4 {
+            // SAFETY: `src` and `dst` are 32B-aligned (`dst` is 64B-aligned) and `rem >= 4`.
+            unsafe {
+                let v0 = _mm256_load_si256(src);
+                let v1 = _mm256_load_si256(src.add(1));
+                let v2 = _mm256_load_si256(src.add(2));
+                let v3 = _mm256_load_si256(src.add(3));
+                _mm256_stream_si256(dst, v0);
+                _mm256_stream_si256(dst.add(1), v1);
+                _mm256_stream_si256(dst.add(2), v2);
+                _mm256_stream_si256(dst.add(3), v3);
+                src = src.add(4);
+                dst = dst.add(4);
+            }
+            rem -= 4;
+        }
+        if rem >= 2 {
+            // SAFETY: `src` and `dst` are 32B-aligned (`dst` is 64B-aligned) and `rem >= 2`.
+            unsafe {
+                let v0 = _mm256_load_si256(src);
+                let v1 = _mm256_load_si256(src.add(1));
+                _mm256_stream_si256(dst, v0);
+                _mm256_stream_si256(dst.add(1), v1);
+                src = src.add(2);
+                dst = dst.add(2);
+            }
+            rem -= 2;
+        }
+        if rem == 1 {
+            // SAFETY: `src` and `dst` are 32B-aligned and `rem == 1`.
+            unsafe {
+                let v0 = _mm256_load_si256(src);
+                _mm256_stream_si256(dst, v0);
+            }
+        }
+    }
+
+    /// Streams sparse/gapped 32B-aligned SoA descriptors to GPU-BAR using aligned
+    /// AVX2 loads and 64-byte paired non-temporal WC stores on 64B-aligned slot pairs.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn flush_amd_soa_avx2(rec_base: usize, dsts: &[u32], recs: &[[u8; 32]]) {
@@ -10520,13 +10590,14 @@ impl CopyBatch {
         let mut i = 0usize;
         while i < len {
             let d0 = dsts[i];
-            if i + 1 < len && dsts[i + 1] == d0 + 1 {
-                // Contiguous pair: emit 64-byte full WC cache-line burst.
-                // SAFETY: `recs` is 32B-aligned (`AmdRecBuf`) and `rec_base` is 32B-aligned.
+            let p_addr = rec_base + d0 as usize * 32;
+            if i + 1 < len && dsts[i + 1] == d0 + 1 && (p_addr & 63) == 0 {
+                // 64B-aligned contiguous pair: emit one full 64-byte WC cache-line burst.
+                // SAFETY: `recs` is 32B-aligned (`AmdRecBuf`) and `p_addr` is 64B-aligned.
                 unsafe {
                     let v0 = _mm256_load_si256(recs.as_ptr().add(i).cast::<__m256i>());
                     let v1 = _mm256_load_si256(recs.as_ptr().add(i + 1).cast::<__m256i>());
-                    let p = (rec_base + d0 as usize * 32) as *mut __m256i;
+                    let p = p_addr as *mut __m256i;
                     _mm256_stream_si256(p, v0);
                     _mm256_stream_si256(p.add(1), v1);
                 }
@@ -10535,7 +10606,7 @@ impl CopyBatch {
                 // SAFETY: `recs` and `rec_base` are 32B-aligned.
                 unsafe {
                     let v0 = _mm256_load_si256(recs.as_ptr().add(i).cast::<__m256i>());
-                    _mm256_stream_si256((rec_base + d0 as usize * 32) as *mut __m256i, v0);
+                    _mm256_stream_si256(p_addr as *mut __m256i, v0);
                 }
                 i += 1;
             }
@@ -10558,15 +10629,20 @@ impl CopyBatch {
     }
 
     #[inline]
-    fn flush_amd_soa(rec_base: usize, dsts: &[u32], recs: &[[u8; 32]]) {
+    fn flush_amd_soa(rec_base: usize, dsts: &[u32], recs: &[[u8; 32]], contiguous: bool) {
         #[cfg(target_arch = "x86_64")]
         if rec_base.is_multiple_of(32)
             && (recs.as_ptr() as usize).is_multiple_of(32)
             && has_avx2_fast()
         {
             if slice4_soa_on() {
-                // SAFETY: runtime verified AVX2 and 32-byte alignment of `rec_base` and `recs`.
-                unsafe { Self::flush_amd_soa_avx2(rec_base, dsts, recs) };
+                if contiguous {
+                    // SAFETY: runtime verified AVX2, 32B alignment, and `dsts[i] == dsts[0] + i`.
+                    unsafe { Self::flush_amd_soa_avx2_contig(rec_base, dsts[0], recs) };
+                } else {
+                    // SAFETY: runtime verified AVX2 and 32-byte alignment of `rec_base` and `recs`.
+                    unsafe { Self::flush_amd_soa_avx2(rec_base, dsts, recs) };
+                }
             } else {
                 // SAFETY: runtime verified AVX2 and 32-byte alignment of `rec_base` and `recs`.
                 unsafe { Self::flush_amd_soa_avx2_single(rec_base, dsts, recs) };
@@ -11142,6 +11218,38 @@ impl ListViewsSession<'_> {
         }
         any
     }
+
+    /// Issues a non-blocking L1/L2 software prefetch for the 64B `placed_keys`
+    /// or `cbv_keys` directory cache line of the upcoming descriptor slot while
+    /// the current slot executes, hiding L2/L3 miss latency across 5–6 workers.
+    #[inline(always)]
+    pub(crate) fn prefetch_slot_words(&self, words: [u32; 3]) {
+        #[cfg(target_arch = "x86_64")]
+        if words[0] == super::VIEW_TAG {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let kind = words[2] >> super::KIND_SHIFT;
+            let key = ListViews::key(words);
+            if kind == super::PLACED {
+                let set = ListViews::placed_set(key);
+                // SAFETY: `set < PLACED_MRU_SETS`; `_mm_prefetch` is a pure hint.
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        self.views.placed_keys.as_ptr().add(set).cast::<i8>(),
+                    );
+                }
+            } else if kind == super::CONSTANT {
+                let set = ListViews::cbv_set(key);
+                // SAFETY: `set < CBV_MRU_SETS`; `_mm_prefetch` is a pure hint.
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        self.views.cbv_keys.as_ptr().add(set).cast::<i8>(),
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = words;
+    }
 }
 
 type TexContentKey = (usize, Option<[u32; 10]>, u32, u32, u32);
@@ -11166,9 +11274,73 @@ const CBV_KIND_SHADOW: u8 = 2;
 const CBV_KIND_NATIVE_256: u8 = 0x40;
 const CBV_KIND_IS_PRIMARY: u8 = 0x80;
 
-/// Probes an 8-way key directory (`64 B` = one full x86 cache line) for non-zero `key`.
+/// 64-byte cache-line-aligned 8-way key directory set so every AVX2 probe loads
+/// exactly one L1/L2 cache line with zero cache-line splits.
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct KeySet8([u64; 8]);
+
+const _: () = assert!(std::mem::size_of::<KeySet8>() == 64);
+const _: () = assert!(std::mem::align_of::<KeySet8>() == 64);
+
+impl std::ops::Deref for KeySet8 {
+    type Target = [u64; 8];
+    #[inline(always)]
+    fn deref(&self) -> &[u64; 8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KeySet8 {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u64; 8] {
+        &mut self.0
+    }
+}
+
+const PLRU8_AND: [u8; 8] = [
+    0xFF,
+    !0b000_1000,
+    !0b000_0010,
+    !0b001_0010,
+    !0b000_0001,
+    !0b010_0001,
+    !0b000_0101,
+    !0b100_0101,
+];
+const PLRU8_OR: [u8; 8] = [
+    0b000_1011,
+    0b000_0011,
+    0b001_0001,
+    0b000_0001,
+    0b010_0100,
+    0b000_0100,
+    0b100_0000,
+    0,
+];
+
+const PLRU8_VICTIM_LUT: [u8; 128] = {
+    let mut lut = [0u8; 128];
+    let mut b = 0usize;
+    while b < 128 {
+        lut[b] = if (b & 1) == 0 {
+            if (b & 2) == 0 {
+                ((b >> 3) & 1) as u8
+            } else {
+                2 + ((b >> 4) & 1) as u8
+            }
+        } else if (b & 4) == 0 {
+            4 + ((b >> 5) & 1) as u8
+        } else {
+            6 + ((b >> 6) & 1) as u8
+        };
+        b += 1;
+    }
+    lut
+};
+
 #[inline(always)]
-fn plru8_find(keys: &[u64; 8], key: u64) -> Option<usize> {
+fn plru8_find_scalar(keys: &[u64; 8], key: u64) -> Option<usize> {
     if keys[0] == key {
         Some(0)
     } else if keys[1] == key {
@@ -11190,51 +11362,56 @@ fn plru8_find(keys: &[u64; 8], key: u64) -> Option<usize> {
     }
 }
 
-/// Updates 7-bit tree-PLRU state (bit 0 = root half, bits 1..2 = quarter halves,
-/// bits 3..6 = leaf pairs) after accessing `way` in `0..8`.
-#[inline(always)]
-fn plru8_touch(bits: u8, way: usize) -> u8 {
-    match way {
-        0 => bits | 0b000_1011,
-        1 => (bits & !0b000_1000) | 0b000_0011,
-        2 => (bits & !0b000_0010) | 0b001_0001,
-        3 => (bits & !0b001_0010) | 0b000_0001,
-        4 => (bits & !0b000_0001) | 0b010_0100,
-        5 => (bits & !0b010_0001) | 0b000_0100,
-        6 => (bits & !0b000_0101) | 0b100_0000,
-        _ => bits & !0b100_0101,
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn plru8_find_avx2(keys: &[u64; 8], key: u64) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_loadu_si256,
+        _mm256_movemask_pd, _mm256_set1_epi64x,
+    };
+    let needle = _mm256_set1_epi64x(key as i64);
+    let ptr = keys.as_ptr().cast::<__m256i>();
+    // SAFETY: `keys` is 64 bytes (`[u64; 8]`).
+    let v0 = unsafe { _mm256_loadu_si256(ptr) };
+    let v1 = unsafe { _mm256_loadu_si256(ptr.add(1)) };
+    let m0 = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v0, needle))) as u32;
+    let m1 = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v1, needle))) as u32;
+    let mask = m0 | (m1 << 4);
+    if mask != 0 {
+        Some(mask.trailing_zeros() as usize)
+    } else {
+        None
     }
 }
 
-/// Selects the first empty slot (`key == 0`) or the 7-bit tree-PLRU victim way.
+/// Probes an 8-way key directory (`64 B` = one full x86 cache line) for non-zero `key`
+/// using AVX2 2×4-lane `vpcmpeqq` + `vmovmskpd` (1 predictable hit/miss branch vs 8).
+#[inline(always)]
+fn plru8_find(keys: &[u64; 8], key: u64) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fast() {
+        // SAFETY: runtime verified AVX2.
+        return unsafe { plru8_find_avx2(keys, key) };
+    }
+    plru8_find_scalar(keys, key)
+}
+
+/// Updates 7-bit tree-PLRU state (bit 0 = root half, bits 1..2 = quarter halves,
+/// bits 3..6 = leaf pairs) branchlessly after accessing `way` in `0..8`.
+#[inline(always)]
+fn plru8_touch(bits: u8, way: usize) -> u8 {
+    let w = way & 7;
+    (bits & PLRU8_AND[w]) | PLRU8_OR[w]
+}
+
+/// Selects the first empty slot (`key == 0`) or the 7-bit tree-PLRU victim way
+/// using AVX2 zero-lane detection + branchless 128B victim LUT.
 #[inline(always)]
 fn plru8_victim(keys: &[u64; 8], bits: u8) -> usize {
-    if keys[0] == 0 {
-        0
-    } else if keys[1] == 0 {
-        1
-    } else if keys[2] == 0 {
-        2
-    } else if keys[3] == 0 {
-        3
-    } else if keys[4] == 0 {
-        4
-    } else if keys[5] == 0 {
-        5
-    } else if keys[6] == 0 {
-        6
-    } else if keys[7] == 0 {
-        7
-    } else if (bits & 1) == 0 {
-        if (bits & 2) == 0 {
-            usize::from((bits >> 3) & 1)
-        } else {
-            2 + usize::from((bits >> 4) & 1)
-        }
-    } else if (bits & 4) == 0 {
-        4 + usize::from((bits >> 5) & 1)
+    if let Some(empty) = plru8_find(keys, 0) {
+        empty
     } else {
-        6 + usize::from((bits >> 6) & 1)
+        usize::from(PLRU8_VICTIM_LUT[usize::from(bits & 0x7F)])
     }
 }
 
@@ -11470,14 +11647,14 @@ struct ListViews {
     start: usize,
     /// Startup-verified `(rec_base, sec_base, raw_srv_flags)` for direct AMD descriptor access.
     amd_direct: Option<(usize, usize, u32)>,
-    /// 8-way 65536-slot L2 MRU (`64 B`/entry) with a 64B/set (1 cache line)
+    /// 8-way 65536-slot L2 MRU (`64 B`/entry) with a 64B-aligned cache-line
     /// key directory (`placed_keys`, 512 KiB) for Placed buffer SRVs.
-    placed_keys: Box<[[u64; PLACED_MRU_WAYS]; PLACED_MRU_SETS]>,
+    placed_keys: Box<[KeySet8; PLACED_MRU_SETS]>,
     placed_mru: Box<[PlacedMruEntry; PLACED_MRU_SLOTS]>,
     placed_lru: Box<[u8; PLACED_MRU_SETS]>,
-    /// 8-way 32768-slot L2 MRU (`64 B`/entry) with a 64B/set (1 cache line)
+    /// 8-way 32768-slot L2 MRU (`64 B`/entry) with a 64B-aligned cache-line
     /// key directory (`cbv_keys`, 256 KiB) isolated for ephemeral CBVs.
-    cbv_keys: Box<[[u64; CBV_MRU_WAYS]; CBV_MRU_SETS]>,
+    cbv_keys: Box<[KeySet8; CBV_MRU_SETS]>,
     cbv_mru: Box<[CbvMruEntry; CBV_MRU_SLOTS]>,
     cbv_lru: Box<[u8; CBV_MRU_SETS]>,
     /// Cached primary in-place shadow (e.g. `<4 GiB` 185 MiB graphics heap),
@@ -11860,15 +12037,15 @@ impl ListViews {
                 self.primary_b_gen = b_gen;
             }
             self.primary_checked_sg = cur_sg;
-            let list_epoch = list.epoch();
-            if self.primary_kept_rec != recording || self.primary_kept_epoch != list_epoch {
+            let write_epoch = list.write_epoch();
+            if self.primary_kept_rec != recording || self.primary_kept_epoch != write_epoch {
                 list.keep_in_place(primary);
                 self.primary_kept_rec = recording;
-                self.primary_kept_epoch = list_epoch;
+                self.primary_kept_epoch = write_epoch;
             }
             return true;
         }
-        let list_epoch = list.epoch();
+        let write_epoch = list.write_epoch();
         if !shadow.is_removed()
             && let Some((start, safe_end, b_gen)) = shadow.buffer_safe_span()
         {
@@ -11886,7 +12063,7 @@ impl ListViews {
                 self.primary_b_gen = b_gen;
                 self.primary_checked_sg = cur_sg;
                 self.primary_kept_rec = recording;
-                self.primary_kept_epoch = list_epoch;
+                self.primary_kept_epoch = write_epoch;
                 list.keep_in_place(shadow);
                 return true;
             }
@@ -11898,7 +12075,7 @@ impl ListViews {
                 safe_end,
                 b_gen,
                 cur_sg,
-                Some((recording, list_epoch)),
+                Some((recording, write_epoch)),
             );
             return false;
         }
@@ -12157,9 +12334,10 @@ impl ListViews {
                 step,
                 start,
                 amd_direct,
-                placed_keys: vec![[0u64; PLACED_MRU_WAYS]; PLACED_MRU_SETS]
+                placed_keys: vec![KeySet8([0u64; PLACED_MRU_WAYS]); PLACED_MRU_SETS]
                     .into_boxed_slice()
                     .try_into()
+                    .ok()
                     .unwrap(),
                 placed_mru: (0..PLACED_MRU_SLOTS)
                     .map(|_| PlacedMruEntry::empty())
@@ -12169,9 +12347,10 @@ impl ListViews {
                     .ok()
                     .unwrap(),
                 placed_lru: vec![0u8; PLACED_MRU_SETS].into_boxed_slice().try_into().unwrap(),
-                cbv_keys: vec![[0u64; CBV_MRU_WAYS]; CBV_MRU_SETS]
+                cbv_keys: vec![KeySet8([0u64; CBV_MRU_WAYS]); CBV_MRU_SETS]
                     .into_boxed_slice()
                     .try_into()
+                    .ok()
                     .unwrap(),
                 cbv_mru: (0..CBV_MRU_SLOTS)
                     .map(|_| CbvMruEntry::empty())
@@ -12382,8 +12561,8 @@ impl Drop for Zone2Slab {
 pub(crate) fn sync_cached_table_cbvs(
     list: &crate::host::HostList,
     recording: u64,
-    list_epoch: u64,
     write_epoch: u64,
+    cur_sg: u32,
     wgen: u64,
     force_refresh: bool,
     uses_primary_in_place: bool,
@@ -12393,7 +12572,6 @@ pub(crate) fn sync_cached_table_cbvs(
     words_at: impl Fn(u32) -> [u32; 3],
     mut on_shadow_cbv: impl FnMut(&std::sync::Arc<crate::shadow::Shadow>, u64, u32),
 ) -> bool {
-    let cur_sg = crate::shadow::buffers_removed() as u32;
     let write_epoch_u32 = write_epoch as u32;
     let wgen_u32 = wgen as u32;
     let smode = if shadow_cbv_mask != 0 {
@@ -12430,12 +12608,12 @@ pub(crate) fn sync_cached_table_cbvs(
                         }
                         views.primary_checked_sg = cur_sg;
                     }
-                    if views.primary_kept_rec != recording || views.primary_kept_epoch != list_epoch {
+                    if views.primary_kept_rec != recording || views.primary_kept_epoch != write_epoch {
                         if let Some(ref primary) = views.primary_in_place {
                             list.keep_in_place(primary);
                         }
                         views.primary_kept_rec = recording;
-                        views.primary_kept_epoch = list_epoch;
+                        views.primary_kept_epoch = write_epoch;
                     }
                     fast_ok = true;
                 }
@@ -12498,8 +12676,13 @@ pub(crate) fn sync_cached_table_cbvs(
                                 views.clear_cbv_slot(set, way);
                                 return false;
                             }
-                            if let Some(ref shadow) = views.cbv_mru[slot_idx].shadow {
-                                list.keep_in_place(shadow);
+                            let mru = &mut views.cbv_mru[slot_idx];
+                            if let Some(ref shadow) = mru.shadow {
+                                if mru.ready_recording != recording || mru.ready_epoch != write_epoch_u32 {
+                                    list.keep_in_place(shadow);
+                                    mru.ready_recording = recording;
+                                    mru.ready_epoch = write_epoch_u32;
+                                }
                                 views.cbv_lru[set] = plru8_touch(views.cbv_lru[set], way);
                                 pinned = true;
                             }
@@ -12518,15 +12701,15 @@ pub(crate) fn sync_cached_table_cbvs(
                                 return false;
                             }
                             if matches!(hit, FastShadowHit::Primary) {
-                                if views.primary_kept_rec != recording || views.primary_kept_epoch != list_epoch {
+                                if views.primary_kept_rec != recording || views.primary_kept_epoch != write_epoch {
                                     if let Some(ref primary) = views.primary_in_place {
                                         list.keep_in_place(primary);
                                     }
                                     views.primary_kept_rec = recording;
-                                    views.primary_kept_epoch = list_epoch;
+                                    views.primary_kept_epoch = write_epoch;
                                 }
                             } else {
-                                let _ = views.keep_fast_in_place_ref(hit, list, recording, list_epoch);
+                                let _ = views.keep_fast_in_place_ref(hit, list, recording, write_epoch);
                             }
                             pinned = true;
                         }
@@ -14086,5 +14269,101 @@ mod amd_direct_tests {
             };
             assert_eq!(single.0, expected.0);
         }
+    }
+
+    #[test]
+    fn plru8_avx2_and_lut_match_reference_exhaustively() {
+        assert_eq!(std::mem::size_of::<KeySet8>(), 64);
+        assert_eq!(std::mem::align_of::<KeySet8>(), 64);
+
+        let keys = KeySet8([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        for (way, &k) in keys.iter().enumerate() {
+            assert_eq!(plru8_find(&keys, k), Some(way));
+            assert_eq!(plru8_find_scalar(&keys, k), Some(way));
+        }
+        assert_eq!(plru8_find(&keys, 0x99), None);
+        assert_eq!(plru8_find(&keys, 0), None);
+
+        // Reference branchy tree-PLRU touch & victim verified against branchless LUTs for all 128 states.
+        let ref_touch = |bits: u8, way: usize| -> u8 {
+            match way {
+                0 => bits | 0b000_1011,
+                1 => (bits & !0b000_1000) | 0b000_0011,
+                2 => (bits & !0b000_0010) | 0b001_0001,
+                3 => (bits & !0b001_0010) | 0b000_0001,
+                4 => (bits & !0b000_0001) | 0b010_0100,
+                5 => (bits & !0b010_0001) | 0b000_0100,
+                6 => (bits & !0b000_0101) | 0b100_0000,
+                _ => bits & !0b100_0101,
+            }
+        };
+        let ref_victim = |bits: u8| -> usize {
+            if (bits & 1) == 0 {
+                if (bits & 2) == 0 {
+                    usize::from((bits >> 3) & 1)
+                } else {
+                    2 + usize::from((bits >> 4) & 1)
+                }
+            } else if (bits & 4) == 0 {
+                4 + usize::from((bits >> 5) & 1)
+            } else {
+                6 + usize::from((bits >> 6) & 1)
+            }
+        };
+        for bits in 0u8..128 {
+            for way in 0..8 {
+                assert_eq!(plru8_touch(bits, way), ref_touch(bits, way), "bits={bits:#x} way={way}");
+            }
+            assert_eq!(plru8_victim(&keys, bits), ref_victim(bits), "full set bits={bits:#x}");
+        }
+        // Verify empty-slot priority for every single empty position 0..8.
+        for empty_way in 0..8 {
+            let mut partial = keys;
+            partial[empty_way] = 0;
+            assert_eq!(plru8_victim(&partial, 0x7F), empty_way);
+        }
+    }
+
+    #[test]
+    fn amd_rec_buf_contiguous_odd_even_and_sparse_64b_wc_flush_exact() {
+        #[repr(align(64))]
+        struct AlignedHeap64([[u8; 32]; 32]);
+
+        // Contiguous runs across both even (64B-aligned) and odd (32B-aligned) starts
+        // and all lengths 1..=17 (exercising odd-head align + 4x32B + 2x32B + 1x32B tails).
+        for start in [0u32, 1, 2, 3, 5] {
+            for len in 1..=17usize {
+                let mut actual = AlignedHeap64([[0xCCu8; 32]; 32]);
+                let mut expected = AlignedHeap64([[0xCCu8; 32]; 32]);
+                let mut buf = AmdRecBuf::new();
+                for i in 0..len {
+                    let slot = start + i as u32;
+                    let mut rec = [0u8; 32];
+                    for (bi, b) in rec.iter_mut().enumerate() {
+                        *b = ((slot as usize * 17 + bi * 3 + len) & 0xFF) as u8;
+                    }
+                    buf.push_bytes(slot, rec);
+                    expected.0[slot as usize] = rec;
+                }
+                assert!(buf.contiguous, "start={start} len={len} must stay contiguous");
+                buf.flush_to(actual.0.as_mut_ptr() as usize);
+                assert_eq!(buf.len, 0);
+                assert!(buf.contiguous, "contiguous flag resets after flush_to");
+                assert_eq!(actual.0, expected.0, "contiguous start={start} len={len}");
+            }
+        }
+
+        // Sparse gapped slots including odd-started run [1, 2, 3, 4] (aligns pair (2,3) to 64B).
+        let mut actual = AlignedHeap64([[0xDDu8; 32]; 32]);
+        let mut expected = AlignedHeap64([[0xDDu8; 32]; 32]);
+        let mut buf = AmdRecBuf::new();
+        for &slot in &[1u32, 2, 3, 4, 9, 10, 11, 14, 15, 20] {
+            let rec = [slot as u8; 32];
+            buf.push_bytes(slot, rec);
+            expected.0[slot as usize] = rec;
+        }
+        assert!(!buf.contiguous);
+        buf.flush_to(actual.0.as_mut_ptr() as usize);
+        assert_eq!(actual.0, expected.0, "sparse 64B-aligned flush mismatch");
     }
 }

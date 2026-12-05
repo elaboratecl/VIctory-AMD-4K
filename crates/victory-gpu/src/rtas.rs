@@ -94,9 +94,10 @@ pub const DEFAULT_MAX_BLAS_RT30: u32 = 16;
 /// (`VICTORY_RT_MAX_BLAS_PER_FRAME`).
 pub const DEFAULT_MAX_BLAS_PER_FRAME: u32 = 24;
 
-/// Default secondary-TLAS rebuild stride under `VICTORY_RT_PRESET=rt30` (rebuild each
-/// secondary TLAS every 2nd frame, staggered across frames; primary TLAS rebuilds every frame).
-pub const DEFAULT_TLAS_STRIDE_RT30: u64 = 2;
+/// Default secondary-TLAS rebuild stride under `VICTORY_RT_PRESET=rt30` (`1` = rebuild every
+/// frame for UAF safety against per-TLAS compaction retirement; set `VICTORY_RT_TLAS_STRIDE=2`
+/// to opt in to staggered secondary-TLAS throttling).
+pub const DEFAULT_TLAS_STRIDE_RT30: u64 = 1;
 
 /// Default secondary-TLAS rebuild stride under `VICTORY_RT_PRESET=full` (every frame).
 pub const DEFAULT_TLAS_STRIDE_FULL: u64 = 1;
@@ -104,9 +105,27 @@ pub const DEFAULT_TLAS_STRIDE_FULL: u64 = 1;
 /// Upper clamp for `VICTORY_RT_TLAS_STRIDE` (bounds retirement latency).
 pub const MAX_TLAS_STRIDE: u64 = 8;
 
-/// Pending retired BLAS slice backlog above which secondary-TLAS staggering temporarily
+/// Default pending retired BLAS slice backlog above which secondary-TLAS staggering temporarily
 /// yields so all TLASes rebuild every frame to drain retired slices promptly.
-pub const TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD: usize = 48;
+/// Configurable via `VICTORY_RT_TLAS_STAGGER_BACKLOG` (default `256`).
+pub const TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD: usize = 256;
+
+/// Minimum sub-heap free headroom below which secondary-TLAS staggering temporarily yields
+/// so all TLASes rebuild every frame to accelerate BLAS retirement (`32 MiB`).
+pub const TLAS_STAGGER_MIN_SUBHEAP_FREE_BYTES: u64 = SUBHEAP_TLAS_RESERVE_BYTES * 2;
+
+/// Maximum plausible byte span for a single BLAS geometry buffer lookup (`64 MiB`),
+/// preventing corrupt meshlet headers or vertex/index counts from triggering multi-GB allocations.
+pub const MAX_RT_GEOM_BUFFER_BYTES: u64 = 64 << 20;
+
+/// Maximum plausible triangle count in a single Rockstar meshlet IB (`4M` triangles = `16 MiB` prims).
+const MAX_MESHLET_TRI_DWORDS: u64 = 4 << 20;
+
+/// Page granularity (`64 KiB`) for [`ReadablePageCache`].
+pub const READ_CACHE_PAGE_SHIFT: u32 = 16;
+
+/// Byte size of one cached page in [`ReadablePageCache`] (`64 KiB`).
+pub const READ_CACHE_PAGE_BYTES: u64 = 1u64 << READ_CACHE_PAGE_SHIFT;
 
 /// `RT-30` quality/performance preset parsed from `VICTORY_RT_PRESET` (`rt30` | `full`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,9 +255,9 @@ pub fn rt_tlas_skip_enabled() -> bool {
     })
 }
 
-/// Parses `VICTORY_RT_TLAS_STRIDE` (`1..=8`): defaults to [`DEFAULT_TLAS_STRIDE_RT30`] (`2`)
+/// Parses `VICTORY_RT_TLAS_STRIDE` (`1..=8`): defaults to [`DEFAULT_TLAS_STRIDE_RT30`] (`1`)
 /// under [`RtPreset::Rt30`] and [`DEFAULT_TLAS_STRIDE_FULL`] (`1`) under [`RtPreset::Full`].
-/// Set `VICTORY_RT_TLAS_STRIDE=1` to roll back staggered secondary-TLAS throttling completely.
+/// Set `VICTORY_RT_TLAS_STRIDE=2` to opt in to staggered secondary-TLAS throttling.
 pub fn parse_rt_tlas_stride(value: Option<&str>, preset: RtPreset) -> u64 {
     let default = match preset {
         RtPreset::Rt30 => DEFAULT_TLAS_STRIDE_RT30,
@@ -249,7 +268,7 @@ pub fn parse_rt_tlas_stride(value: Option<&str>, preset: RtPreset) -> u64 {
         .map_or(default, |n| n.clamp(1, MAX_TLAS_STRIDE))
 }
 
-/// Cached process-wide `VICTORY_RT_TLAS_STRIDE` (`2` in `Rt30`, `1` in `Full`, rollback `=1`).
+/// Cached process-wide `VICTORY_RT_TLAS_STRIDE` (defaults to `1` in both `Rt30` and `Full`; opt-in `=2`).
 #[inline]
 pub fn rt_tlas_stride() -> u64 {
     static STRIDE: OnceLock<u64> = OnceLock::new();
@@ -259,6 +278,40 @@ pub fn rt_tlas_stride() -> u64 {
             rt_preset(),
         )
     })
+}
+
+/// Parses `VICTORY_RT_TLAS_STAGGER_BACKLOG` (default [`TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD`] = `256`,
+/// clamped `16..=8192`).
+pub fn parse_rt_tlas_stagger_backlog(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD, |n| n.clamp(16, 8192))
+}
+
+/// Cached process-wide `VICTORY_RT_TLAS_STAGGER_BACKLOG` threshold (default `256`).
+#[inline]
+pub fn rt_tlas_stagger_backlog() -> usize {
+    static THRESHOLD: OnceLock<usize> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        parse_rt_tlas_stagger_backlog(
+            std::env::var("VICTORY_RT_TLAS_STAGGER_BACKLOG").ok().as_deref(),
+        )
+    })
+}
+
+/// Pure urgency predicate deciding whether secondary-TLAS staggering must temporarily yield
+/// so all TLASes rebuild every frame to drain retired BLAS slices promptly.
+///
+/// Returns `true` iff `subheap_free_bytes < TLAS_STAGGER_MIN_SUBHEAP_FREE_BYTES` (`32 MiB`)
+/// OR `retired_blas_backlog > backlog_threshold` (default `256`).
+#[inline]
+pub const fn tlas_stagger_retirer_urgent(
+    retired_blas_backlog: usize,
+    subheap_free_bytes: u64,
+    backlog_threshold: usize,
+) -> bool {
+    subheap_free_bytes < TLAS_STAGGER_MIN_SUBHEAP_FREE_BYTES
+        || retired_blas_backlog > backlog_threshold
 }
 
 /// Parses `VICTORY_RT_COMPACT` (`1`/`true`/`on` = enabled [default]; `0`/`false`/`off`/`no` = disabled).
@@ -652,13 +705,21 @@ pub fn canonicalize_geometry_desc(raw: &RawGeometryDesc) -> CanonicalGeometry {
 ///
 /// `read_u32` reads a little-endian `u32` at byte offset `off` from `IB` (returning `None` if unmapped).
 pub fn meshlet_ib_byte_span(index_count: u32, mut read_u32: impl FnMut(u64) -> Option<u32>) -> u64 {
-    let fallback = 2u64.saturating_mul(u64::from(index_count));
+    let fallback = 2u64
+        .saturating_mul(u64::from(index_count))
+        .min(MAX_RT_GEOM_BUFFER_BYTES);
     let (Some(w0), Some(w1)) = (read_u32(0), read_u32(4)) else {
         return fallback;
     };
     let num_clusters = u64::from(w0 & 0x1_FFFF);
     let num_tri_dwords = u64::from(w1);
-    if num_clusters == 0 && num_tri_dwords == 0 {
+    // Match `RTAS_UNPACK_HLSL` (`num_clusters == 0 || num_clusters > 2048`) and reject
+    // uninitialized/corrupt `w1` headers (e.g. `0xffcc_0000 << 2` = ~17 GB!) cleanly.
+    if num_clusters == 0
+        || num_clusters > 2048
+        || num_tri_dwords == 0
+        || num_tri_dwords > MAX_MESHLET_TRI_DWORDS
+    {
         return fallback;
     }
     let prim_base = 12u64.saturating_add(num_clusters << 4);
@@ -683,7 +744,10 @@ pub fn meshlet_ib_byte_span(index_count: u32, mut read_u32: impl FnMut(u64) -> O
     } else {
         u64::from(index_count).saturating_mul(2)
     };
-    vert_table_base.saturating_add(vert_table_bytes).max(fallback)
+    vert_table_base
+        .saturating_add(vert_table_bytes)
+        .max(fallback)
+        .min(MAX_RT_GEOM_BUFFER_BYTES)
 }
 
 /// Converts a [`RawGeometryDesc`] into a Windows D3D12 [`D3D12_RAYTRACING_GEOMETRY_DESC`].
@@ -1568,6 +1632,136 @@ pub struct TlasBuildSignature {
     pub inst_hash: u64,
     pub blas_gen: u64,
     pub pc_gpuva: u64,
+}
+
+/// Lightweight 64 KiB-page readability cache invalidated whenever `(buffers_changed, remap_epoch)`
+/// advances, preventing repeated `VirtualQuery` PTE walks across huge committed title pools.
+#[derive(Default, Debug)]
+pub struct ReadablePageCache {
+    epoch: (u64, u64),
+    pages: HashSet<u64>,
+}
+
+impl ReadablePageCache {
+    const MAX_PAGES: usize = 4096;
+    const MAX_INSERT_PER_QUERY: u64 = 256;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn epoch(&self) -> (u64, u64) {
+        self.epoch
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Synchronizes cache epoch, clearing stale cached pages whenever `epoch` changes.
+    /// Returns `true` if the cache was invalidated.
+    pub fn sync_epoch(&mut self, epoch: (u64, u64)) -> bool {
+        if self.epoch != epoch {
+            self.pages.clear();
+            self.epoch = epoch;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` iff every 64 KiB page overlapping `[va, va + bytes)` is already verified
+    /// readable at `epoch`.
+    pub fn covers(&self, va: u64, bytes: u64, epoch: (u64, u64)) -> bool {
+        if self.epoch != epoch || va == 0 || bytes == 0 {
+            return false;
+        }
+        let Some(end) = va.checked_add(bytes) else {
+            return false;
+        };
+        let first_p = va >> READ_CACHE_PAGE_SHIFT;
+        let last_p = (end - 1) >> READ_CACHE_PAGE_SHIFT;
+        (first_p..=last_p).all(|p| self.pages.contains(&p))
+    }
+
+    /// Caches fully-covered 64 KiB pages within a verified readable region `[r_lo, r_hi)`,
+    /// centered around `[focus_va, focus_end)` and capped to avoid unbounded HashSet growth.
+    pub fn insert_verified_region(
+        &mut self,
+        r_lo: u64,
+        r_hi: u64,
+        focus_va: u64,
+        focus_end: u64,
+        epoch: (u64, u64),
+    ) {
+        self.sync_epoch(epoch);
+        if r_lo >= r_hi {
+            return;
+        }
+        let reg_first = r_lo.div_ceil(READ_CACHE_PAGE_BYTES);
+        let reg_last_excl = r_hi >> READ_CACHE_PAGE_SHIFT;
+        if reg_first >= reg_last_excl {
+            return;
+        }
+        let focus_first = (focus_va >> READ_CACHE_PAGE_SHIFT).max(reg_first);
+        let focus_last_excl = focus_end
+            .div_ceil(READ_CACHE_PAGE_BYTES)
+            .min(reg_last_excl);
+        let lo_p = focus_first;
+        let hi_p = focus_last_excl
+            .max(lo_p.saturating_add(16).min(reg_last_excl))
+            .min(lo_p.saturating_add(Self::MAX_INSERT_PER_QUERY))
+            .min(reg_last_excl);
+        if self.pages.len().saturating_add((hi_p - lo_p) as usize) > Self::MAX_PAGES {
+            self.pages.clear();
+        }
+        for p in lo_p..hi_p {
+            self.pages.insert(p);
+        }
+    }
+
+    /// Verifies `[va, va + bytes)` is readable at `epoch`, invoking `query_region(addr)` ONLY on
+    /// uncached 64 KiB pages. `query_region` returns `Some((region_lo, region_hi))` for a
+    /// committed, non-guard readable region covering `addr`, or `None` if unreadable.
+    pub fn verify_range_with(
+        &mut self,
+        va: u64,
+        bytes: u64,
+        epoch: (u64, u64),
+        mut query_region: impl FnMut(u64) -> Option<(u64, u64)>,
+    ) -> bool {
+        if va == 0 || bytes == 0 || bytes > (32 << 20) {
+            return false;
+        }
+        let Some(end) = va.checked_add(bytes) else {
+            return false;
+        };
+        self.sync_epoch(epoch);
+        let mut cur = va;
+        while cur < end {
+            let p = cur >> READ_CACHE_PAGE_SHIFT;
+            if self.pages.contains(&p) {
+                cur = (p.saturating_add(1)) << READ_CACHE_PAGE_SHIFT;
+                continue;
+            }
+            let Some((r_lo, r_hi)) = query_region(cur) else {
+                return false;
+            };
+            if r_lo > cur || r_hi <= cur {
+                return false;
+            }
+            self.insert_verified_region(r_lo, r_hi, cur, end, epoch);
+            cur = r_hi;
+        }
+        true
+    }
 }
 
 /// Fast 64-bit content hash over raw `D3D12_RAYTRACING_INSTANCE_DESC[]` bytes (8-byte word loop).
@@ -3035,8 +3229,8 @@ pub fn geom_table_gpuva() -> u64 {
 /// 0=prebuild, 1=build_hook, 2=rehydrate_hook, 3=copy_hook,
 /// 4=blas_built, 5=blas_unpacked, 6=blas_empty, 7=blas_deferred,
 /// 8=blas_compacted, 9=tlas_built, 10=copies_exec, 11=geom_records_written,
-/// 12=tlas_skipped, 13=async_q3_submits, 14=tlas_staggered.
-static HOOK_COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// 12=tlas_skipped, 13=async_q3_submits, 14=tlas_staggered, 15=vq_calls.
+static HOOK_COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// TLAS skip-reject reason counters for telemetry (`rtas::line`):
 /// 0=no_sig, 1=gpu_written, 2=unreadable_vq, 3=retire_epoch, 4=blas_gen, 5=count_diff, 6=hash_diff.
@@ -3061,6 +3255,7 @@ pub fn line(frames: f64) {
     let tlas_skipped = HOOK_COUNTS[12].swap(0, Ordering::Relaxed) as f64 / f;
     let async_q3_submits = HOOK_COUNTS[13].swap(0, Ordering::Relaxed) as f64 / f;
     let tlas_staggered = HOOK_COUNTS[14].swap(0, Ordering::Relaxed) as f64 / f;
+    let vq_calls = HOOK_COUNTS[15].swap(0, Ordering::Relaxed) as f64 / f;
     let rej_nosig = TLAS_SKIP_REJECTS[0].swap(0, Ordering::Relaxed);
     let rej_gpu = TLAS_SKIP_REJECTS[1].swap(0, Ordering::Relaxed);
     let rej_vq = TLAS_SKIP_REJECTS[2].swap(0, Ordering::Relaxed);
@@ -3101,7 +3296,7 @@ pub fn line(frames: f64) {
         String::new()
     };
     tracing::info!(
-        "DXR 1.1 ({:?}, preset={:?}, tier={}, cap={}/f, compact_cap={}/f, async_q3={}, tlas_stride={}): per frame prebuild={:.1}, BLAS={:.1} (unpack={:.1}, empty={:.1}, defer={:.1}, compact={:.1}), TLAS={:.1} (tlas_skipped={:.1}/f, tlas_staggered={:.1}/f{}), async_q3_submits={:.1}/f, copy={:.1}, geoms={:.1}; live BLAS={} TLAS={}, bank={}/63 (free={}), retired={}, subheap={:.1}/{:.1} MiB (0 B Host RAM)",
+        "DXR 1.1 ({:?}, preset={:?}, tier={}, cap={}/f, compact_cap={}/f, async_q3={}, tlas_stride={}, backlog_cap={}): per frame prebuild={:.1}, BLAS={:.1} (unpack={:.1}, empty={:.1}, defer={:.1}, compact={:.1}), TLAS={:.1} (tlas_skipped={:.1}/f, tlas_staggered={:.1}/f{}), vq_calls={:.2}/f, async_q3_submits={:.1}/f, copy={:.1}, geoms={:.1}; live BLAS={} TLAS={}, bank={}/63 (free={}), retired={}, subheap={:.1}/{:.1} MiB (0 B Host RAM)",
         mode,
         rt_preset(),
         rt_tier(),
@@ -3109,6 +3304,7 @@ pub fn line(frames: f64) {
         max_compacts_per_frame(),
         rt_async_q_enabled(),
         rt_tlas_stride(),
+        rt_tlas_stagger_backlog(),
         prebuild,
         blas,
         unpacked,
@@ -3119,6 +3315,7 @@ pub fn line(frames: f64) {
         tlas_skipped,
         tlas_staggered,
         rej_suffix,
+        vq_calls,
         async_q3_submits,
         copies,
         geoms,
@@ -5632,10 +5829,11 @@ impl DxrRuntime {
                 && existing_slot != 0
                 && existing_bank_gpuva == e.pc_gpuva
         });
-        let retirer_urgent = self
-            .retirer
-            .needs_urgent_tlas_rebuild(TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD)
-            || reg.subheap_available_bytes() < SUBHEAP_TLAS_RESERVE_BYTES.saturating_mul(2);
+        let retirer_urgent = tlas_stagger_retirer_urgent(
+            self.retirer.pending_blas_count(),
+            reg.subheap_available_bytes(),
+            rt_tlas_stagger_backlog(),
+        );
         if self.tlas_stagger.evaluate(
             title_tlas_va,
             instance_count,
@@ -6208,6 +6406,9 @@ impl DxrRuntime {
         };
         // SAFETY: free-threaded D3D12 fence read.
         let q3_completed = unsafe { q3.fence.GetCompletedValue() };
+        if q3_completed == u64::MAX {
+            return 0;
+        }
         q3.reclaim_completed_lists(q3_completed);
 
         // 1. Mark newly-built Q[3] BLASes GPU-ready.
@@ -6574,8 +6775,14 @@ impl DxrRuntime {
         completed_fence: u64,
         current_frame: u64,
     ) -> (usize, usize, Vec<(u64, u64)>) {
+        if completed_fence == u64::MAX {
+            return (0, 0, Vec::new());
+        }
         // 0. Harvest completed async compute Q[3] work (BLAS-ready, two-stage compactions, readbacks, rings).
-        let mut ready_added = self.reclaim_q3_inner(reg, completed_fence, current_frame);
+        //    Gate Q[3]-published compacted BLAS retirements on `last_q0_committed_fence` (not `completed_fence`),
+        //    so already-submitted Q[0] TLAS builds / RayQuery flights referencing `old_slice` MUST land first!
+        let q0_retire_fence = self.last_q0_committed_fence.max(completed_fence);
+        let mut ready_added = self.reclaim_q3_inner(reg, q0_retire_fence, current_frame);
 
         // 1. Mark newly-built Q[0] BLASes GPU-ready now that their submission fence has completed.
         while let Some(&(fence, title_va, pc_gpuva)) = self.in_flight_blas_ready.front() {
@@ -6722,6 +6929,13 @@ impl DxrRuntime {
     }
 }
 
+#[cfg(windows)]
+impl Drop for DxrRuntime {
+    fn drop(&mut self) {
+        self.wait_q3_cpu_idle_inner();
+    }
+}
+
 /// Global lazy [`DxrRuntime`] (`None` until first DXR execution when `RtMode::Shadow | RtMode::Hw`).
 #[cfg(windows)]
 static DXR_RUNTIME: Mutex<Option<DxrRuntime>> = Mutex::new(None);
@@ -6835,52 +7049,103 @@ fn with_runtime<R>(f: impl FnOnce(&mut DxrRuntime) -> R) -> Option<R> {
     out
 }
 
-/// Safely verifies `[va, va + bytes)` is committed, non-guard readable title memory via
-/// `VirtualQuery` and hashes its raw `D3D12_RAYTRACING_INSTANCE_DESC[]` bytes for TLAS skip detection.
+/// Global 64 KiB-page readability cache for the `!safecopy::on()` fallback path,
+/// invalidated automatically whenever `(shadow::buffers_changed(), watch::remap_epoch())` advances.
 #[cfg(windows)]
-fn read_and_hash_tlas_instances(va: u64, bytes: u64) -> Option<u64> {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        PAGE_WRITECOPY, VirtualQuery,
-    };
-    const READABLE: u32 = PAGE_READONLY
-        | PAGE_READWRITE
-        | PAGE_WRITECOPY
-        | PAGE_EXECUTE_READ
-        | PAGE_EXECUTE_READWRITE
-        | PAGE_EXECUTE_WRITECOPY;
-    if va == 0 || bytes == 0 || bytes > (32 << 20) {
+static READABLE_PAGE_CACHE: OnceLock<Mutex<ReadablePageCache>> = OnceLock::new();
+
+/// Safely reads one little-endian `u32` from title memory without calling `VirtualQuery`.
+#[cfg(windows)]
+#[inline]
+fn read_title_u32_safe(va: u64) -> Option<u32> {
+    if va == 0 {
         return None;
     }
-    let end = va.checked_add(bytes)?;
-    let mut cur = va;
-    while cur < end {
-        let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: plain VirtualQuery over caller-validated range.
-        let got = unsafe {
-            VirtualQuery(
-                cur as *const std::ffi::c_void,
-                &mut mbi,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if got == 0
-            || mbi.State != MEM_COMMIT
-            || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
-            || (mbi.Protect & READABLE) == 0
-        {
-            return None;
-        }
-        let region_end = (mbi.BaseAddress as u64).checked_add(mbi.RegionSize as u64)?;
-        if region_end <= cur {
-            return None;
-        }
-        cur = region_end;
+    let mut bytes = [0u8; 4];
+    if crate::host::read_into(va as *const u8, &mut bytes) {
+        Some(u32::from_le_bytes(bytes))
+    } else {
+        None
     }
-    // SAFETY: VirtualQuery confirmed every page in `[va, va + bytes)` is committed, non-guard, and readable.
-    let slice = unsafe { std::slice::from_raw_parts(va as *const u8, bytes as usize) };
-    Some(hash_tlas_instance_bytes(slice))
+}
+
+/// Safely reads `[va, va + bytes)` from title memory and hashes its raw
+/// `D3D12_RAYTRACING_INSTANCE_DESC[]` bytes for TLAS skip detection.
+///
+/// - When `crate::safecopy::on()` is enabled (default), reads directly via VEH-protected
+///   `host::read_into` into a reusable thread-local scratch buffer: **0 `VirtualQuery` kernel
+///   syscalls** (eliminating `ntoskrnl.exe!MiGetPageProtection` / `MiQueryAddressState` PTE walks)
+///   and 100% fault-safe even under concurrent `VirtualFree`.
+/// - When `VICTORY_SAFE_COPY=0`, gates `VirtualQuery` through [`READABLE_PAGE_CACHE`] (64 KiB
+///   page granularity, invalidated on `(buffers_changed, remap_epoch)`) so `VirtualQuery` runs at
+///   most once per new 64 KiB page/region per epoch, then reads via `host::read_into`.
+#[cfg(windows)]
+fn read_and_hash_tlas_instances(va: u64, bytes: u64) -> Option<u64> {
+    if va == 0 || bytes == 0 || bytes > (32 << 20) || va.checked_add(bytes).is_none() {
+        return None;
+    }
+    let len = bytes as usize;
+
+    if !crate::safecopy::on() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+            PAGE_WRITECOPY, VirtualQuery,
+        };
+        const READABLE: u32 = PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY;
+        let epoch = (crate::shadow::buffers_changed(), crate::watch::remap_epoch());
+        let cache_lock = READABLE_PAGE_CACHE.get_or_init(|| Mutex::new(ReadablePageCache::new()));
+        let readable = {
+            let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            cache.verify_range_with(va, bytes, epoch, |cur| {
+                HOOK_COUNTS[15].fetch_add(1, Ordering::Relaxed);
+                let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: plain VirtualQuery over caller-validated range on cache miss.
+                let got = unsafe {
+                    VirtualQuery(
+                        cur as *const std::ffi::c_void,
+                        &mut mbi,
+                        size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if got == 0
+                    || mbi.State != MEM_COMMIT
+                    || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+                    || (mbi.Protect & READABLE) == 0
+                {
+                    return None;
+                }
+                let r_lo = mbi.BaseAddress as u64;
+                let r_hi = r_lo.checked_add(mbi.RegionSize as u64)?;
+                (r_hi > cur).then_some((r_lo, r_hi))
+            })
+        };
+        if !readable {
+            return None;
+        }
+    }
+
+    thread_local! {
+        static TLAS_HASH_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    TLAS_HASH_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        let ok = crate::host::read_into(va as *const u8, &mut buf[..len]);
+        let out = ok.then(|| hash_tlas_instance_bytes(&buf[..len]));
+        if buf.capacity() > (1 << 20) && len <= (512 << 10) {
+            buf.truncate(512 << 10);
+            buf.shrink_to_fit();
+        }
+        out
+    })
 }
 
 #[cfg(windows)]
@@ -6905,7 +7170,7 @@ fn resolve_geom_for_host(
         let aabb_bytes = raw
             .aabb_count()
             .saturating_mul(raw.aabb_stride().max(24))
-            .max(24);
+            .clamp(24, MAX_RT_GEOM_BUFFER_BYTES);
         let (aabb_buf_gpuva, aabb_byte_off) = if aabb_va != 0 && raw.aabb_count() > 0 {
             if let Some(sh) = crate::shadow::find(aabb_va, aabb_bytes) {
                 sh.refresh(hl, aabb_va, aabb_bytes);
@@ -6949,14 +7214,14 @@ fn resolve_geom_for_host(
         if raw.vertex_buffer != 0 && raw.vertex_count() > 0 {
             let vb_bytes = u64::from(raw.vertex_count())
                 .saturating_mul(canon.clean_vertex_stride.max(12))
-                .max(64);
+                .clamp(64, MAX_RT_GEOM_BUFFER_BYTES);
             let query_va = if canon.orig_vertex_format == dxgi_fmt::R32G32_FLOAT_ROCKSTAR_QUANTIZED {
                 raw.vertex_buffer.saturating_sub(32)
             } else {
                 raw.vertex_buffer
             };
             let query_len = if query_va < raw.vertex_buffer {
-                vb_bytes.saturating_add(32)
+                vb_bytes.saturating_add(32).min(MAX_RT_GEOM_BUFFER_BYTES)
             } else {
                 vb_bytes
             };
@@ -7002,13 +7267,12 @@ fn resolve_geom_for_host(
                         let addr = raw.index_buffer.checked_add(off)?;
                         let in_initial = addr >= span_start && addr.saturating_add(4) <= span_end;
                         if in_initial || crate::shadow::find(addr, 4).is_some() {
-                            // SAFETY: title memory VA verified inside mapped shadow span.
-                            Some(unsafe { (addr as *const u32).read_unaligned() })
+                            read_title_u32_safe(addr)
                         } else {
                             None
                         }
                     });
-                    let need = computed.max(16);
+                    let need = computed.clamp(16, MAX_RT_GEOM_BUFFER_BYTES);
                     let sh = if raw.index_buffer.saturating_add(need) <= span_end {
                         Some(initial_sh)
                     } else {
@@ -7020,7 +7284,9 @@ fn resolve_geom_for_host(
                 }
             } else {
                 let elem = if canon.orig_index_format == dxgi_fmt::R32_UINT { 4u64 } else { 2u64 };
-                let need = u64::from(raw.index_count()).saturating_mul(elem).max(16);
+                let need = u64::from(raw.index_count())
+                    .saturating_mul(elem)
+                    .clamp(16, MAX_RT_GEOM_BUFFER_BYTES);
                 (crate::shadow::find(raw.index_buffer, need), need)
             };
             if let Some(sh) = ib_sh {
@@ -7603,7 +7869,7 @@ pub(crate) fn cancel_flight(flight: ListRtasFlight) {
 /// Strictly O(1) no-op when `RtMode::Off`.
 #[cfg(windows)]
 pub(crate) fn reclaim(completed_fence: u64) {
-    if !rt_mode().uses_dxr() {
+    if !rt_mode().uses_dxr() || completed_fence == u64::MAX {
         return;
     }
     if let Ok(mut bank) = rtas_bank().write() {
@@ -8125,11 +8391,12 @@ mod tests {
 
     #[test]
     fn tlas_stagger_primary_first_build_stride_rollback_and_retirer_uaf_safety() {
-        // 1. Parse VICTORY_RT_TLAS_STRIDE defaults & rollback (=1).
+        // 1. Parse VICTORY_RT_TLAS_STRIDE safe defaults (=1) & opt-in (=2..=8).
         assert_eq!(parse_rt_tlas_stride(None, RtPreset::Rt30), DEFAULT_TLAS_STRIDE_RT30);
-        assert_eq!(DEFAULT_TLAS_STRIDE_RT30, 2);
+        assert_eq!(DEFAULT_TLAS_STRIDE_RT30, 1);
         assert_eq!(parse_rt_tlas_stride(None, RtPreset::Full), DEFAULT_TLAS_STRIDE_FULL);
         assert_eq!(DEFAULT_TLAS_STRIDE_FULL, 1);
+        assert_eq!(parse_rt_tlas_stride(Some("2"), RtPreset::Rt30), 2);
         assert_eq!(parse_rt_tlas_stride(Some("1"), RtPreset::Rt30), 1);
         assert_eq!(parse_rt_tlas_stride(Some("0"), RtPreset::Rt30), 1);
         assert_eq!(parse_rt_tlas_stride(Some("3"), RtPreset::Full), 3);
@@ -10916,5 +11183,200 @@ mod tests {
             rig.execute_and_wait();
             rig.assert_no_debug_errors("staggered TLAS frame 11 on RX 6800");
         }
+    }
+
+    #[test]
+    fn w34_readable_page_cache_hits_and_invalidates_on_epoch_change() {
+        let mut cache = ReadablePageCache::new();
+        let mut vq_calls = 0usize;
+        let base = 0x1_0000_0000u64;
+        // 512 KiB uniform readable region (8 x 64 KiB pages).
+        let region_end = base + (512 << 10);
+
+        // First query covering 128 KiB (2 pages) calls VirtualQuery ONCE.
+        assert!(cache.verify_range_with(base, 128 << 10, (1, 10), |cur| {
+            vq_calls += 1;
+            (cur >= base && cur < region_end).then_some((base, region_end))
+        }));
+        assert_eq!(vq_calls, 1, "first lookup must invoke VirtualQuery once");
+        assert!(cache.covers(base, 128 << 10, (1, 10)));
+
+        // Repeated lookups at the same epoch hit the 64 KiB page cache with 0 VirtualQuery calls!
+        for _ in 0..100 {
+            assert!(cache.verify_range_with(base + 0x1000, 120 << 10, (1, 10), |_| {
+                vq_calls += 1;
+                Some((base, region_end))
+            }));
+        }
+        assert_eq!(vq_calls, 1, "steady-state hits must execute 0 VirtualQuery calls");
+
+        // Adjacent pages within the same region were also cached by insert_verified_region.
+        assert!(cache.verify_range_with(base + (128 << 10), 128 << 10, (1, 10), |_| {
+            vq_calls += 1;
+            Some((base, region_end))
+        }));
+        assert_eq!(vq_calls, 1, "cached region pages must avoid extra VirtualQuery calls");
+
+        // Bumping buffers_changed invalidates the cache -> re-queries once.
+        assert!(!cache.covers(base, 128 << 10, (2, 10)));
+        assert!(cache.verify_range_with(base, 128 << 10, (2, 10), |cur| {
+            vq_calls += 1;
+            (cur >= base && cur < region_end).then_some((base, region_end))
+        }));
+        assert_eq!(vq_calls, 2, "buffers_changed epoch bump must invalidate cache");
+
+        // Bumping remap_epoch invalidates the cache -> re-queries once.
+        assert!(!cache.covers(base, 128 << 10, (2, 11)));
+        assert!(cache.verify_range_with(base, 128 << 10, (2, 11), |cur| {
+            vq_calls += 1;
+            (cur >= base && cur < region_end).then_some((base, region_end))
+        }));
+        assert_eq!(vq_calls, 3, "remap_epoch bump must invalidate cache");
+
+        // Unmapped / invalid ranges return false cleanly.
+        assert!(!cache.verify_range_with(0, 64, (2, 11), |_| Some((0, 64))));
+        assert!(!cache.verify_range_with(base, 0, (2, 11), |_| Some((base, region_end))));
+        assert!(!cache.verify_range_with(base, (32 << 20) + 1, (2, 11), |_| Some((base, u64::MAX))));
+        assert!(!cache.verify_range_with(0x9_0000_0000, 4096, (2, 11), |_| None));
+    }
+
+    #[test]
+    fn w34_tlas_stagger_stays_active_at_retired_90_and_yields_above_256_or_low_subheap() {
+        assert_eq!(TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD, 256);
+        assert_eq!(TLAS_STAGGER_MIN_SUBHEAP_FREE_BYTES, 32 << 20);
+        assert_eq!(parse_rt_tlas_stagger_backlog(None), 256);
+        assert_eq!(parse_rt_tlas_stagger_backlog(Some("128")), 128);
+        assert_eq!(parse_rt_tlas_stagger_backlog(Some("4")), 16);
+        assert_eq!(parse_rt_tlas_stagger_backlog(Some("99999")), 8192);
+
+        let plenty_free = 300 << 20;
+        let low_free = (32 << 20) - 1;
+        // Steady-state streaming backlog (69..90) MUST NOT trip urgency when subheap has >= 32 MiB free!
+        assert!(!tlas_stagger_retirer_urgent(90, plenty_free, 256));
+        assert!(!tlas_stagger_retirer_urgent(256, 32 << 20, 256));
+        // Exceeding 256 retired BLAS slices OR dipping below 32 MiB free MUST force urgent rebuild!
+        assert!(tlas_stagger_retirer_urgent(257, plenty_free, 256));
+        assert!(tlas_stagger_retirer_urgent(0, low_free, 256));
+
+        // Simulate 5 live TLASes (1 primary + 4 secondaries) at stride=2 with retired=90 steady backlog:
+        // must sustain exactly 2.0 stagger-skips/frame (5 -> 3 rebuilds/frame) and keep retiring BLASes UAF-safe!
+        let mut tracker = TlasStaggerTracker::new();
+        let mut retirer = DeferredSliceRetirer::with_tlas_stride(2);
+        let vas = [0x1000u64, 0x2000, 0x3000, 0x4000, 0x5000];
+        let counts = [2000u32, 400, 300, 200, 100];
+        // Frame 1: initial builds of all 5 TLASes.
+        for (&va, &cnt) in vas.iter().zip(counts.iter()) {
+            tracker.note_built(va, cnt, 1);
+        }
+        // Populate 90 retired BLAS slices (matching W33 steady-state streaming).
+        for i in 0..90u64 {
+            retirer.retire_committed(
+                AsSlice {
+                    chunk_idx: 0,
+                    offset: i * 4096,
+                    size: 4096,
+                    pc_gpuva: 0x8_0000_0000 + i * 4096,
+                },
+                true,
+                5,
+                None,
+                1,
+                1,
+            );
+        }
+        assert_eq!(retirer.pending_blas_count(), 90);
+
+        let mut total_skips = 0usize;
+        for frame in 2..=11u64 {
+            let urgent = tlas_stagger_retirer_urgent(
+                retirer.pending_blas_count(),
+                plenty_free,
+                TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD,
+            );
+            assert!(!urgent, "frame {frame}: retired<=90 with 300 MiB free must stay non-urgent");
+            let mut skips_this_frame = 0usize;
+            let mut builds_this_frame = 0u64;
+            for (&va, &cnt) in vas.iter().zip(counts.iter()) {
+                match tracker.evaluate(va, cnt, frame, 2, true, urgent) {
+                    TlasStaggerDecision::StaggerSkip => skips_this_frame += 1,
+                    TlasStaggerDecision::Build => {
+                        tracker.note_built(va, cnt, frame);
+                        builds_this_frame += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                skips_this_frame, 2,
+                "frame {frame}: 5 TLASes at stride=2 with retired<=90 must stagger-skip 2/frame"
+            );
+            assert_eq!(builds_this_frame, 3);
+            total_skips += skips_this_frame;
+            retirer.note_tlas_built_committed(builds_this_frame, frame);
+            let _ = retirer.reclaim(frame, frame);
+        }
+        assert_eq!(total_skips, 20, "sustained 2.0 stagger-skips/frame over 10 frames");
+        assert_eq!(
+            retirer.pending_blas_count(),
+            0,
+            "all 90 retired BLAS slices must drain cleanly under staggered 3/f TLAS rebuilds"
+        );
+
+        // Now push backlog to 257 -> stagger MUST yield and rebuild all 5 TLASes!
+        for i in 0..257u64 {
+            retirer.retire_committed(
+                AsSlice {
+                    chunk_idx: 0,
+                    offset: i * 256,
+                    size: 256,
+                    pc_gpuva: 0x9_0000_0000 + i * 256,
+                },
+                true,
+                5,
+                None,
+                20,
+                20,
+            );
+        }
+        let urgent_backlog = tlas_stagger_retirer_urgent(
+            retirer.pending_blas_count(),
+            plenty_free,
+            TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD,
+        );
+        assert!(urgent_backlog);
+        for (&va, &cnt) in vas.iter().zip(counts.iter()) {
+            assert_eq!(
+                tracker.evaluate(va, cnt, 21, 2, true, urgent_backlog),
+                TlasStaggerDecision::Build,
+                "retired > 256 must force all TLASes to rebuild"
+            );
+        }
+
+        // And with retired = 0 but free < 32 MiB -> stagger MUST also yield!
+        let urgent_mem = tlas_stagger_retirer_urgent(0, low_free, TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD);
+        assert!(urgent_mem);
+        for (&va, &cnt) in vas.iter().zip(counts.iter()) {
+            assert_eq!(
+                tracker.evaluate(va, cnt, 22, 2, true, urgent_mem),
+                TlasStaggerDecision::Build,
+                "free < 32 MiB must force all TLASes to rebuild"
+            );
+        }
+    }
+
+    #[test]
+    fn w34_meshlet_ib_byte_span_rejects_corrupt_17gb_header() {
+        // Reproduces the exact W33 191628 crash pattern (`w1 = 0xffcc_0000` -> `w1 << 2` = ~17.16 GB).
+        let corrupt = [2u32, 0xffcc_0000u32, 0, 0];
+        let span = meshlet_ib_byte_span(300, |off| corrupt.get((off / 4) as usize).copied());
+        assert_eq!(span, 600, "corrupt num_tri_dwords must fall back to 2 * index_count");
+
+        // Excess cluster count (> 2048) must also fall back cleanly.
+        let bad_clusters = [0x1_FFFFu32, 100u32, 0, 0];
+        let span2 = meshlet_ib_byte_span(300, |off| bad_clusters.get((off / 4) as usize).copied());
+        assert_eq!(span2, 600);
+
+        // Even huge index_count fallback is clamped strictly to MAX_RT_GEOM_BUFFER_BYTES (64 MiB).
+        let span3 = meshlet_ib_byte_span(u32::MAX, |_| None);
+        assert_eq!(span3, MAX_RT_GEOM_BUFFER_BYTES);
     }
 }

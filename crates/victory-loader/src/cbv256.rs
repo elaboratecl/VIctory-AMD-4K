@@ -14,6 +14,12 @@
 //!   `0x04d9f3e0` (graphics) or `0x04e32420` (compute), while descriptor tables
 //!   (`0x02484aa0`/`0x0248ca60`) and command chunks (`0x00188430`/`0x02474a90`)
 //!   call `0x04d9f400`/`0x04e32440` directly and remain 16 B-aligned.
+//! - Persistent `grcBuffer` constant buffers (`0x0006dc20`, thunk `0x04ec54f0`)
+//!   allocate from `XMem` streaming GPU memory (`0x500000000..0x900000000`) via
+//!   `0x02474690` with `r9d = 0x10` (rounded to 64 B granule, e.g. `0x735eaf7c0`)
+//!   before calling `CreateConstantBufferView` (`0x0006de03`). Raising `r9d`
+//!   at `0x0006dcd1` from `0x10` to `0x100` (which `0x02474690` passes straight
+//!   through to `sysMemAllocator::Allocate`) eliminates persistent non-256B CBVs.
 //! - The 2 virtual `AllocRing` thunks (`0x02490da0 -> 0x04d9f3e0` and
 //!   `0x02492130 -> 0x04e32420`) feed indirect ring callers; clamping
 //!   `r8d = max(r8d, 0x100)` via a small near stub covers those callers too.
@@ -39,8 +45,8 @@ pub fn enabled() -> bool {
     std::env::var_os(ENV).is_some_and(|v| v == "1")
 }
 
-/// A `mov r8d, 0x10` (`41 b8 10 00 00 00`) ring CBV alignment site to patch to
-/// `mov r8d, 0x100` (`41 b8 00 01 00 00`) by rewriting 2 immediate bytes.
+/// A `mov r8d/r9d, 0x10` (`41 b8/b9 10 00 00 00`) CBV alignment site to patch to
+/// `0x100` (`41 b8/b9 00 01 00 00`) by rewriting 2 immediate bytes.
 pub struct ImmSite {
     pub name: &'static str,
     pub at: usize,
@@ -51,9 +57,10 @@ pub struct ImmSite {
 /// Replacement immediate low-16-bit bytes (`0x0010` -> `0x0100` = 256).
 pub const PATCH_IMM_256: [u8; 2] = [0x00, 0x01];
 
-/// Verified 6× 2B ring CBV alignment sites in `game_scarlett_master.exe` 1.0.2.1
-/// (image RVAs, each checked with its trailing call to `0x04d9f3e0` or `0x04e32420`).
-pub const RING_SITES: [ImmSite; 6] = [
+/// Verified 7× 2B CBV alignment sites in `game_scarlett_master.exe` 1.0.2.1
+/// (6 transient ring CBV writers calling `0x04d9f3e0` / `0x04e32420` plus the
+/// persistent `grcBuffer::Init` CBV allocator calling `0x02474690`).
+pub const RING_SITES: [ImmSite; 7] = [
     // +0x04d9f510 (Gfx ring 1): mov r8d, 0x10 ; mov rcx, r12 ; mov edx, ebx ; call 0x04d9f3e0
     ImmSite {
         name: "gfx_ring_04d9f510",
@@ -108,6 +115,17 @@ pub const RING_SITES: [ImmSite; 6] = [
         imm_offset: 2,
         bytes: &[
             0x41, 0xb8, 0x10, 0x00, 0x00, 0x00, 0x89, 0xfa, 0xe8, 0x76, 0x4c, 0x9a, 0x02,
+        ],
+    },
+    // +0x0006dc20 (`grcBuffer::Init` persistent GPU buffer / CBV alloc):
+    // mov r9d, 0x10 ; mov edx, ecx ; shr cl, 3 ; and dl, 3 ; and cl, 3 ; call 0x02474690
+    ImmSite {
+        name: "persistent_cbv_0006dc20",
+        at: 0x0006_dcd1,
+        imm_offset: 2,
+        bytes: &[
+            0x41, 0xb9, 0x10, 0x00, 0x00, 0x00, 0x89, 0xca, 0xc0, 0xe9, 0x03, 0x80, 0xe2, 0x03,
+            0x80, 0xe1, 0x03, 0xe8, 0xa9, 0x69, 0x40, 0x02,
         ],
     },
 ];
@@ -425,21 +443,27 @@ mod tests {
 
     #[test]
     fn ring_sites_exact_byte_pattern_match_and_patch() {
-        assert_eq!(RING_SITES.len(), 6);
-        // Verify every site begins with `mov r8d, 0x10` (`41 b8 10 00 00 00`) and
-        // ends with a `call rel32` targeting `0x04d9f3e0` (Gfx) or `0x04e32420` (Cmp).
+        assert_eq!(RING_SITES.len(), 7);
+        // Verify each site begins with `mov r8d, 0x10` (6 transient ring sites) or
+        // `mov r9d, 0x10` (persistent `grcBuffer::Init` CBV site) and ends with a
+        // `call rel32` targeting `0x04d9f3e0` (Gfx), `0x04e32420` (Cmp), or `0x02474690` (persistent).
         for (i, site) in RING_SITES.iter().enumerate() {
-            assert_eq!(&site.bytes[..6], &[0x41, 0xb8, 0x10, 0x00, 0x00, 0x00]);
+            let expected_op = if i < 6 { 0xb8 } else { 0xb9 };
+            assert_eq!(&site.bytes[..6], &[0x41, expected_op, 0x10, 0x00, 0x00, 0x00]);
             assert_eq!(site.imm_offset, 2);
             let call_off = site.bytes.len() - 5;
             assert_eq!(site.bytes[call_off], 0xe8);
             let rel = i32::from_le_bytes(site.bytes[call_off + 1..].try_into().unwrap());
             let target = (site.at + site.bytes.len()).wrapping_add_signed(rel as isize);
-            let expected_target = if i < 3 { 0x04d9_f3e0 } else { 0x04e3_2420 };
+            let expected_target = match i {
+                0..=2 => 0x04d9_f3e0,
+                3..=5 => 0x04e3_2420,
+                _ => 0x0247_4690,
+            };
             assert_eq!(target, expected_target, "site {} call target mismatch", site.name);
         }
 
-        // Pack all 6 sites into a compact synthetic buffer with remapped offsets and
+        // Pack all 7 sites into a compact synthetic buffer with remapped offsets and
         // verify exact 2-byte immediate patching (`0x10 -> 0x100`) and mismatch safety.
         let mut buf = vec![0x90u8; 256];
         let mut local_sites = Vec::new();
@@ -455,19 +479,66 @@ mod tests {
             cursor += 32;
         }
         let res = apply_ring_sites_in_slice(&mut buf, &local_sites);
-        assert_eq!(res, vec![Patched::Done; 6]);
-        for site in &local_sites {
+        assert_eq!(res, vec![Patched::Done; 7]);
+        for (i, site) in local_sites.iter().enumerate() {
             let patched = &buf[site.at..site.at + site.bytes.len()];
-            // `mov r8d, 0x100` (`41 b8 00 01 00 00`) and all trailing bytes identical.
-            assert_eq!(&patched[..6], &[0x41, 0xb8, 0x00, 0x01, 0x00, 0x00]);
+            let expected_op = if i < 6 { 0xb8 } else { 0xb9 };
+            // `mov r8d/r9d, 0x100` (`41 b8/b9 00 01 00 00`) and all trailing bytes identical.
+            assert_eq!(&patched[..6], &[0x41, expected_op, 0x00, 0x01, 0x00, 0x00]);
             assert_eq!(&patched[6..], &site.bytes[6..]);
         }
 
         // Re-applying to already-patched bytes must detect `Differs` and leave untouched.
         let snapshot = buf.clone();
         let res2 = apply_ring_sites_in_slice(&mut buf, &local_sites);
-        assert_eq!(res2, vec![Patched::Differs; 6]);
+        assert_eq!(res2, vec![Patched::Differs; 7]);
         assert_eq!(buf, snapshot);
+    }
+
+    #[test]
+    fn sites_match_real_game_binary_if_present() {
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Downloads\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe",
+        );
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file;
+        let mut hdr = [0u8; 0x1000];
+        f.read_exact(&mut hdr).unwrap();
+        let lfanew = u32::from_le_bytes(hdr[0x3c..0x40].try_into().unwrap()) as usize;
+        let num_sec = u16::from_le_bytes(hdr[lfanew + 6..lfanew + 8].try_into().unwrap()) as usize;
+        let opt_sz = u16::from_le_bytes(hdr[lfanew + 20..lfanew + 22].try_into().unwrap()) as usize;
+        let sec_off = lfanew + 24 + opt_sz;
+        let mut sections = Vec::with_capacity(num_sec);
+        for i in 0..num_sec {
+            let o = sec_off + i * 40;
+            let vaddr = u32::from_le_bytes(hdr[o + 12..o + 16].try_into().unwrap()) as usize;
+            let rsize = u32::from_le_bytes(hdr[o + 16..o + 20].try_into().unwrap()) as usize;
+            let rptr = u32::from_le_bytes(hdr[o + 20..o + 24].try_into().unwrap()) as usize;
+            sections.push((vaddr, rsize, rptr));
+        }
+        let rva_to_raw = |rva: usize| -> usize {
+            sections
+                .iter()
+                .find_map(|&(va, rs, rp)| (va <= rva && rva < va + rs).then_some(rp + (rva - va)))
+                .unwrap_or_else(|| panic!("RVA {rva:#x} not in any PE section"))
+        };
+        for site in &RING_SITES {
+            let raw = rva_to_raw(site.at);
+            f.seek(SeekFrom::Start(raw as u64)).unwrap();
+            let mut got = vec![0u8; site.bytes.len()];
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got.as_slice(), site.bytes, "real binary mismatch at {}", site.name);
+        }
+        for site in &THUNK_SITES {
+            let raw = rva_to_raw(site.at);
+            f.seek(SeekFrom::Start(raw as u64)).unwrap();
+            let mut got = vec![0u8; site.bytes.len()];
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got.as_slice(), site.bytes, "real binary mismatch at {}", site.name);
+        }
     }
 
     #[test]
