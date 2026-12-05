@@ -6975,10 +6975,12 @@ impl State {
                 if let Some(known) = self.fresh_tables.get_mut(&key) {
                     let tex_ok = (known.tex_mask == 0 && content_keyed)
                         || known.tex_epoch == crate::descriptor::host::texture_view_epoch();
-                    if !tex_ok {
+                    let tlas_ok = !known.has_rtas
+                        || known.tlas_epoch == crate::rtas::tlas_view_epoch();
+                    if !tex_ok || !tlas_ok {
                         drop_l1 = true;
                     }
-                    let words_ok = if !tex_ok {
+                    let words_ok = if !tex_ok || !tlas_ok {
                         false
                     } else if !content_keyed {
                         true
@@ -7514,6 +7516,7 @@ impl State {
                                     in_place_cbv_mask: entry.in_place_cbv_mask,
                                     shadow_cbv_mask: entry.shadow_cbv_mask,
                                     tex_epoch: entry.tex_epoch,
+                                    tlas_epoch: 0,
                                     tex_mask: entry.tex_mask,
                                     cbv_epoch: cur_write_epoch,
                                     shadow_cbv_wgen: GPU_WRITE_GEN.get(),
@@ -7596,6 +7599,7 @@ impl State {
                             in_place_cbv_mask: 0,
                             shadow_cbv_mask: 0,
                             tex_epoch: share_gens.2,
+                            tlas_epoch: 0,
                             tex_mask: shared.tex_mask,
                             cbv_epoch: list.write_epoch(),
                             shadow_cbv_wgen: GPU_WRITE_GEN.get(),
@@ -8160,6 +8164,11 @@ impl State {
                 }
             };
             let build_tex_epoch = crate::descriptor::host::texture_view_epoch();
+            let build_tlas_epoch = if crate::rtas::rt_mode().uses_dxr() {
+                crate::rtas::tlas_view_epoch()
+            } else {
+                0
+            };
             if !list_views
                 || host
                     .with_list_views(recording, &mut copy_batch, |session, copy_batch| {
@@ -8246,6 +8255,7 @@ impl State {
                     } else {
                         0
                     },
+                    tlas_epoch: if has_rtas { build_tlas_epoch } else { 0 },
                     tex_mask: share_tex_mask,
                     cbv_epoch: list.write_epoch(),
                     shadow_cbv_wgen: GPU_WRITE_GEN.get(),
@@ -8273,6 +8283,7 @@ impl State {
             }
             if let Some((slab_idx, slab_gen, slab)) = tls_alloc
                 && !has_deferred_cbv
+                && !has_rtas
                 && !slab.is_retired()
                 && crate::descriptor::host::list_views_epochs() == cur_lv_epochs
                 && crate::shadow::buffers_removed() == cur_sg
@@ -8337,6 +8348,7 @@ impl State {
             }
             if share {
                 if shareable
+                    && !has_rtas
                     && share_gens
                         == (
                             crate::descriptor::forget_gen(),
@@ -10463,6 +10475,8 @@ struct FreshTable {
     shadow_cbv_mask: u64,
     /// `descriptor::host::texture_view_epoch()` captured when this table was built/validated.
     tex_epoch: u64,
+    /// `rtas::tlas_view_epoch()` captured before building a `has_rtas` table.
+    tlas_epoch: u64,
     /// Bitmask of texture slots (`0..64`) for `texture_slot_tabled` / `mirror_after`.
     tex_mask: u64,
     /// `HostList::epoch()` at which `in_place` + `shadow_cbv` were last synced on this list.
@@ -15105,6 +15119,7 @@ mod tests {
             in_place_cbv_mask: 0,
             shadow_cbv_mask: 1u64 << 0,
             tex_epoch: 0,
+            tlas_epoch: 0,
             tex_mask: 0,
             cbv_epoch: 1,
             shadow_cbv_wgen: 1,

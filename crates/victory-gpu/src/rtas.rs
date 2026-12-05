@@ -3064,17 +3064,22 @@ impl RtasBank {
     /// `displaced_old_slot` strictly behind its own submission fence!
     pub fn assign_deferred(&mut self, title_tlas_va: u64, pc_tlas_gpuva: u64) -> (u32, Option<u32>) {
         if title_tlas_va == 0 || pc_tlas_gpuva == 0 {
-            let old = self
-                .active
-                .remove(&title_tlas_va)
-                .and_then(|(_, s)| (s != 0).then_some(s));
+            let removed = self.active.remove(&title_tlas_va);
+            if removed.is_some() {
+                bump_tlas_view_epoch();
+            }
+            let old = removed.and_then(|(_, s)| (s != 0).then_some(s));
             return (0, old);
         }
-        let prev_slot = self.active.get(&title_tlas_va).map(|&(_, s)| s).unwrap_or(0);
+        let prev = self.active.get(&title_tlas_va).copied();
+        let prev_slot = prev.map(|(_, s)| s).unwrap_or(0);
         let new_slot = if let Some(s) = self.free.pop_front() {
             s
         } else if prev_slot != 0 {
             self.active.insert(title_tlas_va, (pc_tlas_gpuva, prev_slot));
+            if prev.is_none_or(|(va, _)| va != pc_tlas_gpuva) {
+                bump_tlas_view_epoch();
+            }
             return (prev_slot, None);
         } else if let Some((_, oldest)) = self.in_flight_retire.pop_front() {
             oldest
@@ -3083,6 +3088,9 @@ impl RtasBank {
         };
         let displaced = (prev_slot != 0 && prev_slot != new_slot).then_some(prev_slot);
         self.active.insert(title_tlas_va, (pc_tlas_gpuva, new_slot));
+        if prev.is_none_or(|(va, _)| va != pc_tlas_gpuva) {
+            bump_tlas_view_epoch();
+        }
         (new_slot, displaced)
     }
 
@@ -3187,6 +3195,24 @@ pub fn null_tlas_gpuva() -> u64 {
         return 0;
     }
     NULL_TLAS_GPUVA.load(Ordering::Acquire)
+}
+
+/// Monotonic generation bumped whenever any `title_tlas_va -> pc_tlas_gpuva`
+/// mapping (or the permanent null TLAS GPUVA) changes, so `ListViews` and
+/// `FreshTable` never serve a stale RTAS SRV pointing at a retired/overwritten
+/// sub-heap slice.
+static TLAS_VIEW_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Current TLAS SRV descriptor invalidation epoch.
+#[inline]
+pub(crate) fn tlas_view_epoch() -> u64 {
+    TLAS_VIEW_EPOCH.load(Ordering::Acquire)
+}
+
+/// Bumps [`TLAS_VIEW_EPOCH`] after any TLAS GPUVA change.
+#[inline]
+pub(crate) fn bump_tlas_view_epoch() {
+    TLAS_VIEW_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// Returns the native PC DXR TLAS GPUVA for `title_va`, or `0` if unmapped / `RtMode::Off`.
@@ -7090,6 +7116,7 @@ fn with_runtime<R>(f: impl FnOnce(&mut DxrRuntime) -> R) -> Option<R> {
     };
     // Publish permanent empty 0-instance PC TLAS to bank slot 0 and Zone 0+1 RTAS SRVs OUTSIDE locks!
     if newly_built_null_tlas != 0 {
+        bump_tlas_view_epoch();
         crate::descriptor::host::update_rtas_bank_slot(0, newly_built_null_tlas);
         crate::descriptor::host::refresh_rtas_views(0, 0);
     }
@@ -7932,6 +7959,9 @@ pub(crate) fn reclaim(completed_fence: u64) {
     } else {
         Vec::new()
     };
+    if !refreshes.is_empty() {
+        bump_tlas_view_epoch();
+    }
     for (title_tlas_va, pc_tlas_gpuva) in refreshes {
         crate::descriptor::host::refresh_rtas_views(title_tlas_va, pc_tlas_gpuva);
     }
@@ -11425,5 +11455,30 @@ mod tests {
         // Even huge index_count fallback is clamped strictly to MAX_RT_GEOM_BUFFER_BYTES (64 MiB).
         let span3 = meshlet_ib_byte_span(u32::MAX, |_| None);
         assert_eq!(span3, MAX_RT_GEOM_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn tlas_view_epoch_bumps_on_bank_reassign_and_clear() {
+        let mut bank = RtasBank::new();
+        let e0 = tlas_view_epoch();
+        let (s1, d1) = bank.assign_deferred(0x10_0000_0000, 0x6774_80000);
+        assert_ne!(s1, 0);
+        assert_eq!(d1, None);
+        let e1 = tlas_view_epoch();
+        assert!(e1 > e0, "first TLAS assignment must bump tlas_view_epoch");
+
+        // Rebuilding the same title TLAS to a new sub-heap GPUVA must bump again.
+        let (s2, d2) = bank.assign_deferred(0x10_0000_0000, 0x6775_80000);
+        assert_ne!(s2, 0);
+        assert_eq!(d2, Some(s1));
+        let e2 = tlas_view_epoch();
+        assert!(e2 > e1, "TLAS GPUVA change must bump tlas_view_epoch");
+
+        // Clearing the TLAS back to 0 must bump again.
+        let (s3, d3) = bank.assign_deferred(0x10_0000_0000, 0);
+        assert_eq!(s3, 0);
+        assert_eq!(d3, Some(s2));
+        let e3 = tlas_view_epoch();
+        assert!(e3 > e2, "clearing TLAS must bump tlas_view_epoch");
     }
 }

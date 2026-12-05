@@ -4928,6 +4928,17 @@ impl HostHeap {
                     return None;
                 }
             }
+            if views.entries[i].listed.rtas
+                && views.entries[i].tlas_epoch != crate::rtas::tlas_view_epoch()
+            {
+                // TLAS GPUVA rotated to a new sub-heap slice (old slice may be
+                // retired/overwritten): evict this RTAS SRV without bumping
+                // `LIST_VIEWS_LOCAL_GEN` (`has_rtas` tables are excluded from
+                // `FrameTableCache` and gated in `FreshTable`).
+                batch.flush(self);
+                views.remove_entry_inner(key, false);
+                return None;
+            }
             Some(idx)
         });
         let made_idx: usize = if let Some(idx) = hit_idx {
@@ -5090,6 +5101,7 @@ impl HostHeap {
                     listed,
                     listed_recording: recording,
                     tex_epoch: 0,
+                    tlas_epoch: 0,
                     checked_sg: cur_sg,
                     checked_fg: cur_fg,
                 });
@@ -5103,6 +5115,11 @@ impl HostHeap {
                 // ephemeral ring so they wrap independently without wiping warm textures/objects.
                 let is_ephemeral_placed = matches!(&view, View::Placed(_, resource, _) if resource[0] == 1);
                 let cur_te = if is_ephemeral_placed { 0 } else { texture_view_epoch() };
+                let cur_tlas_epoch = if is_rtas_view(&view) {
+                    crate::rtas::tlas_view_epoch()
+                } else {
+                    0
+                };
                 if is_ephemeral_placed {
                     if views.next_ephemeral + 2 > ListViews::SLOTS {
                         if keep_across {
@@ -5278,6 +5295,7 @@ impl HostHeap {
                     listed,
                     listed_recording: recording,
                     tex_epoch: cur_te,
+                    tlas_epoch: cur_tlas_epoch,
                     checked_sg: cur_sg,
                     checked_fg: cur_fg,
                 });
@@ -12644,6 +12662,8 @@ struct ListView {
     listed: Listed,
     listed_recording: u64,
     tex_epoch: u64,
+    /// `rtas::tlas_view_epoch()` captured before `lookup_pc_tlas_gpuva` for RTAS SRVs.
+    tlas_epoch: u64,
     /// Last `shadow::buffers_removed()` generation this entry was verified against.
     checked_sg: u64,
     /// Last `descriptor::forget_gen()` generation this entry was verified against.

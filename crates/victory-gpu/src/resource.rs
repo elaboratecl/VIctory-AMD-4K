@@ -5236,7 +5236,6 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             textures().remove(&address);
             if self.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
-                crate::descriptor::host::bump_texture_view_epoch();
                 let mut by_addr = PLACED_BY_ADDR.lock().unwrap_or_else(|e| e.into_inner());
                 let key = self.data() as u64;
                 if let Some(list) = by_addr.get_mut(&key) {
@@ -5261,6 +5260,9 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        if self.desc.dimension != BUFFER && made.is_some() {
+            crate::descriptor::host::bump_texture_view_epoch();
+        }
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
