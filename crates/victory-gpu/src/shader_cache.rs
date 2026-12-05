@@ -505,7 +505,7 @@ fn build() -> [u8; BUILD_LEN] {
 /// live-range CSE barrier re-translate only the 64 BVH shaders cleanly without
 /// reusing stale Wave-32 `hw_v2` entries, while RT-OFF and all 19,067 non-BVH
 /// shaders remain 100% byte-identical.
-const HWRT_BVH_CACHE_TAG: &str = "hw_v4";
+const HWRT_BVH_CACHE_TAG: &str = "hw_v3";
 
 /// Thresholds matching `victory_shader::emit::lower::{PATHOLOGICAL_CFG_BLOCKS, PATHOLOGICAL_CFG_PREDS}`
 /// guarding `amdxc64.dll` against legacy `VSH2`/`VSH3` cache entries for pathological huge-CFG
@@ -2268,7 +2268,7 @@ mod tests {
 
         // 3. `hw_v3` isolates BVH entries from stale `hw_v2` and RT-OFF; `VICTORY_RT_SKIP_FAR=1`
         //    isolates BVH entries from default `hw_v3`.
-        assert_eq!(HWRT_BVH_CACHE_TAG, "hw_v4");
+        assert_eq!(HWRT_BVH_CACHE_TAG, "hw_v3");
         let base = b"version 5\x02\x00\x00\x00";
         let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
         let fp_off = fingerprint_bytes(base, None, &[], &host);

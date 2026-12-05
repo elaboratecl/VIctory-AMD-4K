@@ -6973,6 +6973,7 @@ impl State {
             let selected_empty = selected.is_empty();
             let effective_read_mask = group.read_mask | union_read_mask;
             let has_amd_direct = host.has_amd_direct();
+            let gpu_reloc_active = host.gpu_reloc_active();
             let has_twins_table = host.has_raw_twins_for(first, n);
             let cbv_ephemeral_ok = port_cbv_mode >= 2 && (port_cbv_mode == 5 || has_twins_table);
             let table_sec_dirty = has_amd_direct && host.any_sec_dirty(first, n);
@@ -7324,6 +7325,9 @@ impl State {
                 }
                 match crate::descriptor::view_from_words(words) {
                     Some(View::Constant(address, size)) => {
+                        if gpu_reloc_active {
+                            crate::descriptor::host::note_gpu_reloc_cpu_fallback();
+                        }
                         if address == 0 || size == 0 {
                             host.make_null(index);
                             return;

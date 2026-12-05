@@ -12,9 +12,10 @@
 
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    Mutex, OnceLock, RwLock,
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 /// Xbox virtual address space covered by the 2-level GPU page table (64 GiB).
@@ -119,11 +120,16 @@ pub struct PageTableL2Entry {
 /// Default initial L2 leaf-block capacity in VRAM (`4,096 × 1 KiB = 4 MiB`,
 /// covering `16 GiB` of mapped Xbox arenas; `64 KiB` L1 + `4 MiB` L2 = `~4.06 MiB`).
 pub const DEFAULT_L2_BLOCK_CAPACITY: u32 = 4_096;
-/// Number of in-flight frames in [`d3d12::RelocBatchRing`].
-pub const RELOC_RING_FRAMES: usize = 3;
-/// Maximum packed 32-byte `XboxDescSlot` entries per frame in [`d3d12::RelocBatchRing`]
-/// (`65,536 × 32B = 2 MiB` per frame).
+/// Minimum flight ring depth supported by [`d3d12::RelocBatchRing`] (`>= 64` flights).
+pub const RELOC_RING_FRAMES: usize = 64;
+/// Nominal per-frame descriptor slot budget (`65,536 × 32B = 2 MiB`).
 pub const RELOC_RING_SLOTS_PER_FRAME: u32 = 65_536;
+/// Total contiguous slot capacity of the fence-gated [`d3d12::RelocBatchRing`]
+/// (`262,144 × 32B = 8 MiB`, covering ~4+ full frames / ~100+ flights in flight).
+pub const RELOC_RING_CAPACITY_SLOTS: u32 = 262_144;
+/// Maximum simultaneous in-flight dispatches tracked by [`d3d12::RelocBatchRing`]
+/// (`512 × 256B = 128 KiB` CBV ring, well above ~26 flights/frame × 3 frames in flight).
+pub const RELOC_MAX_INFLIGHT_DISPATCHES: usize = 512;
 
 /// Number of `u64` bitset words covering all `L1_ENTRIES` (`16,384 / 64 = 256`).
 const L1_DIRTY_WORDS: usize = L1_ENTRIES / 64;
@@ -1457,8 +1463,9 @@ pub mod d3d12 {
 
     const L2_BLOCK_BYTES: u64 = (L2_BLOCK_ENTRIES * size_of::<PageTableL2Entry>()) as u64;
     const L1_BYTES: u64 = (L1_ENTRIES * size_of::<u32>()) as u64;
-    const INITIAL_PT_UPLOAD_BYTES: usize = 128 * 1024;
-    const FALLBACK_MASK_BYTES: u64 = ((RELOC_RING_SLOTS_PER_FRAME as u64).div_ceil(32)) * 4;
+    const PT_UPLOAD_RING_BYTES: usize = 4 * 1024 * 1024;
+    const FALLBACK_MASK_BYTES: u64 = ((RELOC_RING_CAPACITY_SLOTS as u64).div_ceil(32)) * 4;
+    const RELOC_RING_WRAP_THRESHOLD: u32 = RELOC_RING_CAPACITY_SLOTS - RELOC_RING_SLOTS_PER_FRAME;
 
     fn create_buffer(
         device: &ID3D12Device,
@@ -1544,96 +1551,133 @@ pub mod d3d12 {
         }
     }
 
-    struct RelocRingFrame {
-        slots: MappedUploadBuffer,
-        cbv: MappedUploadBuffer,
-        cursor: AtomicU32,
+    #[derive(Clone, Copy, Debug)]
+    struct RingSlice {
+        start: u32,
+        end: u32,
+        cbv_slot: u32,
     }
 
-    /// Multi-buffered per-frame `UPLOAD` ring (`3` frames in flight, `65,536 × 32B = 2 MiB`/frame)
-    /// with lock-free atomic slot reservation so parallel command-recording threads never contend
-    /// on a `Mutex`.
+    struct RingTracker {
+        /// Slices claimed by `record_prelude` for the current flight, awaiting `commit_flight(fence)`.
+        uncommitted: Vec<RingSlice>,
+        /// Slices committed to submitted GPU flights `(fence, slice)` in strict FIFO order.
+        in_flight: VecDeque<(u64, RingSlice)>,
+        /// Next 256B `RelocParams` CBV slot index in `0..RELOC_MAX_INFLIGHT_DISPATCHES`.
+        next_cbv_slot: u32,
+        /// Count of CBV slots currently held by `uncommitted` + `in_flight`.
+        used_cbv_slots: usize,
+    }
+
+    /// Fence-gated per-flight `UPLOAD` ring (`262,144 × 32B = 8 MiB` contiguous slot ring +
+    /// `512 × 256B = 128 KiB` CBV ring) allocating disjoint `[flight_start..flight_end)`
+    /// sub-slices per submission flight so 26+ flights/frame × 3 frames in flight NEVER
+    /// overwrite in-flight GPU input slots or `RelocParams` CBVs before their flight fence lands.
+    ///
+    /// Parallel recording threads acquire `write_gate.read()` (shared Windows SRWLOCK, ~5 ns)
+    /// and reserve disjoint slots atomically via CAS; `take_pending_slice()` acquires
+    /// `write_gate.write()` once per flight (~50 ns) so every in-flight 32-byte slot write
+    /// completes before the GPU command list references `[flight_start..flight_end)`.
     pub struct RelocBatchRing {
-        frames: [RelocRingFrame; RELOC_RING_FRAMES],
-        active_frame: AtomicUsize,
+        slots_buf: MappedUploadBuffer,
+        cbv_buf: MappedUploadBuffer,
+        write_gate: RwLock<()>,
+        ring_head: AtomicU32,
+        ring_write: AtomicU32,
+        ring_limit: AtomicU32,
+        tracker: Mutex<RingTracker>,
     }
 
-    // SAFETY: `MappedUploadBuffer` is `Send + Sync`, and disjoint atomic slot indices
-    // guarantee race-free parallel writes into the active frame's upload buffer.
+    // SAFETY: `MappedUploadBuffer` is `Send + Sync`, concurrent writers reserve disjoint
+    // slot indices inside `[ring_head, ring_limit)` under `write_gate.read()`, and
+    // `take_pending_slice` / `reclaim` serialize cursor/wrap transitions under `write_gate.write()`.
     unsafe impl Send for RelocBatchRing {}
     unsafe impl Sync for RelocBatchRing {}
 
     impl RelocBatchRing {
-        /// Allocates `RELOC_RING_FRAMES` (`3`) persistently mapped `2 MiB` `UPLOAD` slot rings
-        /// plus per-frame `256 B` `RelocParams` constant buffers.
+        /// Allocates the persistently mapped `8 MiB` contiguous `UPLOAD` slot ring and
+        /// `512 × 256B = 128 KiB` `RelocParams` CBV upload ring.
         pub fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
-            let slot_bytes = (RELOC_RING_SLOTS_PER_FRAME as usize) * size_of::<XboxDescSlot>();
-            let make_frame = || -> windows::core::Result<RelocRingFrame> {
-                Ok(RelocRingFrame {
-                    slots: MappedUploadBuffer::new(device, slot_bytes)?,
-                    cbv: MappedUploadBuffer::new(device, 256)?,
-                    cursor: AtomicU32::new(0),
-                })
-            };
+            let slot_bytes = (RELOC_RING_CAPACITY_SLOTS as usize) * size_of::<XboxDescSlot>();
+            let cbv_bytes = RELOC_MAX_INFLIGHT_DISPATCHES * 256;
             Ok(Self {
-                frames: [make_frame()?, make_frame()?, make_frame()?],
-                active_frame: AtomicUsize::new(0),
+                slots_buf: MappedUploadBuffer::new(device, slot_bytes)?,
+                cbv_buf: MappedUploadBuffer::new(device, cbv_bytes)?,
+                write_gate: RwLock::new(()),
+                ring_head: AtomicU32::new(0),
+                ring_write: AtomicU32::new(0),
+                ring_limit: AtomicU32::new(RELOC_RING_CAPACITY_SLOTS),
+                tracker: Mutex::new(RingTracker {
+                    uncommitted: Vec::with_capacity(4),
+                    in_flight: VecDeque::with_capacity(RELOC_RING_FRAMES),
+                    next_cbv_slot: 0,
+                    used_cbv_slots: 0,
+                }),
             })
         }
 
-        /// Lock-free atomic reservation and direct write of one 32-byte `XboxDescSlot`
-        /// into the active frame's `UPLOAD` ring. Returns `Some(ring_slot_idx)` on success,
-        /// or `None` if this frame's `65,536`-slot ring is full.
+        /// Reserves and writes one 32-byte `XboxDescSlot` into the current flight's sub-slice
+        /// of the `8 MiB` `UPLOAD` ring. Returns `Some(ring_slot_idx)` on success, or `None`
+        /// if the fence-gated ring has no free space ahead of the oldest in-flight flight.
         #[inline]
         pub fn enqueue(&self, slot: XboxDescSlot) -> Option<u32> {
-            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
-            let frame = &self.frames[f];
-            if frame.cursor.load(Ordering::Relaxed) >= RELOC_RING_SLOTS_PER_FRAME {
-                return None;
+            let _wg = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
+            let limit = self.ring_limit.load(Ordering::Acquire);
+            let mut cur = self.ring_write.load(Ordering::Relaxed);
+            loop {
+                if cur >= limit {
+                    return None;
+                }
+                match self.ring_write.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: `cur` is uniquely reserved in `[ring_head, limit) <= RELOC_RING_CAPACITY_SLOTS`
+                        // and `_wg` ensures this write finishes before `take_pending_slice` submits it.
+                        unsafe {
+                            self.slots_buf
+                                .ptr
+                                .cast::<XboxDescSlot>()
+                                .add(cur as usize)
+                                .write(slot);
+                        }
+                        return Some(cur);
+                    }
+                    Err(actual) => cur = actual,
+                }
             }
-            let idx = frame.cursor.fetch_add(1, Ordering::AcqRel);
-            if idx >= RELOC_RING_SLOTS_PER_FRAME {
-                return None;
-            }
-            // SAFETY: `idx` is uniquely reserved within `[0, RELOC_RING_SLOTS_PER_FRAME)` and
-            // `frame.slots.ptr` is persistently mapped for `65,536 * 32B` bytes.
-            unsafe {
-                frame
-                    .slots
-                    .ptr
-                    .cast::<XboxDescSlot>()
-                    .add(idx as usize)
-                    .write(slot);
-            }
-            Some(idx)
         }
 
-        /// Lock-free atomic reservation and direct slice copy of `slots` into the active
-        /// frame's `UPLOAD` ring. Either reserves the full slice atomically and returns
-        /// `Some(first_ring_slot_idx)`, or returns `None` without advancing the cursor.
+        /// Atomically reserves and copies `slots` into the current flight's sub-slice of
+        /// the `8 MiB` `UPLOAD` ring. Returns `Some(first_ring_slot_idx)` or `None` if full.
         pub fn enqueue_batch(&self, slots: &[XboxDescSlot]) -> Option<u32> {
             if slots.is_empty() {
                 return Some(0);
             }
             let n = u32::try_from(slots.len()).ok()?;
-            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
-            let frame = &self.frames[f];
-            let mut cur = frame.cursor.load(Ordering::Acquire);
+            let _wg = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
+            let limit = self.ring_limit.load(Ordering::Acquire);
+            let mut cur = self.ring_write.load(Ordering::Relaxed);
             loop {
                 let end = cur.checked_add(n)?;
-                if end > RELOC_RING_SLOTS_PER_FRAME {
+                if end > limit {
                     return None;
                 }
-                match frame
-                    .cursor
-                    .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Acquire)
-                {
+                match self.ring_write.compare_exchange_weak(
+                    cur,
+                    end,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => {
-                        // SAFETY: `[cur, cur + n)` is uniquely reserved inside `[0, RELOC_RING_SLOTS_PER_FRAME)`.
+                        // SAFETY: `[cur, end)` is uniquely reserved inside `[0, RELOC_RING_CAPACITY_SLOTS)`.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 slots.as_ptr(),
-                                frame.slots.ptr.cast::<XboxDescSlot>().add(cur as usize),
+                                self.slots_buf.ptr.cast::<XboxDescSlot>().add(cur as usize),
                                 slots.len(),
                             );
                         }
@@ -1644,38 +1688,149 @@ pub mod d3d12 {
             }
         }
 
-        /// Number of slots currently queued in the active frame (clamped to capacity).
+        /// Number of slots currently queued for the next flight prelude dispatch.
         #[inline]
         pub fn pending_count(&self) -> u32 {
-            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
-            self.frames[f]
-                .cursor
-                .load(Ordering::Acquire)
-                .min(RELOC_RING_SLOTS_PER_FRAME)
+            let _wg = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
+            let head = self.ring_head.load(Ordering::Acquire);
+            let write = self.ring_write.load(Ordering::Acquire);
+            write.saturating_sub(head)
         }
 
-        /// Atomically claims all pending slots in the active frame, resets its cursor to `0`,
-        /// and rotates `active_frame` to the next ring slot. Returns `None` when empty.
-        fn take_active_frame(&self) -> Option<(usize, u32, u64, u64, *mut RelocParams)> {
-            let f = self.active_frame.load(Ordering::Acquire) % RELOC_RING_FRAMES;
-            let frame = &self.frames[f];
-            if frame.cursor.load(Ordering::Acquire) == 0 {
-                return None;
-            }
-            let raw = frame.cursor.swap(0, Ordering::AcqRel);
-            let count = raw.min(RELOC_RING_SLOTS_PER_FRAME);
+        /// Current ring write cursor offset (for telemetry/tests).
+        #[inline]
+        pub fn cursor_pos(&self) -> u32 {
+            self.ring_write.load(Ordering::Relaxed)
+        }
+
+        /// Number of in-flight + uncommitted dispatches currently held in the ring.
+        #[inline]
+        pub fn in_flight_dispatches(&self) -> usize {
+            self.tracker.lock().unwrap_or_else(|e| e.into_inner()).used_cbv_slots
+        }
+
+        /// Claims the contiguous pending sub-slice `[start..end)` for one flight prelude
+        /// dispatch, allocates a disjoint 256B `RelocParams` CBV slot, and advances/wraps
+        /// the ring cursor while strictly respecting the oldest in-flight GPU flight.
+        fn take_pending_slice(&self) -> Option<(u32, u64, u64, *mut RelocParams)> {
+            let _wg = self.write_gate.write().unwrap_or_else(|e| e.into_inner());
+            let start = self.ring_head.load(Ordering::Relaxed);
+            let end = self.ring_write.load(Ordering::Relaxed);
+            let count = end.saturating_sub(start);
             if count == 0 {
                 return None;
             }
-            self.active_frame
-                .store((f + 1) % RELOC_RING_FRAMES, Ordering::Release);
-            Some((
-                f,
-                count,
-                frame.slots.gpu_va,
-                frame.cbv.gpu_va,
-                frame.cbv.ptr.cast::<RelocParams>(),
-            ))
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if tr.used_cbv_slots >= RELOC_MAX_INFLIGHT_DISPATCHES {
+                return None;
+            }
+            let cbv_slot = tr.next_cbv_slot;
+            tr.next_cbv_slot = (cbv_slot + 1) % (RELOC_MAX_INFLIGHT_DISPATCHES as u32);
+            tr.used_cbv_slots += 1;
+            tr.uncommitted.push(RingSlice { start, end, cbv_slot });
+
+            let oldest_start = tr
+                .in_flight
+                .front()
+                .map(|(_, s)| s.start)
+                .or_else(|| tr.uncommitted.first().map(|s| s.start))
+                .unwrap_or(start);
+
+            let (new_head, new_limit) = if end >= RELOC_RING_WRAP_THRESHOLD && oldest_start > 0 {
+                (0, oldest_start)
+            } else if oldest_start >= end {
+                // Wrapped: free space is strictly `[end .. oldest_start)`.
+                (end, oldest_start)
+            } else {
+                // Unwrapped: free space is `[end .. RELOC_RING_CAPACITY_SLOTS)`.
+                (end, RELOC_RING_CAPACITY_SLOTS)
+            };
+
+            self.ring_head.store(new_head, Ordering::Release);
+            self.ring_write.store(new_head, Ordering::Release);
+            self.ring_limit.store(new_limit, Ordering::Release);
+            drop(tr);
+            drop(_wg);
+
+            let src_slots_gpu =
+                self.slots_buf.gpu_va + u64::from(start) * (size_of::<XboxDescSlot>() as u64);
+            let cbv_off = (cbv_slot as usize) * 256;
+            let cbv_gpu = self.cbv_buf.gpu_va + cbv_off as u64;
+            // SAFETY: `cbv_slot < RELOC_MAX_INFLIGHT_DISPATCHES` and `cbv_buf` holds `512 * 256B`.
+            let cbv_ptr = unsafe { self.cbv_buf.ptr.add(cbv_off).cast::<RelocParams>() };
+            Some((count, src_slots_gpu, cbv_gpu, cbv_ptr))
+        }
+
+        /// Tags all uncommitted flight slices with the GPU submission fence `fence`.
+        fn commit_flight(&self, fence: u64) {
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let tr = &mut *tr;
+            if tr.uncommitted.is_empty() {
+                return;
+            }
+            for slice in tr.uncommitted.drain(..) {
+                tr.in_flight.push_back((fence, slice));
+            }
+        }
+
+        /// Reclaims all in-flight slices whose GPU fence `<= completed_fence` and advances
+        /// `ring_limit` (wrapping back to `0` when safe).
+        fn reclaim(&self, completed_fence: u64) {
+            // Fast path: avoid taking `write_gate.write()` when nothing is ready to reclaim.
+            {
+                let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                if tr.in_flight.front().is_none_or(|(f, _)| *f > completed_fence) {
+                    return;
+                }
+            }
+            let _wg = self.write_gate.write().unwrap_or_else(|e| e.into_inner());
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut popped = 0usize;
+            while let Some(&(f, _)) = tr.in_flight.front() {
+                if f <= completed_fence {
+                    tr.in_flight.pop_front();
+                    popped += 1;
+                } else {
+                    break;
+                }
+            }
+            if popped == 0 {
+                return;
+            }
+            tr.used_cbv_slots = tr.used_cbv_slots.saturating_sub(popped);
+            let oldest_start = tr
+                .in_flight
+                .front()
+                .map(|(_, s)| s.start)
+                .or_else(|| tr.uncommitted.first().map(|s| s.start));
+            let head = self.ring_head.load(Ordering::Relaxed);
+            let write = self.ring_write.load(Ordering::Relaxed);
+            match oldest_start {
+                None => {
+                    if head == write {
+                        self.ring_head.store(0, Ordering::Release);
+                        self.ring_write.store(0, Ordering::Release);
+                    }
+                    self.ring_limit.store(RELOC_RING_CAPACITY_SLOTS, Ordering::Release);
+                }
+                Some(oldest) => {
+                    if head == write && head >= RELOC_RING_WRAP_THRESHOLD && oldest > 0 {
+                        self.ring_head.store(0, Ordering::Release);
+                        self.ring_write.store(0, Ordering::Release);
+                        self.ring_limit.store(oldest, Ordering::Release);
+                    } else if oldest >= write {
+                        self.ring_limit.store(oldest, Ordering::Release);
+                    } else {
+                        self.ring_limit.store(RELOC_RING_CAPACITY_SLOTS, Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        /// Commits and immediately reclaims all slices up to `fence` after a synchronous GPU wait.
+        fn reclaim_sync(&self, fence: u64) {
+            self.commit_flight(fence);
+            self.reclaim(fence);
         }
     }
 
@@ -1688,13 +1843,112 @@ pub mod d3d12 {
         pt_l2_gpu: u64,
         pt_l2_capacity_blocks: u32,
         pt_l2_in_srv: bool,
-        pt_upload: [MappedUploadBuffer; RELOC_RING_FRAMES],
-        retired_vram: [Vec<ID3D12Resource>; RELOC_RING_FRAMES],
-        retired_uploads: [Vec<MappedUploadBuffer>; RELOC_RING_FRAMES],
+        /// Fence-gated `4 MiB` contiguous `UPLOAD` ring for incremental dirty PT updates.
+        pt_upload_ring: MappedUploadBuffer,
+        pt_upload_head: usize,
+        pt_upload_uncommitted: Vec<(usize, usize)>,
+        pt_upload_in_flight: VecDeque<(u64, usize, usize)>,
+        /// Fence-gated retired VRAM L2 buffers and one-shot overflow upload buffers.
+        uncommitted_retired_vram: Vec<ID3D12Resource>,
+        retired_vram: VecDeque<(u64, ID3D12Resource)>,
+        uncommitted_retired_uploads: Vec<MappedUploadBuffer>,
+        retired_uploads: VecDeque<(u64, MappedUploadBuffer)>,
         scratch_l1_runs: Vec<(u32, u32)>,
         scratch_l2_blocks: Vec<u32>,
         l1_dwords_uploaded: u64,
         l2_blocks_uploaded: u64,
+    }
+
+    impl GpuPageTableState {
+        /// Reserves a contiguous `bytes`-byte upload slice inside the fence-gated `4 MiB`
+        /// `pt_upload_ring` (falling back to a fence-retired standalone upload buffer if the
+        /// ring has insufficient contiguous free space).
+        fn alloc_pt_upload(
+            &mut self,
+            device: &ID3D12Device,
+            bytes: usize,
+        ) -> Option<(ID3D12Resource, *mut u8, usize)> {
+            let need = bytes.next_multiple_of(16).max(16);
+            let cap = self.pt_upload_ring.len;
+            let oldest = self
+                .pt_upload_in_flight
+                .front()
+                .map(|x| x.1)
+                .or_else(|| self.pt_upload_uncommitted.first().map(|x| x.0));
+            let ring_off = match oldest {
+                None => {
+                    self.pt_upload_head = 0;
+                    (need <= cap).then_some(0)
+                }
+                Some(oldest_start) => {
+                    let head = self.pt_upload_head;
+                    if oldest_start < head {
+                        if head + need <= cap {
+                            Some(head)
+                        } else if need <= oldest_start {
+                            Some(0)
+                        } else {
+                            None
+                        }
+                    } else if head + need <= oldest_start {
+                        Some(head)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(off) = ring_off {
+                self.pt_upload_uncommitted.push((off, off + need));
+                self.pt_upload_head = off + need;
+                // SAFETY: `[off, off + need)` is inside `pt_upload_ring`.
+                let ptr = unsafe { self.pt_upload_ring.ptr.add(off) };
+                return Some((self.pt_upload_ring.res.clone(), ptr, off));
+            }
+            let overflow = MappedUploadBuffer::new(device, need).ok()?;
+            let res = overflow.res.clone();
+            let ptr = overflow.ptr;
+            self.uncommitted_retired_uploads.push(overflow);
+            Some((res, ptr, 0))
+        }
+
+        fn commit_flight(&mut self, fence: u64) {
+            for (s, e) in self.pt_upload_uncommitted.drain(..) {
+                self.pt_upload_in_flight.push_back((fence, s, e));
+            }
+            for res in self.uncommitted_retired_vram.drain(..) {
+                self.retired_vram.push_back((fence, res));
+            }
+            for up in self.uncommitted_retired_uploads.drain(..) {
+                self.retired_uploads.push_back((fence, up));
+            }
+        }
+
+        fn reclaim(&mut self, completed_fence: u64) {
+            while let Some(&(f, _, _)) = self.pt_upload_in_flight.front() {
+                if f <= completed_fence {
+                    self.pt_upload_in_flight.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if self.pt_upload_in_flight.is_empty() && self.pt_upload_uncommitted.is_empty() {
+                self.pt_upload_head = 0;
+            }
+            while let Some((f, _)) = self.retired_vram.front() {
+                if *f <= completed_fence {
+                    self.retired_vram.pop_front();
+                } else {
+                    break;
+                }
+            }
+            while let Some((f, _)) = self.retired_uploads.front() {
+                if *f <= completed_fence {
+                    self.retired_uploads.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     // SAFETY: all fields are only accessed under `GpuRelocEngine::pt_state`'s `Mutex`.
@@ -1804,11 +2058,7 @@ pub mod d3d12 {
                     fallback_mask_vram.GetGPUVirtualAddress(),
                 )
             };
-            let pt_upload = [
-                MappedUploadBuffer::new(device, INITIAL_PT_UPLOAD_BYTES)?,
-                MappedUploadBuffer::new(device, INITIAL_PT_UPLOAD_BYTES)?,
-                MappedUploadBuffer::new(device, INITIAL_PT_UPLOAD_BYTES)?,
-            ];
+            let pt_upload_ring = MappedUploadBuffer::new(device, PT_UPLOAD_RING_BYTES)?;
             let pt_state = GpuPageTableState {
                 pt: GpuPageTable::new(),
                 pt_l1_vram,
@@ -1818,9 +2068,14 @@ pub mod d3d12 {
                 pt_l2_gpu,
                 pt_l2_capacity_blocks: DEFAULT_L2_BLOCK_CAPACITY,
                 pt_l2_in_srv: false,
-                pt_upload,
-                retired_vram: [Vec::new(), Vec::new(), Vec::new()],
-                retired_uploads: [Vec::new(), Vec::new(), Vec::new()],
+                pt_upload_ring,
+                pt_upload_head: 0,
+                pt_upload_uncommitted: Vec::with_capacity(4),
+                pt_upload_in_flight: VecDeque::with_capacity(RELOC_RING_FRAMES),
+                uncommitted_retired_vram: Vec::new(),
+                retired_vram: VecDeque::new(),
+                uncommitted_retired_uploads: Vec::new(),
+                retired_uploads: VecDeque::new(),
                 scratch_l1_runs: Vec::with_capacity(16),
                 scratch_l2_blocks: Vec::with_capacity(64),
                 l1_dwords_uploaded: 0,
@@ -1897,10 +2152,59 @@ pub mod d3d12 {
             L1_BYTES + u64::from(s.pt_l2_capacity_blocks) * L2_BLOCK_BYTES
         }
 
+        /// Runs a batch page-table mutation atomically under the page-table lock.
+        pub fn with_page_table<R>(&self, f: impl FnOnce(&mut GpuPageTable) -> R) -> R {
+            let mut st = self.pt_state.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut st.pt)
+        }
+
+        /// Tags all uncommitted flight slices and PT upload slices with GPU submission `fence`.
+        #[inline]
+        pub fn commit_flight(&self, fence: u64) {
+            self.ring.commit_flight(fence);
+            self.pt_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_flight(fence);
+        }
+
+        /// Reclaims all flight slices, CBV slots, PT upload slices, and retired buffers whose
+        /// GPU submission fence `<= completed_fence`.
+        #[inline]
+        pub fn reclaim(&self, completed_fence: u64) {
+            self.ring.reclaim(completed_fence);
+            self.pt_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reclaim(completed_fence);
+        }
+
+        /// Commits and immediately reclaims up to `fence` after a synchronous GPU wait.
+        #[inline]
+        pub fn reclaim_sync(&self, fence: u64) {
+            self.ring.reclaim_sync(fence);
+            let mut st = self.pt_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.commit_flight(fence);
+            st.reclaim(fence);
+        }
+
+        /// Number of in-flight + uncommitted dispatches currently held in the ring.
+        #[inline]
+        pub fn in_flight_dispatches(&self) -> usize {
+            self.ring.in_flight_dispatches()
+        }
+
+        /// Current slot-ring write cursor offset.
+        #[inline]
+        pub fn ring_cursor_pos(&self) -> u32 {
+            self.ring.cursor_pos()
+        }
+
         /// Records the pre-draw GPU descriptor relocation prelude directly onto `host_heap_gpu`:
-        /// 1. Atomically claims pending slots from the active `RelocBatchRing` frame and resets
-        ///    its cursor (returns `0` immediately with **0 GPU work** if empty).
-        /// 2. Uploads ONLY dirty L1 dword runs and coalesced dirty 1 KiB L2 leaf blocks to VRAM.
+        /// 1. Atomically claims pending slots `[flight_start..flight_end)` from the fence-gated
+        ///    `8 MiB` `RelocBatchRing` (returns `0` immediately with **0 GPU work** if empty).
+        /// 2. Uploads ONLY dirty L1 dword runs and coalesced dirty 1 KiB L2 leaf blocks to VRAM
+        ///    via the fence-gated `4 MiB` PT upload ring.
         /// 3. Binds `CS_RelocateDescriptors`, dispatches `ceil(count / 64)` directly onto
         ///    `host_heap_gpu` (with `RELOC_FLAG_TWIN_IN_MAIN` when `emit_twins`), and emits
         ///    ONE global `D3D12_RESOURCE_BARRIER_TYPE_UAV(NULL)` for RDNA2 K$ coherency.
@@ -1913,8 +2217,7 @@ pub mod d3d12 {
             emit_twins: bool,
             native_cbv_256: bool,
         ) -> u32 {
-            let Some((frame_idx, count, src_slots_gpu, cbv_gpu, cbv_ptr)) =
-                self.ring.take_active_frame()
+            let Some((count, src_slots_gpu, cbv_gpu, cbv_ptr)) = self.ring.take_pending_slice()
             else {
                 return 0;
             };
@@ -1922,9 +2225,6 @@ pub mod d3d12 {
             let (pt_l1_gpu, pt_l2_gpu, l2_entry_count) = {
                 let mut st = self.pt_state.lock().unwrap_or_else(|e| e.into_inner());
                 let st = &mut *st;
-                // Ring has rotated 3 frames since `frame_idx` was last used; safe to drop retired buffers.
-                st.retired_vram[frame_idx].clear();
-                st.retired_uploads[frame_idx].clear();
 
                 // Grow device-local L2 VRAM buffer if mapped arenas exceed current block capacity (>16 GiB).
                 let need_blocks = st.pt.l2_block_count();
@@ -1940,7 +2240,7 @@ pub mod d3d12 {
                         // SAFETY: newly created committed buffer.
                         let new_gpu = unsafe { new_l2.GetGPUVirtualAddress() };
                         let old = std::mem::replace(&mut st.pt_l2_vram, new_l2);
-                        st.retired_vram[frame_idx].push(old);
+                        st.uncommitted_retired_vram.push(old);
                         st.pt_l2_gpu = new_gpu;
                         st.pt_l2_capacity_blocks = new_cap;
                         st.pt_l2_in_srv = false;
@@ -1959,14 +2259,6 @@ pub mod d3d12 {
                         .sum();
                     let l2_dirty_bytes = st.scratch_l2_blocks.len() * (L2_BLOCK_BYTES as usize);
                     let total_dirty_bytes = l1_dirty_bytes + l2_dirty_bytes;
-
-                    if total_dirty_bytes > st.pt_upload[frame_idx].len {
-                        let new_len = total_dirty_bytes.next_power_of_two();
-                        if let Ok(new_up) = MappedUploadBuffer::new(&self.device, new_len) {
-                            let old = std::mem::replace(&mut st.pt_upload[frame_idx], new_up);
-                            st.retired_uploads[frame_idx].push(old);
-                        }
-                    }
 
                     let l1_dirty = !st.scratch_l1_runs.is_empty();
                     let l2_dirty = !st.scratch_l2_blocks.is_empty();
@@ -1989,79 +2281,84 @@ pub mod d3d12 {
                     }
                     transition_barriers(list, &pre);
 
-                    let up_ptr = st.pt_upload[frame_idx].ptr;
-                    let up_cap = st.pt_upload[frame_idx].len;
-                    let mut up_off = 0usize;
+                    if total_dirty_bytes > 0
+                        && let Some((up_res, up_ptr, up_base_off)) =
+                            st.alloc_pt_upload(&self.device, total_dirty_bytes)
+                    {
+                        let mut up_off = 0usize;
 
-                    // Copy dirty L1 dword runs.
-                    if l1_dirty {
-                        let l1_bytes = st.pt.l1_bytes();
-                        for &(start_dw, count_dw) in &st.scratch_l1_runs {
-                            let byte_len = (count_dw as usize) * size_of::<u32>();
-                            let dst_off = (start_dw as usize) * size_of::<u32>();
-                            if up_off + byte_len <= up_cap {
-                                // SAFETY: disjoint slice inside persistently mapped `pt_upload[frame_idx]`.
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        l1_bytes.as_ptr().add(dst_off),
-                                        up_ptr.add(up_off),
-                                        byte_len,
-                                    );
-                                    list.CopyBufferRegion(
-                                        &st.pt_l1_vram,
-                                        dst_off as u64,
-                                        &st.pt_upload[frame_idx].res,
-                                        up_off as u64,
-                                        byte_len as u64,
-                                    );
+                        // Copy dirty L1 dword runs.
+                        if l1_dirty {
+                            let l1_bytes = st.pt.l1_bytes();
+                            for &(start_dw, count_dw) in &st.scratch_l1_runs {
+                                let byte_len = (count_dw as usize) * size_of::<u32>();
+                                let dst_off = (start_dw as usize) * size_of::<u32>();
+                                if up_off + byte_len <= total_dirty_bytes {
+                                    // SAFETY: disjoint slice inside fence-gated upload buffer.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            l1_bytes.as_ptr().add(dst_off),
+                                            up_ptr.add(up_off),
+                                            byte_len,
+                                        );
+                                        list.CopyBufferRegion(
+                                            &st.pt_l1_vram,
+                                            dst_off as u64,
+                                            &up_res,
+                                            (up_base_off + up_off) as u64,
+                                            byte_len as u64,
+                                        );
+                                    }
+                                    up_off += byte_len;
+                                    st.l1_dwords_uploaded += u64::from(count_dw);
                                 }
-                                up_off += byte_len;
-                                st.l1_dwords_uploaded += u64::from(count_dw);
                             }
                         }
-                    }
 
-                    // Coalesce adjacent dirty 1 KiB L2 blocks into contiguous `CopyBufferRegion` calls.
-                    if l2_dirty {
-                        let l2_bytes = st.pt.l2_bytes();
-                        let max_blocks = st.pt_l2_capacity_blocks;
-                        let mut i = 0usize;
-                        while i < st.scratch_l2_blocks.len() {
-                            let b0 = st.scratch_l2_blocks[i];
-                            if b0 >= max_blocks {
-                                i += 1;
-                                continue;
-                            }
-                            let mut end = i + 1;
-                            while end < st.scratch_l2_blocks.len()
-                                && st.scratch_l2_blocks[end] == b0 + (end - i) as u32
-                                && st.scratch_l2_blocks[end] < max_blocks
-                            {
-                                end += 1;
-                            }
-                            let run_blocks = (end - i) as u32;
-                            let byte_len = (run_blocks as usize) * (L2_BLOCK_BYTES as usize);
-                            let dst_off = (b0 as usize) * (L2_BLOCK_BYTES as usize);
-                            if dst_off + byte_len <= l2_bytes.len() && up_off + byte_len <= up_cap {
-                                // SAFETY: disjoint slice inside persistently mapped `pt_upload[frame_idx]`.
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        l2_bytes.as_ptr().add(dst_off),
-                                        up_ptr.add(up_off),
-                                        byte_len,
-                                    );
-                                    list.CopyBufferRegion(
-                                        &st.pt_l2_vram,
-                                        dst_off as u64,
-                                        &st.pt_upload[frame_idx].res,
-                                        up_off as u64,
-                                        byte_len as u64,
-                                    );
+                        // Coalesce adjacent dirty 1 KiB L2 blocks into contiguous `CopyBufferRegion` calls.
+                        if l2_dirty {
+                            let l2_bytes = st.pt.l2_bytes();
+                            let max_blocks = st.pt_l2_capacity_blocks;
+                            let mut i = 0usize;
+                            while i < st.scratch_l2_blocks.len() {
+                                let b0 = st.scratch_l2_blocks[i];
+                                if b0 >= max_blocks {
+                                    i += 1;
+                                    continue;
                                 }
-                                up_off += byte_len;
-                                st.l2_blocks_uploaded += u64::from(run_blocks);
+                                let mut end = i + 1;
+                                while end < st.scratch_l2_blocks.len()
+                                    && st.scratch_l2_blocks[end] == b0 + (end - i) as u32
+                                    && st.scratch_l2_blocks[end] < max_blocks
+                                {
+                                    end += 1;
+                                }
+                                let run_blocks = (end - i) as u32;
+                                let byte_len = (run_blocks as usize) * (L2_BLOCK_BYTES as usize);
+                                let dst_off = (b0 as usize) * (L2_BLOCK_BYTES as usize);
+                                if dst_off + byte_len <= l2_bytes.len()
+                                    && up_off + byte_len <= total_dirty_bytes
+                                {
+                                    // SAFETY: disjoint slice inside fence-gated upload buffer.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            l2_bytes.as_ptr().add(dst_off),
+                                            up_ptr.add(up_off),
+                                            byte_len,
+                                        );
+                                        list.CopyBufferRegion(
+                                            &st.pt_l2_vram,
+                                            dst_off as u64,
+                                            &up_res,
+                                            (up_base_off + up_off) as u64,
+                                            byte_len as u64,
+                                        );
+                                    }
+                                    up_off += byte_len;
+                                    st.l2_blocks_uploaded += u64::from(run_blocks);
+                                }
+                                i = end;
                             }
-                            i = end;
                         }
                     }
 
@@ -3923,6 +4220,297 @@ void main() {
         assert_eq!(engine.stats(), (130, 3));
         eprintln!(
             "LEAP2_ENGINE_LIVE_OK: 3 frames (64+64+2=130 slots, 3 dispatches, 4-thread lock-free ring, incremental PT delta=+1 L1 dw / +2 L2 blks, clean frame=0 PT copies, twin+consumer=100% EXACT)"
+        );
+    }
+
+    /// Live RX 6800 stress test exercising **32 consecutive rapid flight dispatches**
+    /// (`32 × 8,192 = 262,144` slots = full 8 MiB ring wrap!) with overlapping in-flight
+    /// submissions and partial fence reclamation (flights `0..24` submitted back-to-back,
+    /// partial `reclaim(8)` while `8..23` remain in flight, then flights `24..32` wrapping
+    /// cleanly to slot 0 without overwriting any in-flight GPU input slots or CBVs).
+    /// Verifies 0 overwrites, 0 byte diffs on live main+twin BAR descriptors, and exact
+    /// consumer compute shader reads across all 32 flights.
+    #[test]
+    fn gpu_reloc_engine_32_rapid_flights_fence_reclaim_on_rx6800() {
+        const NUM_FLIGHTS: usize = 32;
+        const SLOTS_PER_FLIGHT: usize = 8_192; // 24 * 8192 = 196,608 == RELOC_RING_WRAP_THRESHOLD!
+        const HEAP_MAIN_SLOTS: u32 = 256;
+        const TWIN_BASE: u32 = HEAP_MAIN_SLOTS;
+
+        let mut gpu = TestGpu::open_hw(false).expect("live hardware D3D12 GPU required (AMD RX 6800)");
+        let profile = probe_amd_driver_profile(&gpu.device)
+            .expect("live AMD RDNA2 amdxc64 descriptor layout probe must succeed on RX 6800");
+        let engine = GpuRelocEngine::new(&gpu.device, profile)
+            .expect("GpuRelocEngine::new must succeed on RX 6800");
+
+        let sv_heap: ID3D12DescriptorHeap = unsafe {
+            gpu.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: HEAP_MAIN_SLOTS * 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("sv_heap")
+        };
+        let sv_cpu = unsafe { sv_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let sv_gpu = unsafe { sv_heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        let (sv_rec, _) = probe_amd_linear_bases(sv_cpu, 32, &[0, 63, 255, 256, 319, 511])
+            .expect("sv_heap linear bases");
+
+        // Prepare 64 KiB VRAM payload with unique 256B CBV + 256B SRV magic per flight `f in 0..32`:
+        //   CBV(f) at offset `f * 512`
+        //   SRV(f) at offset `f * 512 + 256`
+        let mut payload = vec![0u32; 65_536 / 4];
+        for f in 0..NUM_FLIGHTS {
+            let cbv_base = (f * 512) / 4;
+            let srv_base = (f * 512 + 256) / 4;
+            let fu = f as u32;
+            payload[cbv_base..cbv_base + 4].copy_from_slice(&[
+                0xC000_0000 | fu,
+                0xC111_0000 | (fu * 7),
+                0xC222_0000 | (fu ^ 0x5A),
+                0xC333_0000 | (fu + 0x100),
+            ]);
+            payload[srv_base..srv_base + 4].copy_from_slice(&[
+                0x5000_0000 | fu,
+                0x5111_0000 | (fu * 13),
+                0x5222_0000 | (fu ^ 0xA5),
+                0x5333_0000 | (fu + 0x200),
+            ]);
+        }
+        let payload_up = gpu.upload_bytes(unsafe {
+            std::slice::from_raw_parts(payload.as_ptr().cast::<u8>(), payload.len() * 4)
+        });
+        let payload_vram = gpu.make_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            65_536,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let payload_gpu = unsafe { payload_vram.GetGPUVirtualAddress() };
+        gpu.run_and_wait(|list, _| {
+            unsafe { list.CopyBufferRegion(&payload_vram, 0, &payload_up, 0, 65_536) };
+            transition_buf(
+                list,
+                &payload_vram,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+        });
+
+        const XBOX_BASE: u64 = 0x0000_0007_0000_0000;
+        assert!(engine.map_region(XBOX_BASE, payload_gpu, 65_536, PT_FLAG_IN_PLACE));
+
+        // Consumer shader reading CBV(b0) + Raw SRV(t0) from flight `f`'s descriptor table
+        // and writing 8 u32s into `out_buf` at byte offset `flight_idx * 32`.
+        const FLIGHT_CONSUMER_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b1), DescriptorTable(CBV(b0), SRV(t0)), UAV(u0)"
+cbuffer FlightId : register(b1) { uint flight_idx; };
+cbuffer TestCbv : register(b0) { uint4 cb_data; };
+ByteAddressBuffer test_srv : register(t0);
+RWByteAddressBuffer out_buf : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint off = flight_idx * 32u;
+    out_buf.Store4(off, cb_data);
+    out_buf.Store4(off + 16u, test_srv.Load4(0));
+}
+"#;
+        let bc = crate::host::compile(FLIGHT_CONSUMER_HLSL, s!("main"), s!("cs_5_1"))
+            .expect("flight consumer compile");
+        let (consumer_root, consumer_pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &bc).expect("root");
+            let pso: ID3D12PipelineState = gpu
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bc.as_ptr().cast(),
+                        BytecodeLength: bc.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("pso");
+            (root, pso)
+        };
+
+        let out_bytes = (NUM_FLIGHTS * 32) as u64;
+        let out_vram = gpu.make_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            out_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let out_rb = gpu.make_buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            out_bytes,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let out_gpu = unsafe { out_vram.GetGPUVirtualAddress() };
+
+        // Allocate 32 independent command allocators + lists so flights overlap genuinely on RX 6800!
+        let mut allocs = Vec::with_capacity(NUM_FLIGHTS);
+        let mut lists = Vec::with_capacity(NUM_FLIGHTS);
+        for _ in 0..NUM_FLIGHTS {
+            unsafe {
+                let a: ID3D12CommandAllocator = gpu
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .expect("flight alloc");
+                let l: ID3D12GraphicsCommandList = gpu
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
+                    .expect("flight list");
+                l.Close().expect("close");
+                allocs.push(a);
+                lists.push(l);
+            }
+        }
+
+        let mut flight_fences = [0u64; NUM_FLIGHTS];
+        let mut batch_buf = Vec::with_capacity(SLOTS_PER_FLIGHT);
+        let submit_flight = |f: usize, gpu: &mut TestGpu, batch_buf: &mut Vec<XboxDescSlot>| -> u64 {
+            batch_buf.clear();
+            let cbv_slot = (f * 2) as u32;
+            let srv_slot = (f * 2 + 1) as u32;
+            let cbv_va = XBOX_BASE + (f as u64) * 512;
+            let srv_va = XBOX_BASE + (f as u64) * 512 + 256;
+            // Fill 8,190 scratch slots targeting scratch bank [128..256) + the 2 verified flight slots!
+            for k in 0..(SLOTS_PER_FLIGHT - 2) {
+                let dst = 128 + (k as u32 & 127);
+                batch_buf.push(XboxDescSlot::placed_buffer_srv(srv_va, 256, false).with_dst_slot(dst));
+            }
+            batch_buf.push(XboxDescSlot::cbv(cbv_va, 256).with_dst_slot(cbv_slot));
+            batch_buf.push(XboxDescSlot::placed_buffer_srv(srv_va, 256, false).with_dst_slot(srv_slot));
+            assert!(
+                engine.enqueue_batch(batch_buf).is_some(),
+                "flight {f} enqueue_batch must succeed inside fence-gated 8 MiB ring"
+            );
+
+            unsafe {
+                lists[f].Reset(&allocs[f], None).expect("reset flight list");
+                let relocated = engine.record_prelude(&lists[f], sv_gpu, TWIN_BASE, true, false);
+                assert_eq!(relocated, SLOTS_PER_FLIGHT as u32);
+                lists[f].SetDescriptorHeaps(&[Some(sv_heap.clone())]);
+                lists[f].SetComputeRootSignature(&consumer_root);
+                lists[f].SetPipelineState(&consumer_pso);
+                lists[f].SetComputeRoot32BitConstant(0, f as u32, 0);
+                lists[f].SetComputeRootDescriptorTable(
+                    1,
+                    D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: sv_gpu + u64::from(cbv_slot) * 32,
+                    },
+                );
+                lists[f].SetComputeRootUnorderedAccessView(2, out_gpu);
+                lists[f].Dispatch(1, 1, 1);
+                lists[f].Close().expect("close flight list");
+                let cmd: ID3D12CommandList = lists[f].cast().expect("cast");
+                gpu.queue.ExecuteCommandLists(&[Some(cmd)]);
+                gpu.submitted += 1;
+                gpu.queue.Signal(&gpu.fence, gpu.submitted).expect("signal");
+            }
+            engine.commit_flight(gpu.submitted);
+            gpu.submitted
+        };
+
+        // Wave 1: submit 24 rapid flights back-to-back WITHOUT waiting (filling 196,608 slots == wrap threshold!).
+        for f in 0..24 {
+            flight_fences[f] = submit_flight(f, &mut gpu, &mut batch_buf);
+        }
+        assert_eq!(engine.in_flight_dispatches(), 24);
+        assert_eq!(engine.ring_cursor_pos(), 196_608);
+
+        // Wait ONLY for flight 7 (first 8 flights = 65,536 slots) so flights 8..23 remain tracked in flight,
+        // then reclaim(flight_fences[7]) — must wrap cursor cleanly back to 0 with limit = 65,536!
+        unsafe {
+            gpu.fence
+                .SetEventOnCompletion(flight_fences[7], gpu.event)
+                .expect("wait wave1 partial");
+            WaitForSingleObject(gpu.event, INFINITE);
+        }
+        engine.reclaim(flight_fences[7]);
+        assert_eq!(engine.in_flight_dispatches(), 16);
+        assert_eq!(engine.ring_cursor_pos(), 0, "ring must wrap cleanly to 0 after partial fence reclaim");
+
+        // Wave 2: submit flights 24..32 (8 × 8,192 = 65,536 slots) right up to oldest_start = 65,536!
+        for f in 24..NUM_FLIGHTS {
+            flight_fences[f] = submit_flight(f, &mut gpu, &mut batch_buf);
+        }
+        assert_eq!(engine.in_flight_dispatches(), 24);
+
+        // Wait for all 32 flights and copy out_vram -> out_rb.
+        gpu.run_and_wait(|list, _| {
+            transition_buf(
+                list,
+                &out_vram,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            unsafe { list.CopyBufferRegion(&out_rb, 0, &out_vram, 0, out_bytes) };
+        });
+        engine.reclaim(flight_fences[NUM_FLIGHTS - 1]);
+        assert_eq!(engine.in_flight_dispatches(), 0);
+        assert_eq!(engine.ring_cursor_pos(), 0);
+        assert_eq!(engine.stats(), ((NUM_FLIGHTS * SLOTS_PER_FLIGHT) as u64, NUM_FLIGHTS as u64));
+
+        // Verify ALL 32 flights' consumer shader readback (0 overwrites, 0 byte diffs)!
+        let mut got = vec![0u32; NUM_FLIGHTS * 8];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            out_rb.Map(0, None, Some(&mut ptr)).expect("map out_rb");
+            std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), got.as_mut_ptr(), got.len());
+            out_rb.Unmap(0, None);
+        }
+        for f in 0..NUM_FLIGHTS {
+            let fu = f as u32;
+            let expected = [
+                0xC000_0000 | fu,
+                0xC111_0000 | (fu * 7),
+                0xC222_0000 | (fu ^ 0x5A),
+                0xC333_0000 | (fu + 0x100),
+                0x5000_0000 | fu,
+                0x5111_0000 | (fu * 13),
+                0x5222_0000 | (fu ^ 0xA5),
+                0x5333_0000 | (fu + 0x200),
+            ];
+            assert_eq!(
+                &got[f * 8..f * 8 + 8],
+                &expected,
+                "flight {f} consumer shader output mismatch (ring overwrite or K$ hazard)"
+            );
+        }
+
+        // Verify live GPU-BAR main + twin descriptors for all 32 flights (0 byte diffs)!
+        let (stride_hi, cbv_w3) = profile.cbv_flags.expect("AMD CBV flags required");
+        let mut bar_rec = [0u8; 32];
+        for f in 0..NUM_FLIGHTS {
+            let cbv_slot = f * 2;
+            let srv_slot = f * 2 + 1;
+            let cbv_gpu = payload_gpu + (f as u64) * 512;
+            let srv_gpu = payload_gpu + (f as u64) * 512 + 256;
+
+            assert!(crate::host::read_into((sv_rec + cbv_slot * 32) as *const u8, &mut bar_rec));
+            assert_eq!(bar_rec, make_amd_buffer_rec(cbv_gpu | stride_hi, 256 / 16, cbv_w3));
+            assert!(crate::host::read_into(
+                (sv_rec + (TWIN_BASE as usize + cbv_slot) * 32) as *const u8,
+                &mut bar_rec
+            ));
+            assert_eq!(bar_rec, make_amd_buffer_rec(cbv_gpu, 256, profile.raw_srv_flags));
+
+            assert!(crate::host::read_into((sv_rec + srv_slot * 32) as *const u8, &mut bar_rec));
+            assert_eq!(bar_rec, make_amd_buffer_rec(srv_gpu, 256, profile.raw_srv_flags));
+            assert!(crate::host::read_into(
+                (sv_rec + (TWIN_BASE as usize + srv_slot) * 32) as *const u8,
+                &mut bar_rec
+            ));
+            assert_eq!(bar_rec, make_amd_buffer_rec(srv_gpu, 256, profile.raw_srv_flags));
+        }
+
+        eprintln!(
+            "LEAP2_32_RAPID_FLIGHTS_LIVE_OK: 32 flights (262,144 slots = full 8 MiB ring wrap, 24 simultaneous in-flight + partial fence reclaim -> wrap -> 8 wrapped flights) | 0 overwrites, 0 byte diffs, all 32 consumer shader outputs & 128 BAR main+twin descriptors 100% EXACT!"
         );
     }
 }

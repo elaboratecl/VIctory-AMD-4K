@@ -578,22 +578,21 @@ pub(crate) fn wc_submit_sfence() {
     }
 }
 
-/// Whether queue `this` submits Direct-to-COM lists (`VICTORY_DIRECT_COM=1` and
-/// eligible queue kind, e.g. `COMPUTE` / `COPY`, or all kinds under `=all`).
-#[cfg(windows)]
-#[inline]
-fn queue_is_direct(this: This) -> bool {
-    !this.is_null()
-        && crate::list::direct::enabled()
-        && crate::list::direct::eligible_kind(queue(this).kind)
-}
-
-/// Fast-path submission for already-closed Direct-to-COM command lists: splices
-/// their `HostList`s directly into the host submission batch with zero
-/// `Recording::wait()` and without touching `thin` worker queues.
+/// Fast-path submission for already-closed Direct-to-COM command lists:
+/// - When `behind::on()` is active, detaches and enqueues them onto the async
+///   `victory-submit` FIFO lane (`behind::submit_direct_lists`) in exact FIFO
+///   order alongside `thin` lists, `Signal`, `Wait`, and `Present` — with zero
+///   `Recording::wait()` and without touching `thin` worker queues.
+/// - When `behind::on()` is off, splices their `HostList`s directly into the
+///   synchronous host submission path while honoring `cut_list`, `unmet_waits`,
+///   and `hold()`.
 #[cfg(windows)]
 fn submit_direct_com(this: This, lists: &[This], host: &crate::host::Host) {
     if lists.is_empty() {
+        return;
+    }
+    if behind::on() && !this.is_null() {
+        behind::submit_direct_lists(this, lists);
         return;
     }
     if cuts() && !this.is_null() && lists.iter().any(|&l| crate::list::cut_list(l)) {
@@ -846,7 +845,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
-    if behind::on() && !this.is_null() && !queue_is_direct(this) {
+    if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
         return S_OK;
     }
@@ -888,7 +887,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        if behind::on() && waits() && !queue_is_direct(this) {
+        if behind::on() && waits() {
             behind::wait(this, fence, value);
             return S_OK;
         }
@@ -1057,7 +1056,7 @@ extern "system" fn present(
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
-    let use_behind = behind::on() && !queue_is_direct(this);
+    let use_behind = behind::on();
     #[cfg(windows)]
     if use_behind {
         // The present goes into the line of what the queues were given.
@@ -1131,9 +1130,13 @@ extern "system" fn present(
             crate::resource::host_copy(resource).map(|copy| {
                 let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
                 crate::resource::host_transition(resource, state);
-                // (Lists not translated yet leave it in no state yet: the
-                // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                // (Lists not yet executed on `victory-submit` — thin or Direct-to-COM —
+                // leave the texture in the state it has when `Job::Present`'s turn comes.)
+                let state = if crate::list::thin::wanted() || crate::list::direct::enabled() {
+                    u32::MAX
+                } else {
+                    state
+                };
                 (resource as usize, copy, state)
             })
         };
@@ -1557,5 +1560,33 @@ mod tests {
     #[test]
     fn submit_wc_sfence_executes_cleanly() {
         wc_submit_sfence();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_com_cut_list_and_dedup_detach_preserve_order() {
+        let l0 = crate::list::direct::test_direct_list(2);
+        let l1 = crate::list::direct::test_direct_list(2);
+        assert!(crate::list::is_direct_com(l0));
+        assert!(crate::list::is_direct_com(l1));
+        assert!(!crate::list::cut_list(l0));
+
+        // Close both lists and detach with duplicate pointer [l0, l1, l0]:
+        // order must preserve exact submission order [0, 1, 0] with 2 unique Detached entries.
+        let close_l0 = slot::<extern "system" fn(This) -> HRESULT>(l0, 0x48);
+        let close_l1 = slot::<extern "system" fn(This) -> HRESULT>(l1, 0x48);
+        assert_eq!(close_l0(l0), S_OK);
+        assert_eq!(close_l1(l1), S_OK);
+
+        let (taken, order) = crate::list::detach_direct(&[l0, l1, l0]);
+        if crate::host::host().is_some() {
+            assert_eq!(taken.len(), 2);
+            assert_eq!(order, [0, 1, 0]);
+        }
+        drop(taken);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(l0), 0);
+        assert_eq!(release(l1), 0);
     }
 }

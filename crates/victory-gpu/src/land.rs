@@ -721,6 +721,84 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    // Guard 1 (`VICTORY_REBAR_SLOT2=1`): never touch a direct-mapped `GPU_UPLOAD`
+    // ReBAR VA with `VirtualProtect` (`watch::landing`) or WC-BAR CPU reads.
+    // Costs 1 relaxed atomic load when `VICTORY_REBAR_SLOT2=0`.
+    if crate::rebar_arena::lookup_rebar_va(title as u64).is_some() {
+        crate::rebar_arena::note_cpu_read_guard_hit();
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                title = format_args!("{title:#x}"),
+                end,
+                "land: refused landing into direct-mapped GPU_UPLOAD ReBAR VA (Slot-2 guard)"
+            );
+        }
+        return 0;
+    }
+    // Guard 2 (`VICTORY_REBAR_POOL4=1` / BAR-mapped windows): never CPU-read
+    // `now` directly from a `GPU_UPLOAD` WC BAR `Shadow` via scalar/AVX2 `differ`/`merge`.
+    if !copy.is_null() {
+        // SAFETY: caller guarantees `copy` stays live for the duration of `piece_at`.
+        let shadow = unsafe { &*copy };
+        if shadow.is_rebar_direct() || shadow.is_rebar_slice() {
+            crate::rebar_arena::note_cpu_read_guard_hit();
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    title = format_args!("{title:#x}"),
+                    end,
+                    rebar_direct = shadow.is_rebar_direct(),
+                    rebar_slice = shadow.is_rebar_slice(),
+                    "land: refused CPU WC-BAR readback from ReBAR Shadow"
+                );
+            }
+            return 0;
+        }
+        if shadow.is_mapped_bar() {
+            crate::rebar_arena::note_cpu_read_guard_hit();
+            thread_local! {
+                static WC_STAGE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            return WC_STAGE.with_borrow_mut(|stage| {
+                stage.resize(end, 0);
+                for &(from, to) in parts {
+                    if from < to && to <= end {
+                        // SAFETY: caller guarantees `now` is readable for `[from, to)`.
+                        unsafe {
+                            crate::rebar_arena::read_wc_nt(
+                                stage.as_mut_ptr().add(from),
+                                now.add(from),
+                                to - from,
+                            );
+                        }
+                    }
+                }
+                // SAFETY: `stage` is a write-back copy of `now` over all `parts`.
+                unsafe { piece_at_inner(title, stage.as_ptr(), held, parts, end, take, notes, beside, copy) }
+            });
+        }
+    }
+    // SAFETY: caller's invariants.
+    unsafe { piece_at_inner(title, now, held, parts, end, take, notes, beside, copy) }
+}
+
+/// Inner landing routine after ReBAR WC / Slot-2 guards have cleared.
+///
+/// # Safety
+/// [`piece`]'s, and `end == parts.last().unwrap().1`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn piece_at_inner(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    end: usize,
+    take: bool,
+    notes: &mut Notes,
+    beside: bool,
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
@@ -934,5 +1012,103 @@ mod w33_fast_path_tests {
                 windows_sys::Win32::System::Memory::MEM_RELEASE,
             );
         }
+    }
+
+    #[test]
+    fn land_piece_refuses_rebar_slice_rebar_direct_and_slot2_va_and_stages_mapped_bar_via_nt() {
+        const LEN: usize = PAGE;
+        let unmapped_wc_now = 0x0000_03ee_0000_0000usize as *const u8;
+        let mut held = vec![0x22u8; LEN];
+        let mut title_buf = vec![0x22u8; LEN];
+        let title_addr = title_buf.as_mut_ptr() as usize;
+
+        // 1. Pool-4 `rebar_slice` shadow: `piece_at` MUST refuse without reading `unmapped_wc_now`.
+        let slice_shadow = crate::shadow::Shadow::unbacked_rebar(title_addr as u64, unmapped_wc_now as *mut u8, LEN as u64, 1);
+        let g0 = crate::rebar_arena::cpu_read_guards_hit();
+        let mut notes = Notes::default();
+        // SAFETY: guard returns 0 before dereferencing `unmapped_wc_now`.
+        let put_slice = unsafe {
+            piece_at(
+                title_addr,
+                unmapped_wc_now,
+                held.as_mut_ptr(),
+                &[(0, LEN)],
+                false,
+                &mut notes,
+                false,
+                std::sync::Arc::as_ptr(&slice_shadow),
+            )
+        };
+        assert_eq!(put_slice, 0);
+        assert!(crate::rebar_arena::cpu_read_guards_hit() > g0);
+
+        // 2. Slot-2 `rebar_direct` shadow: `piece_at` MUST refuse without reading `unmapped_wc_now`.
+        let direct_shadow = crate::shadow::Shadow::unbacked_rebar(title_addr as u64, unmapped_wc_now as *mut u8, LEN as u64, 0);
+        let g1 = crate::rebar_arena::cpu_read_guards_hit();
+        // SAFETY: guard returns 0 before dereferencing `unmapped_wc_now`.
+        let put_direct = unsafe {
+            piece_at(
+                title_addr,
+                unmapped_wc_now,
+                held.as_mut_ptr(),
+                &[(0, LEN)],
+                false,
+                &mut notes,
+                false,
+                std::sync::Arc::as_ptr(&direct_shadow),
+            )
+        };
+        assert_eq!(put_direct, 0);
+        assert!(crate::rebar_arena::cpu_read_guards_hit() > g1);
+
+        // 3. Slot-2 `title` VA inside `REBAR_DIRECT_REGIONS`: `piece_at` MUST refuse
+        //    even with null `copy` (no `VirtualProtect` / `watch::landing` / `safecopy::merge`).
+        let slot2_va = 0x0000_02bb_0000_0000u64;
+        let g2 = crate::rebar_arena::cpu_read_guards_hit();
+        let put_slot2 = crate::rebar_arena::test_with_synthetic_direct_region(
+            slot2_va,
+            64 << 20,
+            0x0000_000a_0000_0000,
+            || {
+                // SAFETY: Slot-2 VA guard returns 0 before touching `slot2_va` or `unmapped_wc_now`.
+                unsafe {
+                    piece_at(
+                        slot2_va as usize + 4096,
+                        unmapped_wc_now,
+                        held.as_mut_ptr(),
+                        &[(0, LEN)],
+                        false,
+                        &mut notes,
+                        false,
+                        std::ptr::null(),
+                    )
+                }
+            },
+        );
+        assert_eq!(put_slot2, 0);
+        assert!(crate::rebar_arena::cpu_read_guards_hit() > g2);
+
+        // 4. Legacy BAR-mapped (`is_mapped_bar() == true`) shadow: staged via `read_wc_nt`
+        //    and merges exact differing dword into real title memory.
+        let mut fake_bar = vec![0x22u8; LEN];
+        fake_bar[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        let mapped_shadow = crate::shadow::Shadow::unbacked_rebar(title_addr as u64, fake_bar.as_mut_ptr(), LEN as u64, 2);
+        let g3 = crate::rebar_arena::cpu_read_guards_hit();
+        let put_mapped = unsafe {
+            piece_at(
+                title_addr,
+                fake_bar.as_ptr(),
+                held.as_mut_ptr(),
+                &[(0, LEN)],
+                false,
+                &mut notes,
+                false,
+                std::sync::Arc::as_ptr(&mapped_shadow),
+            )
+        };
+        assert_eq!(put_mapped, 4);
+        assert_eq!(&title_buf[0..4], &0xCAFE_BABEu32.to_le_bytes());
+        assert_eq!(&held[0..4], &0xCAFE_BABEu32.to_le_bytes());
+        assert!(crate::rebar_arena::cpu_read_guards_hit() > g3);
     }
 }

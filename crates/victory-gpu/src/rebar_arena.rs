@@ -17,8 +17,9 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of_val;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -42,6 +43,50 @@ pub const MAX_REBAR_SLABS: usize = 8;
 /// Hard DXGI `LOCAL` VRAM occupancy ceiling (`86%`) so `pool.rs`'s `88/92`
 /// (`87%`) texture pool is never starved.
 pub const MAX_LOCAL_VRAM_PERCENT: u64 = 86;
+
+/// Free-space low-water mark (`64 MiB`) below which `POOL4_SLABS` triggers
+/// an asynchronous background pre-warm of the next `256 MiB` `GPU_UPLOAD` slab
+/// so allocating threads never hit a synchronous mid-frame `CreateHeap` stall.
+pub const REBAR_PREWARM_LOW_WATER_BYTES: u64 = 64 << 20;
+
+/// Default initial number of `256 MiB` slabs lazily pre-warmed in the background
+/// on first `VICTORY_REBAR_POOL4=1` use (`2 * 256 MiB = 512 MiB`).
+/// Override with `VICTORY_REBAR_POOL4_PREWARM=0..=4`.
+pub const DEFAULT_POOL4_PREWARM_SLABS: usize = 2;
+
+/// Summary telemetry logging interval (`30s`).
+const REBAR_SUMMARY_INTERVAL_MS: u64 = 30_000;
+
+/// Global counter of guarded CPU WC-BAR read attempts intercepted across
+/// `shadow.rs` and `land.rs` (must remain `0` in steady-state gameplay).
+static CPU_READ_GUARDS_HIT: AtomicU64 = AtomicU64::new(0);
+
+/// Records an intercepted CPU WC-BAR read attempt (guard hit in `shadow.rs`/`land.rs`).
+#[inline]
+pub fn note_cpu_read_guard_hit() {
+    CPU_READ_GUARDS_HIT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Total intercepted CPU WC-BAR read attempts since process start.
+#[inline]
+pub fn cpu_read_guards_hit() -> u64 {
+    CPU_READ_GUARDS_HIT.load(Ordering::Relaxed)
+}
+
+/// Configured initial Pool-4 pre-warm slab target (`VICTORY_REBAR_POOL4_PREWARM`,
+/// default [`DEFAULT_POOL4_PREWARM_SLABS`] = `2`, clamped to `0..=4`).
+#[inline]
+pub fn pool4_prewarm_target() -> usize {
+    static TARGET: OnceLock<usize> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("VICTORY_REBAR_POOL4_PREWARM")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_POOL4_PREWARM_SLABS)
+            .min(4)
+            .min(MAX_REBAR_SLABS)
+    })
+}
 
 /// Opt-in toggle for direct Slot-2 `XMemVirtualAlloc` -> `GPU_UPLOAD` mapping
 /// (`VICTORY_REBAR_SLOT2=1`, default `0`).
@@ -79,6 +124,121 @@ pub fn sfence() {
     #[cfg(not(target_arch = "x86_64"))]
     {
         std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+/// Streaming non-temporal read from write-combined (`GPU_UPLOAD` BAR) memory into
+/// regular write-back `dst` using `vmovntdqa` (`454 MB/s` vs `5.6 MB/s` scalar /
+/// `24.6 MB/s` `vmovdqu`).
+///
+/// Only intended for rare bounded edge/diagnostic spans when a WC BAR readback
+/// cannot be avoided entirely; normal `Op-2` / Slot-2 paths perform zero CPU reads.
+///
+/// # Safety
+/// `src` must be readable for `len` bytes, `dst` must be writable for `len` bytes,
+/// and the two ranges must not overlap.
+pub unsafe fn read_wc_nt(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked dynamically; caller upholds pointer validity.
+            unsafe { read_wc_nt_avx2(dst, src, len) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: SSE4.1 checked dynamically; caller upholds pointer validity.
+            unsafe { read_wc_nt_sse41(dst, src, len) };
+            return;
+        }
+    }
+    // SAFETY: caller upholds non-overlapping readable/writable spans.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn read_wc_nt_avx2(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    // Ensure prior WC writes are globally visible before streaming loads.
+    _mm_mfence();
+
+    // Align `src` to 32 bytes for `vmovntdqa`.
+    let misalign = (src as usize) & 31;
+    if misalign != 0 {
+        let head = (32 - misalign).min(len);
+        // SAFETY: `head <= len`, non-overlapping.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        src = unsafe { src.add(head) };
+        dst = unsafe { dst.add(head) };
+        len -= head;
+    }
+
+    while len >= 128 {
+        // SAFETY: `src` is 32-byte aligned and has >= 128 bytes remaining.
+        unsafe {
+            let v0 = _mm256_stream_load_si256(src.cast::<__m256i>());
+            let v1 = _mm256_stream_load_si256(src.add(32).cast::<__m256i>());
+            let v2 = _mm256_stream_load_si256(src.add(64).cast::<__m256i>());
+            let v3 = _mm256_stream_load_si256(src.add(96).cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
+            _mm256_storeu_si256(dst.add(64).cast::<__m256i>(), v2);
+            _mm256_storeu_si256(dst.add(96).cast::<__m256i>(), v3);
+            src = src.add(128);
+            dst = dst.add(128);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        // SAFETY: `src` is 32-byte aligned and has >= 32 bytes remaining.
+        unsafe {
+            let v = _mm256_stream_load_si256(src.cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len > 0 {
+        // SAFETY: remaining tail `< 32` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn read_wc_nt_sse41(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
+
+    _mm_mfence();
+    let misalign = (src as usize) & 15;
+    if misalign != 0 {
+        let head = (16 - misalign).min(len);
+        // SAFETY: `head <= len`, non-overlapping.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        src = unsafe { src.add(head) };
+        dst = unsafe { dst.add(head) };
+        len -= head;
+    }
+    while len >= 16 {
+        // SAFETY: `src` is 16-byte aligned and has >= 16 bytes remaining.
+        unsafe {
+            let v = _mm_stream_load_si128(src.cast::<__m128i>());
+            _mm_storeu_si128(dst.cast::<__m128i>(), v);
+            src = src.add(16);
+            dst = dst.add(16);
+        }
+        len -= 16;
+    }
+    if len > 0 {
+        // SAFETY: remaining tail `< 16` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
     }
 }
 
@@ -554,9 +714,12 @@ pub fn free_rebar_direct(ptr: *mut u8) -> bool {
         let next_gen = slot.generation.load(Ordering::Relaxed).wrapping_add(2);
         slot.generation.store(next_gen, Ordering::Release);
         REBAR_DIRECT_COUNT.fetch_sub(1, Ordering::Release);
-        table[slot_idx].take()
+        let backing = table[slot_idx].take();
+        (slot_idx, backing)
     };
-    if let Some(backing) = removed {
+    let (slot_idx, backing) = removed;
+    crate::shadow::invalidate_rebar_direct_slot(slot_idx);
+    if let Some(backing) = backing {
         DIRECT_BYTES.fetch_sub(backing.size, Ordering::Relaxed);
         tracing::info!(
             cpu_base = format_args!("{:#x}", backing.cpu_base),
@@ -694,13 +857,14 @@ pub fn write_slice(slice: &RebarSlice, src: &[u8]) -> usize {
 }
 
 struct RebarSlab {
-    _heap: ID3D12Heap,
+    _heap: Option<ID3D12Heap>,
     buffer: ID3D12Resource,
     cpu_base: *mut u8,
     gpu_base: u64,
     size: u64,
     free: FreeRanges,
     used_bytes: u64,
+    unmap_on_drop: bool,
 }
 
 // SAFETY: D3D12 heaps/buffers are free-threaded; slab free-list is serialized by `Mutex`.
@@ -710,20 +874,51 @@ unsafe impl Sync for RebarSlab {}
 
 impl Drop for RebarSlab {
     fn drop(&mut self) {
-        // SAFETY: paired with persistent `Map` at slab creation.
-        unsafe { self.buffer.Unmap(0, None) };
+        if self.unmap_on_drop {
+            // SAFETY: paired with persistent `Map` at slab creation.
+            unsafe { self.buffer.Unmap(0, None) };
+        }
     }
+}
+
+/// Snapshot of [`RebarSlabPool`] telemetry counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebarPoolStats {
+    pub slabs: usize,
+    pub max_slabs: usize,
+    pub used_bytes: u64,
+    pub allocated_bytes: u64,
+    pub allocs: u64,
+    pub frees: u64,
+    pub alloc_us_max: u64,
+    pub sync_grows: u64,
+    pub async_grows: u64,
+    pub cpu_read_guards_hit: u64,
 }
 
 /// Lazy `256 MiB` `D3D12_HEAP_TYPE_GPU_UPLOAD` slab pool with a `64 KiB`
 /// best-fit range free-list, hard-capped at `<= 8` slabs (`2048 MiB`) and
 /// DXGI `LOCAL <= 86%` VRAM headroom.
+///
+/// Lock invariant: `slabs` protects ONLY fast in-memory free-list operations
+/// and is NEVER held across `CreateHeap` / `CreatePlacedResource` / `Map`.
+/// Slab creation is serialized separately by `grow_lock` so concurrent
+/// `alloc` hits and `free` calls never block on WDDM heap creation.
 pub struct RebarSlabPool {
     slab_size: u64,
     max_slabs: usize,
     slabs: Mutex<Vec<RebarSlab>>,
+    grow_lock: Mutex<()>,
     allocated_bytes: AtomicU64,
     used_bytes: AtomicU64,
+    slab_count: AtomicUsize,
+    allocs: AtomicU64,
+    frees: AtomicU64,
+    alloc_us_max: AtomicU64,
+    sync_grows: AtomicU64,
+    async_grows: AtomicU64,
+    last_log_ms: AtomicU64,
+    prewarm_started: AtomicBool,
 }
 
 impl Default for RebarSlabPool {
@@ -739,8 +934,17 @@ impl RebarSlabPool {
             slab_size: REBAR_SLAB_BYTES,
             max_slabs: MAX_REBAR_SLABS,
             slabs: Mutex::new(Vec::new()),
+            grow_lock: Mutex::new(()),
             allocated_bytes: AtomicU64::new(0),
             used_bytes: AtomicU64::new(0),
+            slab_count: AtomicUsize::new(0),
+            allocs: AtomicU64::new(0),
+            frees: AtomicU64::new(0),
+            alloc_us_max: AtomicU64::new(0),
+            sync_grows: AtomicU64::new(0),
+            async_grows: AtomicU64::new(0),
+            last_log_ms: AtomicU64::new(0),
+            prewarm_started: AtomicBool::new(false),
         }
     }
 
@@ -762,19 +966,64 @@ impl RebarSlabPool {
             slab_size,
             max_slabs,
             slabs: Mutex::new(Vec::new()),
+            grow_lock: Mutex::new(()),
             allocated_bytes: AtomicU64::new(0),
             used_bytes: AtomicU64::new(0),
+            slab_count: AtomicUsize::new(0),
+            allocs: AtomicU64::new(0),
+            frees: AtomicU64::new(0),
+            alloc_us_max: AtomicU64::new(0),
+            sync_grows: AtomicU64::new(0),
+            async_grows: AtomicU64::new(0),
+            last_log_ms: AtomicU64::new(0),
+            prewarm_started: AtomicBool::new(false),
         })
     }
 
-    /// Allocates a `64 KiB`-aligned slice on an explicit D3D12 `device`, lazily
-    /// growing up to `max_slabs` while strictly respecting `local_mem` `<= 86%`.
-    pub fn alloc_on(
+    #[inline]
+    fn record_alloc_us(&self, started: Instant) {
+        let us = started.elapsed().as_micros() as u64;
+        self.alloc_us_max.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// Fast-path allocation from already-committed slabs under `self.slabs`.
+    fn try_alloc_existing(
         &self,
-        device: &ID3D12Device,
-        local_mem: Option<(u64, u64)>,
-        size: u64,
+        slabs: &mut [RebarSlab],
+        aligned: u64,
+        requested_size: u64,
     ) -> Option<RebarSlice> {
+        for (idx, slab) in slabs.iter_mut().enumerate() {
+            if let Some(offset) = slab.free.alloc_best_fit(aligned, REBAR_SLICE_ALIGN) {
+                slab.used_bytes += aligned;
+                self.used_bytes.fetch_add(aligned, Ordering::Relaxed);
+                self.allocs.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: `offset + aligned <= slab.size` inside persistent mapping.
+                let cpu_ptr = unsafe { slab.cpu_base.add(offset as usize) };
+                return Some(RebarSlice {
+                    slab_index: idx,
+                    offset,
+                    size: aligned,
+                    requested_size,
+                    cpu_ptr,
+                    gpu_va: slab.gpu_base + offset,
+                    buffer: slab.buffer.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Internal allocator that NEVER holds `self.slabs` across `build_slab`.
+    fn alloc_with_builder<F>(
+        &self,
+        size: u64,
+        local_mem: Option<(u64, u64)>,
+        build_slab: F,
+    ) -> Option<RebarSlice>
+    where
+        F: FnOnce(u64) -> Option<RebarSlab>,
+    {
         if size == 0 || size > self.slab_size || check_single_rebar_alloc_size(size).is_err() {
             return None;
         }
@@ -782,64 +1031,77 @@ impl RebarSlabPool {
         if aligned > self.slab_size {
             return None;
         }
+        let started = Instant::now();
 
-        let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Fast path: best-fit across already-allocated slabs (0 D3D12 calls).
-        for (idx, slab) in slabs.iter_mut().enumerate() {
-            if let Some(offset) = slab.free.alloc_best_fit(aligned, REBAR_SLICE_ALIGN) {
-                slab.used_bytes += aligned;
-                self.used_bytes.fetch_add(aligned, Ordering::Relaxed);
-                // SAFETY: `offset + aligned <= slab.size` inside persistent mapping.
-                let cpu_ptr = unsafe { slab.cpu_base.add(offset as usize) };
-                return Some(RebarSlice {
-                    slab_index: idx,
-                    offset,
-                    size: aligned,
-                    requested_size: size,
-                    cpu_ptr,
-                    gpu_va: slab.gpu_base + offset,
-                    buffer: slab.buffer.clone(),
-                });
+        // Step 1: fast path under brief `self.slabs` lock (0 D3D12 calls).
+        {
+            let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slice) = self.try_alloc_existing(&mut slabs, aligned, size) {
+                drop(slabs);
+                self.record_alloc_us(started);
+                return Some(slice);
+            }
+            if slabs.len() >= self.max_slabs {
+                return None;
             }
         }
 
-        // Grow lazily by one slab if within slab cap and DXGI LOCAL <= 86% ceiling.
-        if slabs.len() >= self.max_slabs {
-            return None;
-        }
+        // Check DXGI LOCAL <= 86% headroom before acquiring `grow_lock`.
         if let Some((budget, used)) = local_mem
             && !local_vram_fits(budget, used, self.slab_size)
         {
             return None;
         }
-        let (heap, buffer, cpu_base, gpu_base) =
-            create_rebar_heap_and_buffer(device, self.slab_size, "pool4-slab")?;
-        let mut free = FreeRanges::new(self.slab_size);
-        let offset = free.alloc_best_fit(aligned, REBAR_SLICE_ALIGN)?;
-        let slab_index = slabs.len();
-        let slice_buffer = buffer.clone();
-        // SAFETY: `offset + aligned <= self.slab_size` inside persistent mapping.
-        let cpu_ptr = unsafe { cpu_base.add(offset as usize) };
 
-        slabs.push(RebarSlab {
-            _heap: heap,
-            buffer,
-            cpu_base,
-            gpu_base,
-            size: self.slab_size,
-            free,
-            used_bytes: aligned,
-        });
-        self.allocated_bytes.fetch_add(self.slab_size, Ordering::Relaxed);
-        self.used_bytes.fetch_add(aligned, Ordering::Relaxed);
+        // Step 2: serialize slab creation on `grow_lock` while keeping `self.slabs`
+        // UNLOCKED during `CreateHeap` + `CreatePlacedResource` + `Map`, so other
+        // threads hitting existing slabs or calling `free()` never block.
+        let _grow = self.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Re-check fast path under `self.slabs`: a concurrent grower or background
+        // pre-warmer may have already pushed a slab or freed a slice while we waited.
+        {
+            let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slice) = self.try_alloc_existing(&mut slabs, aligned, size) {
+                drop(slabs);
+                self.record_alloc_us(started);
+                return Some(slice);
+            }
+            if slabs.len() >= self.max_slabs {
+                return None;
+            }
+        }
+
+        // `self.slabs` is NOT held here!
+        let mut fresh_slab = build_slab(self.slab_size)?;
+        let offset = fresh_slab.free.alloc_best_fit(aligned, REBAR_SLICE_ALIGN)?;
+        fresh_slab.used_bytes = aligned;
+        let slice_buffer = fresh_slab.buffer.clone();
+        // SAFETY: `offset + aligned <= self.slab_size` inside persistent mapping.
+        let cpu_ptr = unsafe { fresh_slab.cpu_base.add(offset as usize) };
+        let gpu_va = fresh_slab.gpu_base + offset;
+
+        let (slab_index, total_slabs) = {
+            let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = slabs.len();
+            slabs.push(fresh_slab);
+            let total = slabs.len();
+            self.slab_count.store(total, Ordering::Release);
+            self.allocated_bytes.fetch_add(self.slab_size, Ordering::Relaxed);
+            self.used_bytes.fetch_add(aligned, Ordering::Relaxed);
+            self.allocs.fetch_add(1, Ordering::Relaxed);
+            self.sync_grows.fetch_add(1, Ordering::Relaxed);
+            (idx, total)
+        };
+        self.record_alloc_us(started);
 
         tracing::info!(
             slab_index,
             slab_mb = self.slab_size >> 20,
-            total_slabs = slabs.len(),
+            total_slabs,
             max_slabs = self.max_slabs,
-            "rebar_arena: grew RebarSlabPool by 1 GPU_UPLOAD slab"
+            alloc_us = started.elapsed().as_micros() as u64,
+            "rebar_arena: grew RebarSlabPool by 1 GPU_UPLOAD slab (sync)"
         );
 
         Some(RebarSlice {
@@ -848,16 +1110,135 @@ impl RebarSlabPool {
             size: aligned,
             requested_size: size,
             cpu_ptr,
-            gpu_va: gpu_base + offset,
+            gpu_va,
             buffer: slice_buffer,
         })
     }
 
-    /// Allocates a slice on the global host D3D12 device.
+    /// Allocates a `64 KiB`-aligned slice on an explicit D3D12 `device`, lazily
+    /// growing up to `max_slabs` while strictly respecting `local_mem` `<= 86%`.
+    /// Never holds `self.slabs` across D3D12 `CreateHeap`/`Map`.
+    pub fn alloc_on(
+        &self,
+        device: &ID3D12Device,
+        local_mem: Option<(u64, u64)>,
+        size: u64,
+    ) -> Option<RebarSlice> {
+        self.alloc_with_builder(size, local_mem, |slab_bytes| {
+            let (heap, buffer, cpu_base, gpu_base) =
+                create_rebar_heap_and_buffer(device, slab_bytes, "pool4-slab")?;
+            Some(RebarSlab {
+                _heap: Some(heap),
+                buffer,
+                cpu_base,
+                gpu_base,
+                size: slab_bytes,
+                free: FreeRanges::new(slab_bytes),
+                used_bytes: 0,
+                unmap_on_drop: true,
+            })
+        })
+    }
+
+    /// Pre-warms slabs up to `target_slabs` on `device` while respecting `local_mem`
+    /// `<= 86%` and `max_slabs`, never holding `self.slabs` across `CreateHeap`/`Map`.
+    /// Returns the number of slabs newly created.
+    pub fn prewarm_on(
+        &self,
+        device: &ID3D12Device,
+        mut local_mem: Option<(u64, u64)>,
+        target_slabs: usize,
+    ) -> usize {
+        let target = target_slabs.min(self.max_slabs);
+        let mut added = 0usize;
+        while self.slab_count.load(Ordering::Acquire) < target {
+            if let Some((budget, used)) = local_mem
+                && !local_vram_fits(budget, used, self.slab_size)
+            {
+                break;
+            }
+            let _grow = self.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.slab_count.load(Ordering::Acquire) >= target {
+                break;
+            }
+            // `self.slabs` is NOT held during `create_rebar_heap_and_buffer`!
+            let started = Instant::now();
+            let Some((heap, buffer, cpu_base, gpu_base)) =
+                create_rebar_heap_and_buffer(device, self.slab_size, "pool4-prewarm")
+            else {
+                break;
+            };
+            let fresh = RebarSlab {
+                _heap: Some(heap),
+                buffer,
+                cpu_base,
+                gpu_base,
+                size: self.slab_size,
+                free: FreeRanges::new(self.slab_size),
+                used_bytes: 0,
+                unmap_on_drop: true,
+            };
+            let (slab_index, total_slabs) = {
+                let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+                let idx = slabs.len();
+                slabs.push(fresh);
+                let total = slabs.len();
+                self.slab_count.store(total, Ordering::Release);
+                self.allocated_bytes.fetch_add(self.slab_size, Ordering::Relaxed);
+                self.async_grows.fetch_add(1, Ordering::Relaxed);
+                (idx, total)
+            };
+            added += 1;
+            if let Some((_, ref mut used)) = local_mem {
+                *used = used.saturating_add(self.slab_size);
+            }
+            tracing::info!(
+                slab_index,
+                slab_mb = self.slab_size >> 20,
+                total_slabs,
+                max_slabs = self.max_slabs,
+                create_us = started.elapsed().as_micros() as u64,
+                "rebar_arena: pre-warmed 1 GPU_UPLOAD slab"
+            );
+        }
+        added
+    }
+
+    /// Allocates a slice on the global host D3D12 device, triggering asynchronous
+    /// background pre-warming on first init and whenever committed free space drops
+    /// below [`REBAR_PREWARM_LOW_WATER_BYTES`] (`64 MiB`).
     pub fn alloc(&self, size: u64) -> Option<RebarSlice> {
         let host = crate::host::host()?;
         let local_mem = host.video_memory().map(|[budget, used, ..]| (budget, used));
-        self.alloc_on(&host.device, local_mem, size)
+        let slice = self.alloc_on(&host.device, local_mem, size);
+        if slice.is_some() {
+            self.maybe_request_bg_prewarm();
+            self.maybe_log_summary();
+        }
+        slice
+    }
+
+    /// Triggers background pre-warming of initial slabs on first Pool-4 use and
+    /// of the next slab whenever free bytes across committed slabs drop below `64 MiB`.
+    fn maybe_request_bg_prewarm(&self) {
+        let slabs = self.slab_count.load(Ordering::Acquire);
+        if slabs >= self.max_slabs {
+            return;
+        }
+        let mut want = 0usize;
+        if !self.prewarm_started.swap(true, Ordering::AcqRel) {
+            want = pool4_prewarm_target();
+        }
+        let committed = self.allocated_bytes.load(Ordering::Relaxed);
+        let used = self.used_bytes.load(Ordering::Relaxed);
+        let free = committed.saturating_sub(used);
+        if free < REBAR_PREWARM_LOW_WATER_BYTES {
+            want = want.max(slabs.saturating_add(1));
+        }
+        let want = want.min(self.max_slabs);
+        if want > slabs {
+            request_pool4_bg_prewarm(want);
+        }
     }
 
     /// Returns `slice` to its slab's `64 KiB` coalescing free-list.
@@ -869,6 +1250,7 @@ impl RebarSlabPool {
             slab.free.free(slice.offset, slice.size);
             slab.used_bytes = slab.used_bytes.saturating_sub(slice.size);
             self.used_bytes.fetch_sub(slice.size, Ordering::Relaxed);
+            self.frees.fetch_add(1, Ordering::Relaxed);
         }
         drop(slabs);
         drop(slice);
@@ -880,9 +1262,10 @@ impl RebarSlabPool {
         write_slice(slice, src)
     }
 
-    /// Number of lazily created `GPU_UPLOAD` slabs currently alive.
+    /// Number of `GPU_UPLOAD` slabs currently alive.
+    #[inline]
     pub fn slab_count(&self) -> usize {
-        self.slabs.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.slab_count.load(Ordering::Acquire)
     }
 
     /// Total committed `GPU_UPLOAD` slab bytes alive.
@@ -895,6 +1278,114 @@ impl RebarSlabPool {
     #[inline]
     pub fn used_bytes(&self) -> u64 {
         self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    /// True when checked-out Pool-4 bytes reach `>= 85%` of the pool's maximum capacity.
+    #[inline]
+    pub fn is_pressured(&self) -> bool {
+        let cap = self.slab_size.saturating_mul(self.max_slabs as u64);
+        cap > 0 && self.used_bytes.load(Ordering::Relaxed) >= (cap / 100) * 85
+    }
+
+    /// Returns a point-in-time snapshot of pool telemetry counters.
+    pub fn stats(&self) -> RebarPoolStats {
+        RebarPoolStats {
+            slabs: self.slab_count(),
+            max_slabs: self.max_slabs,
+            used_bytes: self.used_bytes(),
+            allocated_bytes: self.allocated_bytes(),
+            allocs: self.allocs.load(Ordering::Relaxed),
+            frees: self.frees.load(Ordering::Relaxed),
+            alloc_us_max: self.alloc_us_max.load(Ordering::Relaxed),
+            sync_grows: self.sync_grows.load(Ordering::Relaxed),
+            async_grows: self.async_grows.load(Ordering::Relaxed),
+            cpu_read_guards_hit: cpu_read_guards_hit(),
+        }
+    }
+
+    /// Logs a concise `rebar_arena` summary at most once every 30s when active.
+    pub fn maybe_log_summary(&self) {
+        if self.slab_count() == 0 && cpu_read_guards_hit() == 0 {
+            return;
+        }
+        let now = crate::host::coarse_ms();
+        let prev = self.last_log_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < REBAR_SUMMARY_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_log_ms
+            .compare_exchange(prev, now.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let st = self.stats();
+        let alloc_us_max = self.alloc_us_max.swap(0, Ordering::Relaxed);
+        tracing::info!(
+            slabs = format_args!("{}/{}", st.slabs, st.max_slabs),
+            used_mb = st.used_bytes >> 20,
+            committed_mb = st.allocated_bytes >> 20,
+            allocs = st.allocs,
+            frees = st.frees,
+            alloc_us_max,
+            sync_grows = st.sync_grows,
+            async_grows = st.async_grows,
+            cpu_read_guards_hit = st.cpu_read_guards_hit,
+            "rebar_arena: summary"
+        );
+    }
+}
+
+/// Persistent single background pre-warmer for [`POOL4_SLABS`] so slab growth
+/// (`CreateHeap(256 MiB)`) executes off hot `victory-list-*` / `victory-submit` threads.
+struct Pool4Prewarmer {
+    target: Mutex<usize>,
+    wake: Condvar,
+}
+
+static POOL4_PREWARMER: OnceLock<&'static Pool4Prewarmer> = OnceLock::new();
+
+fn request_pool4_bg_prewarm(target_slabs: usize) {
+    let pw = *POOL4_PREWARMER.get_or_init(|| {
+        let state: &'static Pool4Prewarmer = Box::leak(Box::new(Pool4Prewarmer {
+            target: Mutex::new(0),
+            wake: Condvar::new(),
+        }));
+        let _ = std::thread::Builder::new()
+            .name("victory-rebar-prewarm".into())
+            .spawn(move || {
+                loop {
+                    let want = {
+                        let mut guard = state.target.lock().unwrap_or_else(|e| e.into_inner());
+                        while *guard <= POOL4_SLABS.slab_count() {
+                            guard = state.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *guard
+                    };
+                    let Some(host) = crate::host::host() else {
+                        // Reset target until host device exists.
+                        let mut guard = state.target.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = POOL4_SLABS.slab_count();
+                        continue;
+                    };
+                    let local_mem = host.video_memory().map(|[budget, used, ..]| (budget, used));
+                    let added = POOL4_SLABS.prewarm_on(&host.device, local_mem, want);
+                    if added == 0 {
+                        // VRAM ceiling or adapter limit reached: back off until next wake.
+                        let mut guard = state.target.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard == want {
+                            *guard = POOL4_SLABS.slab_count();
+                        }
+                    }
+                }
+            });
+        state
+    });
+    let mut guard = pw.target.lock().unwrap_or_else(|e| e.into_inner());
+    if target_slabs > *guard {
+        *guard = target_slabs;
+        pw.wake.notify_one();
     }
 }
 
@@ -923,6 +1414,63 @@ pub fn pool4_used_bytes() -> u64 {
     POOL4_SLABS.used_bytes()
 }
 
+/// True when Pool-4 ReBAR checked-out bytes reach `>= 85%` of the pool's hard cap.
+#[inline]
+pub fn pool4_is_pressured() -> bool {
+    POOL4_SLABS.is_pressured()
+}
+
+/// Logs the 30-second `rebar_arena` summary if due.
+#[inline]
+pub fn log_pool4_summary_if_due() {
+    POOL4_SLABS.maybe_log_summary();
+}
+
+/// Point-in-time telemetry snapshot for the global Pool-4 `RebarSlabPool`.
+#[inline]
+pub fn pool4_stats() -> RebarPoolStats {
+    POOL4_SLABS.stats()
+}
+
+#[cfg(test)]
+static DIRECT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Test helper: publishes a synthetic Slot-2 direct ReBAR region into
+/// `REBAR_DIRECT_REGIONS[slot_idx]` under `DIRECT_TEST_LOCK`, runs `f`, and
+/// clears the slot cleanly (even on unwind via drop guard).
+#[cfg(test)]
+pub(crate) fn test_with_synthetic_direct_region<R>(
+    cpu_base: u64,
+    size: u64,
+    gpu_base: u64,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(usize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let s = &REBAR_DIRECT_REGIONS[self.0];
+            s.cpu_base.store(0, Ordering::Release);
+            s.generation.fetch_add(2, Ordering::Release);
+            REBAR_DIRECT_COUNT.fetch_sub(1, Ordering::Release);
+        }
+    }
+    let _lock = DIRECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = REBAR_DIRECT_REGIONS
+        .iter()
+        .position(|s| s.cpu_base.load(Ordering::Acquire) == 0)
+        .expect("free direct slot for test");
+    let s = &REBAR_DIRECT_REGIONS[idx];
+    let g = (s.generation.load(Ordering::Relaxed) + 2) & !1;
+    s.cpu_end.store(cpu_base + size, Ordering::Relaxed);
+    s.gpu_base.store(gpu_base, Ordering::Relaxed);
+    s.size.store(size, Ordering::Relaxed);
+    s.generation.store(g, Ordering::Release);
+    s.cpu_base.store(cpu_base, Ordering::Release);
+    REBAR_DIRECT_COUNT.fetch_add(1, Ordering::Release);
+    let _cleanup = Guard(idx);
+    f()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,9 +1482,6 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
-
-    /// Serializes tests that touch the process-global `REBAR_DIRECT_REGIONS` table.
-    static DIRECT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Compute shader that reads `num_dwords` u32s from `ByteAddressBuffer t0`
     /// and verifies `got == seed ^ (idx * 0x85EBCA6Bu)`, accumulating mismatch
@@ -1466,5 +2011,106 @@ mod tests {
         assert!(free_rebar_direct(direct_ptr));
         assert!(!free_rebar_direct(direct_ptr));
         assert_eq!(lookup_rebar_va(direct_va), None);
+    }
+
+    #[test]
+    fn read_wc_nt_matches_exact_bytes_across_alignments_and_sizes() {
+        let mut src = vec![0u8; 4096];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 37) ^ (i >> 3) ^ 0xA5) as u8;
+        }
+        for &offset in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33] {
+            for &len in &[0usize, 1, 7, 16, 31, 32, 63, 127, 128, 255, 513, 2048] {
+                let mut dst = vec![0xCCu8; len];
+                // SAFETY: non-overlapping slices within bounds.
+                unsafe {
+                    read_wc_nt(dst.as_mut_ptr(), src.as_ptr().add(offset), len);
+                }
+                assert_eq!(
+                    &dst[..],
+                    &src[offset..offset + len],
+                    "read_wc_nt mismatch at offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slab_pool_never_holds_slabs_lock_across_heap_creation_and_reuses_cleanly() {
+        let _guard = DIRECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = LiveGpu::open_hardware() else {
+            eprintln!("[skip] no hardware D3D12 adapter present");
+            return;
+        };
+        if !gpu_upload_heap_supported(&gpu.device) {
+            eprintln!("[skip] adapter {} does not report GPUUploadHeapSupported", gpu.name);
+            return;
+        }
+        let (budget, used) = gpu.local_mem();
+        let pool = RebarSlabPool::with_geometry(16 << 20, 4).expect("valid 16 MiB x 4 pool");
+
+        // 1. Pre-warm 1 slab cleanly; verify `async_grows == 1`, `sync_grows == 0`.
+        let added = pool.prewarm_on(&gpu.device, Some((budget, used)), 1);
+        assert_eq!(added, 1);
+        assert_eq!(pool.slab_count(), 1);
+        assert_eq!(pool.stats().async_grows, 1);
+        assert_eq!(pool.stats().sync_grows, 0);
+
+        // 2. Allocate 16 MiB out of pre-warmed slab 0 -> zero sync grows!
+        let s0 = pool
+            .alloc_on(&gpu.device, Some((budget, used)), 16 << 20)
+            .expect("fill prewarmed slab 0");
+        assert_eq!(s0.slab_index, 0);
+        assert_eq!(pool.stats().sync_grows, 0);
+        assert_eq!(pool.stats().allocs, 1);
+
+        // 3. Force a slab growth via `alloc_with_builder` and PROVE `pool.slabs`
+        //    is UNLOCKED during heap creation (concurrent `alloc` / `free` cannot block).
+        let saw_unlocked = AtomicBool::new(false);
+        let s1 = pool
+            .alloc_with_builder(4 << 20, Some((budget, used)), |slab_bytes| {
+                // If `pool.slabs` were held here, `try_lock()` would fail (`WouldBlock`)!
+                let guard = pool.slabs.try_lock();
+                assert!(
+                    guard.is_ok(),
+                    "RebarSlabPool MUST NOT hold `slabs` mutex across CreateHeap/Map!"
+                );
+                saw_unlocked.store(true, Ordering::Release);
+                drop(guard);
+                let (heap, buffer, cpu_base, gpu_base) =
+                    create_rebar_heap_and_buffer(&gpu.device, slab_bytes, "test-lock-free")?;
+                Some(RebarSlab {
+                    _heap: Some(heap),
+                    buffer,
+                    cpu_base,
+                    gpu_base,
+                    size: slab_bytes,
+                    free: FreeRanges::new(slab_bytes),
+                    used_bytes: 0,
+                    unmap_on_drop: true,
+                })
+            })
+            .expect("grow slab 1 via builder");
+        assert!(saw_unlocked.load(Ordering::Acquire));
+        assert_eq!(s1.slab_index, 1);
+        assert_eq!(pool.slab_count(), 2);
+        assert_eq!(pool.stats().sync_grows, 1);
+
+        // 4. Free `s0` and `s1` and verify clean reuse without growing slab 2.
+        pool.free(s0);
+        pool.free(s1);
+        assert_eq!(pool.used_bytes(), 0);
+        assert_eq!(pool.stats().frees, 2);
+
+        let s2 = pool
+            .alloc_on(&gpu.device, Some((budget, used)), 8 << 20)
+            .expect("reuse freed slab 0");
+        assert_eq!(s2.slab_index, 0);
+        assert_eq!(s2.offset, 0);
+        assert_eq!(pool.slab_count(), 2, "reuse must not grow a third slab");
+        pool.free(s2);
+        assert_eq!(pool.used_bytes(), 0);
+        assert_eq!(pool.stats().allocs, 3);
+        assert_eq!(pool.stats().frees, 3);
     }
 }

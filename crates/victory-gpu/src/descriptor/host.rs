@@ -443,11 +443,7 @@ pub(crate) struct HostHeap {
     amd_direct: Option<AmdDirectHeap>,
     /// Opt-in GPU descriptor relocation engine (`VICTORY_GPU_DESC_RELOC=1 &&
     /// amd_direct.is_some() && !debug_layer_active`); `None` by default (0 overhead).
-    gpu_reloc: Option<crate::gpu_desc_reloc::d3d12::GpuRelocEngine>,
-    /// Per-heap telemetry: total descriptor slots relocated via [`Self::gpu_reloc_dispatch_prelude`].
-    gpu_reloc_slots: std::sync::atomic::AtomicU64,
-    /// Per-heap telemetry: total prelude compute dispatches recorded on this heap.
-    gpu_reloc_dispatches: std::sync::atomic::AtomicU64,
+    gpu_reloc: Option<std::sync::Arc<GpuRelocHeapEntry>>,
     /// Per-slot dirty bitset for the main half's secondary descriptor array
     /// (`amd.sec_base`): 0 means `sec_base[slot]` is known-zero from startup,
     /// eliminating ~99.9% of GPU-BAR `sec_base` writes.
@@ -587,11 +583,22 @@ pub(crate) struct HostHeap {
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Periodic GPU descriptor relocator telemetry (`VICTORY_GPU_DESC_RELOC=1`):
-/// total descriptor slots relocated and compute prelude dispatches across all `HostHeap`s.
+/// total descriptor slots relocated, compute prelude dispatches, lazy GPU page-table
+/// region mappings, and CPU fallback descriptors across all `HostHeap`s.
 pub(crate) static GPU_RELOC_SLOTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub(crate) static GPU_RELOC_DISPATCHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+pub(crate) static GPU_RELOC_PT_MAPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static GPU_RELOC_CPU_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Records one CPU fallback descriptor while `VICTORY_GPU_DESC_RELOC=1` is active.
+#[inline(always)]
+pub(crate) fn note_gpu_reloc_cpu_fallback() {
+    GPU_RELOC_CPU_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Takes and resets periodic `(gpu_reloc_slots, gpu_reloc_dispatches)` telemetry counters.
 #[allow(dead_code)]
@@ -611,6 +618,336 @@ pub(crate) fn gpu_reloc_stats_snapshot() -> (u64, u64) {
         GPU_RELOC_SLOTS.load(Relaxed),
         GPU_RELOC_DISPATCHES.load(Relaxed),
     )
+}
+
+/// Emits a per-30s telemetry summary line when `VICTORY_GPU_DESC_RELOC=1`.
+/// Zero overhead when `VICTORY_GPU_DESC_RELOC=0` (single `OnceLock<bool>` check).
+pub(crate) fn gpu_reloc_periodic_log(frames: f64) {
+    if !crate::gpu_desc_reloc::enabled() {
+        return;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static ACC_FRAMES: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let f_add = frames.round().max(1.0) as u64;
+    let total_frames = ACC_FRAMES.fetch_add(f_add, Relaxed) + f_add;
+    let prev = LAST_MS.load(Relaxed);
+    if prev == 0 {
+        let _ = LAST_MS.compare_exchange(0, now.max(1), Relaxed, Relaxed);
+        return;
+    }
+    if now.saturating_sub(prev) < 30_000 {
+        return;
+    }
+    if LAST_MS
+        .compare_exchange(prev, now, Relaxed, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let win_frames = ACC_FRAMES.swap(0, Relaxed).max(total_frames).max(1) as f64;
+    let slots = GPU_RELOC_SLOTS.swap(0, Relaxed);
+    let dispatches = GPU_RELOC_DISPATCHES.swap(0, Relaxed);
+    let pt_maps = GPU_RELOC_PT_MAPS.swap(0, Relaxed);
+    let cpu_fallbacks = GPU_RELOC_CPU_FALLBACKS.swap(0, Relaxed);
+    tracing::info!(
+        gpu_reloc_slots = slots,
+        gpu_reloc_dispatches = dispatches,
+        gpu_reloc_pt_maps = pt_maps,
+        gpu_reloc_cpu_fallbacks = cpu_fallbacks,
+        "gpu descriptor relocator 30s (VICTORY_GPU_DESC_RELOC=1): gpu_reloc_slots={slots} ({:.1}/f), gpu_reloc_dispatches={dispatches} ({:.1}/f), gpu_reloc_pt_maps={pt_maps}, gpu_reloc_cpu_fallbacks={cpu_fallbacks} ({:.1}/f)",
+        slots as f64 / win_frames,
+        dispatches as f64 / win_frames,
+        cpu_fallbacks as f64 / win_frames,
+    );
+}
+
+struct TrackedRelocShadow {
+    id: u64,
+    weak: std::sync::Weak<crate::shadow::Shadow>,
+    start: u64,
+    pc_gpu: u64,
+    len: u64,
+    flags: u32,
+}
+
+/// Shared per-`HostHeap` GPU descriptor relocation state registered weakly in
+/// `LIVE_GPU_RELOC_HEAPS` so `host.rs` flight preludes can dispatch, commit, and
+/// fence-reclaim active heaps with zero overhead when `VICTORY_GPU_DESC_RELOC=0`.
+struct GpuRelocHeapEntry {
+    engine: crate::gpu_desc_reloc::d3d12::GpuRelocEngine,
+    heap_gpu: u64,
+    raw: u32,
+    _heap: ID3D12DescriptorHeap,
+    pt_shadow_gen: std::sync::atomic::AtomicU64,
+    pt_epoch: std::sync::atomic::AtomicU64,
+    /// Shared 256-slot direct-mapped atomic cache storing `((pt_epoch & 0xFFFF) << 48) | (shadow_id & 0xFFFF_FFFF_FFFF)`.
+    mapped_ids: Box<[std::sync::atomic::AtomicU64]>,
+    tracked: Mutex<Vec<TrackedRelocShadow>>,
+    reloc_slots: std::sync::atomic::AtomicU64,
+    reloc_dispatches: std::sync::atomic::AtomicU64,
+}
+
+// SAFETY: `GpuRelocEngine` and `ID3D12DescriptorHeap` are free-threaded; mutable fields
+// are protected by atomics or `tracked` mutex.
+unsafe impl Send for GpuRelocHeapEntry {}
+unsafe impl Sync for GpuRelocHeapEntry {}
+
+impl GpuRelocHeapEntry {
+    const MAPPED_CACHE_LEN: usize = 256;
+
+    #[inline(always)]
+    fn pack_mapped(epoch: u64, shadow_id: u64) -> u64 {
+        ((epoch & 0xFFFF) << 48) | (shadow_id & 0x0000_FFFF_FFFF_FFFF)
+    }
+
+    fn new(
+        engine: crate::gpu_desc_reloc::d3d12::GpuRelocEngine,
+        heap_gpu: u64,
+        raw: u32,
+        heap: ID3D12DescriptorHeap,
+    ) -> Self {
+        let mapped_ids = (0..Self::MAPPED_CACHE_LEN)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            engine,
+            heap_gpu,
+            raw,
+            _heap: heap,
+            pt_shadow_gen: std::sync::atomic::AtomicU64::new(crate::shadow::buffers_removed()),
+            pt_epoch: std::sync::atomic::AtomicU64::new(1),
+            mapped_ids,
+            tracked: Mutex::new(Vec::with_capacity(64)),
+            reloc_slots: std::sync::atomic::AtomicU64::new(0),
+            reloc_dispatches: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Lazily mirrors `shadow`'s verified `(xbox_va, pc_gpuva, len)` region into
+    /// `GpuPageTable` using a 2-level lock-free cache (TLS -> shared atomic -> mutex).
+    fn ensure_shadow_mapped(
+        &self,
+        heap_id: u64,
+        tls: &mut GpuRelocTlsCache,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    ) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let sid = shadow.id();
+        let epoch = self.pt_epoch.load(Relaxed);
+        if tls.heap_id == heap_id && tls.pt_epoch == epoch {
+            let slot = (sid as usize) & (GpuRelocTlsCache::LEN - 1);
+            if tls.mapped_ids[slot] == sid {
+                return true;
+            }
+        }
+        let (start, len) = shadow.span();
+        if len == 0
+            || (start & (crate::gpu_desc_reloc::PAGE_SIZE - 1)) != 0
+            || start
+                .checked_add(len)
+                .is_none_or(|e| e > crate::gpu_desc_reloc::PAGE_TABLE_VA_LIMIT)
+        {
+            return false;
+        }
+        let pc_gpu = shadow.gpu(start);
+        if (pc_gpu >> 48) != 0 || pc_gpu.checked_add(len).is_none_or(|e| (e >> 48) != 0) {
+            return false;
+        }
+        let packed = Self::pack_mapped(epoch, sid);
+        let shared_idx = (sid as usize) & (Self::MAPPED_CACHE_LEN - 1);
+        if self.mapped_ids[shared_idx].load(Acquire) == packed {
+            tls.remember(heap_id, epoch, sid);
+            return true;
+        }
+        let flags = if shadow.in_place() {
+            crate::gpu_desc_reloc::PT_FLAG_IN_PLACE
+        } else {
+            0
+        };
+        let mut tracked = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_epoch = self.pt_epoch.load(Acquire);
+        let already = tracked.iter().any(|t| t.id == sid);
+        if !already {
+            if !self.engine.map_region(start, pc_gpu, len, flags) {
+                return false;
+            }
+            GPU_RELOC_PT_MAPS.fetch_add(1, Relaxed);
+            tracked.push(TrackedRelocShadow {
+                id: sid,
+                weak: std::sync::Arc::downgrade(shadow),
+                start,
+                pc_gpu,
+                len,
+                flags,
+            });
+        }
+        let cur_packed = Self::pack_mapped(cur_epoch, sid);
+        self.mapped_ids[shared_idx].store(cur_packed, Release);
+        tls.remember(heap_id, cur_epoch, sid);
+        true
+    }
+
+    /// Prunes dropped `Weak<Shadow>` regions from `GpuPageTable` whenever
+    /// `shadow::buffers_removed()` advances. Because every in-flight `HostList` pins
+    /// its referenced `Arc<Shadow>`, only genuinely dead shadows (`strong_count() == 0`)
+    /// are ever unmapped, eliminating mid-flight page-table races without touching `shadow.rs`.
+    fn prune_dead_shadows(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let cur_sg = crate::shadow::buffers_removed();
+        if cur_sg == self.pt_shadow_gen.load(Relaxed) {
+            return;
+        }
+        let mut tracked = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+        self.pt_shadow_gen.store(cur_sg, Release);
+        let mut dead: Vec<(u64, u64)> = Vec::new();
+        tracked.retain(|t| {
+            if t.weak.strong_count() == 0 {
+                dead.push((t.start, t.len));
+                false
+            } else {
+                true
+            }
+        });
+        if dead.is_empty() {
+            return;
+        }
+        self.engine.with_page_table(|pt| {
+            for &(start, len) in &dead {
+                pt.unmap_region(start, len);
+            }
+            for live in tracked.iter() {
+                let l_end = live.start.saturating_add(live.len);
+                let overlaps = dead.iter().any(|&(d_start, d_len)| {
+                    let d_end = d_start.saturating_add(d_len);
+                    live.start < d_end && d_start < l_end
+                });
+                if overlaps {
+                    let _ = pt.map_region(live.start, live.pc_gpu, live.len, live.flags);
+                }
+            }
+        });
+        // Bump `pt_epoch` (skip 0 so default 0 slots never collide).
+        let mut next = self.pt_epoch.load(Acquire).wrapping_add(1);
+        if (next & 0xFFFF) == 0 {
+            next = next.wrapping_add(1);
+        }
+        self.pt_epoch.store(next, Release);
+    }
+
+    fn dispatch_prelude(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        emit_twins: bool,
+        native_cbv_256: bool,
+    ) -> u32 {
+        let effective_twins = emit_twins && self.raw != 0;
+        let relocated = self.engine.record_prelude(
+            list,
+            self.heap_gpu,
+            self.raw,
+            effective_twins,
+            native_cbv_256,
+        );
+        if relocated > 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.reloc_slots.fetch_add(u64::from(relocated), Relaxed);
+            self.reloc_dispatches.fetch_add(1, Relaxed);
+            GPU_RELOC_SLOTS.fetch_add(u64::from(relocated), Relaxed);
+            GPU_RELOC_DISPATCHES.fetch_add(1, Relaxed);
+        }
+        relocated
+    }
+}
+
+/// Global registry of active `GpuReloc`-enabled shader-visible `HostHeap`s.
+/// Never touched when `VICTORY_GPU_DESC_RELOC=0` (zero overhead).
+static LIVE_GPU_RELOC_HEAPS: Mutex<Vec<std::sync::Weak<GpuRelocHeapEntry>>> =
+    Mutex::new(Vec::new());
+
+fn live_gpu_reloc_heaps() -> Vec<std::sync::Arc<GpuRelocHeapEntry>> {
+    let mut heaps = LIVE_GPU_RELOC_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(heaps.len());
+    heaps.retain(|w| {
+        if let Some(arc) = w.upgrade() {
+            out.push(arc);
+            true
+        } else {
+            false
+        }
+    });
+    out
+}
+
+/// Fast check for `host.rs`: true iff `VICTORY_GPU_DESC_RELOC=1` and at least one
+/// active shader-visible `HostHeap` has queued descriptors waiting for prelude dispatch.
+pub(crate) fn has_pending_gpu_reloc() -> bool {
+    if !crate::gpu_desc_reloc::enabled() {
+        return false;
+    }
+    let heaps = live_gpu_reloc_heaps();
+    heaps.iter().any(|h| h.engine.pending_count() > 0)
+}
+
+/// Records `CS_RelocateDescriptors` prelude dispatches onto `list` for every active
+/// shader-visible `HostHeap` with pending descriptors, proactively reclaiming completed
+/// fences and pruning dead shadows first. Returns total relocated descriptor slots.
+pub(crate) fn dispatch_pending_gpu_reloc(
+    list: &ID3D12GraphicsCommandList,
+    completed_fence: u64,
+) -> u32 {
+    if !crate::gpu_desc_reloc::enabled() {
+        return 0;
+    }
+    let heaps = live_gpu_reloc_heaps();
+    if heaps.is_empty() {
+        return 0;
+    }
+    let native_cbv_256 = !crate::port_cbv::on() && crate::port_cbv::native_256_on();
+    let emit_twins = true;
+    let mut total = 0u32;
+    for entry in heaps {
+        if completed_fence != u64::MAX {
+            entry.engine.reclaim(completed_fence);
+        }
+        entry.prune_dead_shadows();
+        if entry.engine.pending_count() > 0 {
+            total += entry.dispatch_prelude(list, emit_twins, native_cbv_256);
+        }
+    }
+    total
+}
+
+/// Tags all uncommitted GPU reloc ring slices across live heaps with submission `fence`.
+pub(crate) fn commit_gpu_reloc_flight(fence: u64) {
+    if !crate::gpu_desc_reloc::enabled() {
+        return;
+    }
+    for entry in live_gpu_reloc_heaps() {
+        entry.engine.commit_flight(fence);
+    }
+}
+
+/// Reclaims completed GPU reloc ring slices (`<= completed_fence`) across live heaps.
+pub(crate) fn reclaim_gpu_reloc(completed_fence: u64) {
+    if !crate::gpu_desc_reloc::enabled() {
+        return;
+    }
+    for entry in live_gpu_reloc_heaps() {
+        entry.engine.reclaim(completed_fence);
+    }
+}
+
+/// Commits and immediately reclaims GPU reloc ring slices up to `fence` after sync wait.
+pub(crate) fn reclaim_gpu_reloc_sync(fence: u64) {
+    if !crate::gpu_desc_reloc::enabled() {
+        return;
+    }
+    for entry in live_gpu_reloc_heaps() {
+        entry.engine.reclaim_sync(fence);
+    }
 }
 
 /// True when the D3D12 Debug Layer (`d3d12SDKLayers.dll`) is active on `device`.
@@ -2818,7 +3155,17 @@ impl HostHeap {
                         raw_base = raw,
                         "GPU descriptor relocator (VICTORY_GPU_DESC_RELOC=1): active on HostHeap"
                     );
-                    Some(engine)
+                    let entry = std::sync::Arc::new(GpuRelocHeapEntry::new(
+                        engine,
+                        gpu,
+                        raw,
+                        heap.clone(),
+                    ));
+                    LIVE_GPU_RELOC_HEAPS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(std::sync::Arc::downgrade(&entry));
+                    Some(entry)
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -2880,8 +3227,6 @@ impl HostHeap {
             sampler,
             amd_direct,
             gpu_reloc,
-            gpu_reloc_slots: std::sync::atomic::AtomicU64::new(0),
-            gpu_reloc_dispatches: std::sync::atomic::AtomicU64::new(0),
             sec_dirty,
             raw,
             twin_count,
@@ -5117,9 +5462,14 @@ impl HostHeap {
         if !crate::gpu_desc_reloc::enabled() {
             return false;
         }
-        self.gpu_reloc
+        let ok = self
+            .gpu_reloc
             .as_ref()
-            .is_some_and(|e| e.map_region(xbox_va, pc_gpuva, size_bytes, flags))
+            .is_some_and(|e| e.engine.map_region(xbox_va, pc_gpuva, size_bytes, flags));
+        if ok {
+            GPU_RELOC_PT_MAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        ok
     }
 
     /// Unmaps an Xbox VA range from this heap's GPU page table.
@@ -5129,8 +5479,8 @@ impl HostHeap {
         if !crate::gpu_desc_reloc::enabled() {
             return;
         }
-        if let Some(ref engine) = self.gpu_reloc {
-            engine.unmap_region(xbox_va, size_bytes);
+        if let Some(ref entry) = self.gpu_reloc {
+            entry.engine.unmap_region(xbox_va, size_bytes);
         }
     }
 
@@ -5139,20 +5489,20 @@ impl HostHeap {
     ///
     /// Returns `false` with zero overhead when `VICTORY_GPU_DESC_RELOC=0` (single
     /// `OnceLock<bool>` check), when `amd_direct` / non-debug-layer gating is inactive,
-    /// when `dst_slot` is out of bounds, or when the frame's 65,536-slot ring is full.
+    /// when `dst_slot` is out of bounds, or when the fence-gated ring is full.
     #[inline]
     #[allow(dead_code)]
     pub fn gpu_reloc_enqueue(&self, dst_slot: u32, slot: crate::gpu_desc_reloc::XboxDescSlot) -> bool {
         if !crate::gpu_desc_reloc::enabled() {
             return false;
         }
-        let Some(ref engine) = self.gpu_reloc else {
+        let Some(ref entry) = self.gpu_reloc else {
             return false;
         };
         if dst_slot >= self.count.saturating_add(self.dynamic) {
             return false;
         }
-        engine.enqueue(slot.with_dst_slot(dst_slot)).is_some()
+        entry.engine.enqueue(slot.with_dst_slot(dst_slot)).is_some()
     }
 
     /// Records the pre-draw GPU descriptor relocation compute prelude directly onto this
@@ -5171,20 +5521,10 @@ impl HostHeap {
         if !crate::gpu_desc_reloc::enabled() {
             return 0;
         }
-        let Some(ref engine) = self.gpu_reloc else {
+        let Some(ref entry) = self.gpu_reloc else {
             return 0;
         };
-        let effective_twins = emit_twins && self.raw != 0;
-        let relocated =
-            engine.record_prelude(list, self.gpu, self.raw, effective_twins, native_cbv_256);
-        if relocated > 0 {
-            use std::sync::atomic::Ordering::Relaxed;
-            self.gpu_reloc_slots.fetch_add(u64::from(relocated), Relaxed);
-            self.gpu_reloc_dispatches.fetch_add(1, Relaxed);
-            GPU_RELOC_SLOTS.fetch_add(u64::from(relocated), Relaxed);
-            GPU_RELOC_DISPATCHES.fetch_add(1, Relaxed);
-        }
-        relocated
+        entry.dispatch_prelude(list, emit_twins, native_cbv_256)
     }
 
     /// Per-heap cumulative `(gpu_reloc_slots, gpu_reloc_dispatches)` telemetry counters.
@@ -5192,10 +5532,151 @@ impl HostHeap {
     #[allow(dead_code)]
     pub fn gpu_reloc_telemetry(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        (
-            self.gpu_reloc_slots.load(Relaxed),
-            self.gpu_reloc_dispatches.load(Relaxed),
+        match self.gpu_reloc {
+            Some(ref entry) => (
+                entry.reloc_slots.load(Relaxed),
+                entry.reloc_dispatches.load(Relaxed),
+            ),
+            None => (0, 0),
+        }
+    }
+
+    /// Attempts to offload a verified ephemeral CBV slot (`PORT_CBV` or `VICTORY_NATIVE_CBV_256`)
+    /// to `CS_RelocateDescriptors`. Returns `true` iff the slot was enqueued into the GPU ring
+    /// and is mathematically guaranteed to match the CPU BAR encoding bit-for-bit; otherwise
+    /// increments `GPU_RELOC_CPU_FALLBACKS` and returns `false` so the caller writes CPU BAR.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn try_gpu_reloc_cbv(
+        &self,
+        tls: &mut GpuRelocTlsCache,
+        shadow: Option<&std::sync::Arc<crate::shadow::Shadow>>,
+        address: u64,
+        cbv_size: u32,
+        gpu: u64,
+        main_cbv_blocks: u16,
+        twin_bytes: u32,
+        native_256: bool,
+        raw_4b_ok: bool,
+        index: u32,
+    ) -> bool {
+        let Some(ref entry) = self.gpu_reloc else {
+            return false;
+        };
+        if index >= self.count.saturating_add(self.dynamic) {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let Some(shadow) = shadow else {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        };
+        if !entry.ensure_shadow_mapped(self.id, tls, shadow) {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let (start, len) = shadow.span();
+        if address < start || address >= start.saturating_add(len) {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let want_cbv = constant_bytes(cbv_size);
+        let pt_avail = (start + len - address).min(u64::from(u32::MAX)) as u32;
+        if native_256 {
+            if main_cbv_blocks == 0
+                || want_cbv == 0
+                || (gpu & 255) != 0
+                || (pt_avail & !255) < want_cbv
+            {
+                note_gpu_reloc_cpu_fallback();
+                return false;
+            }
+        } else {
+            let align_mask = if raw_4b_ok { 3u64 } else { 15u64 };
+            let gpu_raw = want_cbv.min(pt_avail) & !3;
+            let gpu_cbv_blocks = if (gpu & 255) == 0 {
+                want_cbv.min(pt_avail & !255) >> 4
+            } else {
+                0
+            };
+            if (gpu & align_mask) != 0
+                || gpu_raw == 0
+                || gpu_raw != twin_bytes
+                || gpu_cbv_blocks != u32::from(main_cbv_blocks)
+            {
+                note_gpu_reloc_cpu_fallback();
+                return false;
+            }
+        }
+        let slot = crate::gpu_desc_reloc::XboxDescSlot::cbv(address, cbv_size).with_dst_slot(index);
+        if entry.engine.enqueue(slot).is_some() {
+            true
+        } else {
+            note_gpu_reloc_cpu_fallback();
+            false
+        }
+    }
+
+    /// Attempts to offload a verified ephemeral `PlacedBufferSrv` slot to `CS_RelocateDescriptors`.
+    /// Returns `true` iff enqueued and guaranteed bit-for-bit identical to CPU BAR (main + twin).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn try_gpu_reloc_placed_srv(
+        &self,
+        tls: &mut GpuRelocTlsCache,
+        shadow: Option<&std::sync::Arc<crate::shadow::Shadow>>,
+        start_va: u64,
+        main_gpu: u64,
+        main_bytes: u32,
+        raw_4b_ok: bool,
+        index: u32,
+    ) -> bool {
+        let Some(ref entry) = self.gpu_reloc else {
+            return false;
+        };
+        if index >= self.count.saturating_add(self.dynamic) {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let align_mask = if raw_4b_ok { 3u64 } else { 15u64 };
+        if start_va == 0
+            || main_bytes < 4
+            || (main_bytes & 3) != 0
+            || (main_gpu & align_mask) != 0
+        {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let Some(shadow) = shadow else {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        };
+        if !entry.ensure_shadow_mapped(self.id, tls, shadow) {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let (start, len) = shadow.span();
+        if start_va < start {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let rel = start_va - start;
+        if rel.checked_add(u64::from(main_bytes)).is_none_or(|e| e > len) {
+            note_gpu_reloc_cpu_fallback();
+            return false;
+        }
+        let slot = crate::gpu_desc_reloc::XboxDescSlot::placed_buffer_srv(
+            start_va,
+            main_bytes,
+            false,
         )
+        .with_dst_slot(index);
+        if entry.engine.enqueue(slot).is_some() {
+            true
+        } else {
+            note_gpu_reloc_cpu_fallback();
+            false
+        }
     }
 
     /// True when raw twin slots exist for the entire contiguous range `first..first+n`.
@@ -5239,6 +5720,7 @@ impl HostHeap {
         let Some(amd) = self.amd_direct else {
             return EphemeralDirect::Fallback;
         };
+        let gpu_reloc_on = self.gpu_reloc_active();
         let key = ListViews::key(words);
         let cur_sg = session.cur_sg as u32;
         let write_epoch_u32 = write_epoch as u32;
@@ -5289,12 +5771,28 @@ impl HostHeap {
                             session.views.primary_kept_rec = recording;
                             session.views.primary_kept_epoch = write_epoch;
                         }
-                        let mru = &session.views.cbv_mru[slot_idx];
+                        let views = &mut *session.views;
+                        let mru = &views.cbv_mru[slot_idx];
                         let cbv_size = mru.cbv_size;
-                        if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
-                            batch.push_amd_main_qwords(self, index, mq0, mq1);
-                        } else {
-                            batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                        let gpu_done = gpu_reloc_on
+                            && self.try_gpu_reloc_cbv(
+                                &mut views.gpu_reloc_tls,
+                                views.primary_in_place.as_ref(),
+                                mru.address,
+                                cbv_size,
+                                mru.gpu,
+                                mru.main_cbv_blocks,
+                                mru.twin_bytes,
+                                native_256,
+                                amd.driver.raw_4b_ok,
+                                index,
+                            );
+                        if !gpu_done {
+                            if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
+                                batch.push_amd_main_qwords(self, index, mq0, mq1);
+                            } else {
+                                batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                            }
                         }
                         if table_sec_dirty {
                             self.clear_sec_if_dirty(amd, index);
@@ -5304,8 +5802,10 @@ impl HostHeap {
                                 self.clear_twin_into(index, batch, true);
                             }
                         } else {
-                            let (tq0, tq1) = mru.twin_qwords(&amd.driver);
-                            batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                            if !gpu_done {
+                                let (tq0, tq1) = mru.twin_qwords(&amd.driver);
+                                batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                            }
                             batch.push_twin_set(self, index);
                         }
                         session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
@@ -5340,7 +5840,8 @@ impl HostHeap {
                     if !valid {
                         session.views.clear_cbv_slot(set, hit_way);
                     } else {
-                        let mru = &mut session.views.cbv_mru[slot_idx];
+                        let views = &mut *session.views;
+                        let mru = &mut views.cbv_mru[slot_idx];
                         if let Some(ref shadow) = mru.shadow {
                             if mru.ready_recording != recording || mru.ready_epoch != write_epoch_u32 {
                                 list.keep_in_place(shadow);
@@ -5351,10 +5852,25 @@ impl HostHeap {
                                 shadows.note(shadow);
                             }
                             let cbv_size = mru.cbv_size;
-                            if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
-                                batch.push_amd_main_qwords(self, index, mq0, mq1);
-                            } else {
-                                batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                            let gpu_done = gpu_reloc_on
+                                && self.try_gpu_reloc_cbv(
+                                    &mut views.gpu_reloc_tls,
+                                    Some(shadow),
+                                    mru.address,
+                                    cbv_size,
+                                    mru.gpu,
+                                    mru.main_cbv_blocks,
+                                    mru.twin_bytes,
+                                    native_256,
+                                    amd.driver.raw_4b_ok,
+                                    index,
+                                );
+                            if !gpu_done {
+                                if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
+                                    batch.push_amd_main_qwords(self, index, mq0, mq1);
+                                } else {
+                                    batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                                }
                             }
                             if table_sec_dirty {
                                 self.clear_sec_if_dirty(amd, index);
@@ -5364,8 +5880,10 @@ impl HostHeap {
                                     self.clear_twin_into(index, batch, true);
                                 }
                             } else {
-                                let (tq0, tq1) = mru.twin_qwords(&amd.driver);
-                                batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                                if !gpu_done {
+                                    let (tq0, tq1) = mru.twin_qwords(&amd.driver);
+                                    batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                                }
                                 batch.push_twin_set(self, index);
                             }
                             session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
@@ -5408,16 +5926,32 @@ impl HostHeap {
                             session.views.bump_eph(1);
                             return EphemeralDirect::Fallback;
                         }
-                        let mru = &mut session.views.cbv_mru[slot_idx];
+                        let views = &mut *session.views;
+                        let mru = &mut views.cbv_mru[slot_idx];
                         if let Some(ref shadow) = mru.shadow {
                             if shadows.is_enabled() {
                                 shadows.note(shadow);
                             }
                             let cbv_size = mru.cbv_size;
-                            if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
-                                batch.push_amd_main_qwords(self, index, mq0, mq1);
-                            } else {
-                                batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                            let gpu_done = gpu_reloc_on
+                                && self.try_gpu_reloc_cbv(
+                                    &mut views.gpu_reloc_tls,
+                                    Some(shadow),
+                                    mru.address,
+                                    cbv_size,
+                                    mru.gpu,
+                                    mru.main_cbv_blocks,
+                                    mru.twin_bytes,
+                                    native_256,
+                                    amd.driver.raw_4b_ok,
+                                    index,
+                                );
+                            if !gpu_done {
+                                if let Some((mq0, mq1)) = mru.main_qwords(&amd.driver) {
+                                    batch.push_amd_main_qwords(self, index, mq0, mq1);
+                                } else {
+                                    batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                                }
                             }
                             if table_sec_dirty {
                                 self.clear_sec_if_dirty(amd, index);
@@ -5427,16 +5961,18 @@ impl HostHeap {
                                     self.clear_twin_into(index, batch, true);
                                 }
                             } else {
-                                let (tq0, tq1) = mru.twin_qwords(&amd.driver);
-                                batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                                if !gpu_done {
+                                    let (tq0, tq1) = mru.twin_qwords(&amd.driver);
+                                    batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
+                                }
                                 batch.push_twin_set(self, index);
                             }
                             if mru.ready_recording == recording
                                 && mru.ready_epoch == write_epoch_u32
                                 && mru.ready_wgen == wgen_u32
                             {
-                                session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
-                                session.views.bump_eph(0);
+                                views.cbv_lru[set] = plru8_touch(views.cbv_lru[set], hit_way);
+                                views.bump_eph(0);
                                 return EphemeralDirect::CbvShadowReady(cbv_size);
                             }
                             mru.ready_recording = recording;
@@ -5444,8 +5980,8 @@ impl HostHeap {
                             mru.ready_wgen = wgen_u32;
                             let addr = mru.address;
                             let cloned = shadow.clone();
-                            session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
-                            session.views.bump_eph(0);
+                            views.cbv_lru[set] = plru8_touch(views.cbv_lru[set], hit_way);
+                            views.bump_eph(0);
                             return EphemeralDirect::CbvShadow(cloned, addr, cbv_size);
                         }
                         session.views.clear_cbv_slot(set, hit_way);
@@ -5457,7 +5993,14 @@ impl HostHeap {
                 return EphemeralDirect::Fallback;
             };
             if address == 0 || size == 0 {
-                batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                let gpu_done = gpu_reloc_on
+                    && self.gpu_reloc_enqueue(index, crate::gpu_desc_reloc::XboxDescSlot::cbv(0, 0));
+                if !gpu_done {
+                    if gpu_reloc_on {
+                        note_gpu_reloc_cpu_fallback();
+                    }
+                    batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                }
                 if table_sec_dirty {
                     self.clear_sec_if_dirty(amd, index);
                 }
@@ -5466,7 +6009,9 @@ impl HostHeap {
                         self.clear_twin_into(index, batch, true);
                     }
                 } else {
-                    batch.push_amd_twin_bytes(self, self.raw + index, amd.driver.null_raw_rec);
+                    if !gpu_done {
+                        batch.push_amd_twin_bytes(self, self.raw + index, amd.driver.null_raw_rec);
+                    }
                     batch.push_twin_set(self, index);
                 }
                 return EphemeralDirect::NullCbv;
@@ -5515,7 +6060,39 @@ impl HostHeap {
                 else {
                     return EphemeralDirect::Fallback;
                 };
-                batch.push_amd_main_qwords(self, index, mq0, mq1);
+                let gpu_done = gpu_reloc_on
+                    && match &source {
+                        ShadowSource::Fast(hit) => {
+                            let (s_arc, tls) = session.views.fast_shadow_arc_and_reloc_tls(*hit);
+                            self.try_gpu_reloc_cbv(
+                                tls,
+                                Some(s_arc),
+                                address,
+                                size,
+                                gpu,
+                                main_cbv_blocks,
+                                0,
+                                true,
+                                amd.driver.raw_4b_ok,
+                                index,
+                            )
+                        }
+                        ShadowSource::Found(s_arc) => self.try_gpu_reloc_cbv(
+                            &mut session.views.gpu_reloc_tls,
+                            Some(s_arc),
+                            address,
+                            size,
+                            gpu,
+                            main_cbv_blocks,
+                            0,
+                            true,
+                            amd.driver.raw_4b_ok,
+                            index,
+                        ),
+                    };
+                if !gpu_done {
+                    batch.push_amd_main_qwords(self, index, mq0, mq1);
+                }
                 if table_sec_dirty {
                     self.clear_sec_if_dirty(amd, index);
                 }
@@ -5636,27 +6213,61 @@ impl HostHeap {
             if main_cbv_blocks > 0 && amd.driver.cbv_flags.is_none() {
                 return EphemeralDirect::Fallback;
             }
-            if let Some((stride_hi, cbv_flags)) =
-                (main_cbv_blocks > 0).then_some(amd.driver.cbv_flags).flatten()
-            {
-                batch.push_amd_main_qwords(
-                    self,
-                    index,
-                    gpu | stride_hi,
-                    u64::from(main_cbv_blocks) | (u64::from(cbv_flags) << 32),
-                );
-            } else {
-                batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+            let gpu_done = gpu_reloc_on
+                && match &source {
+                    ShadowSource::Fast(hit) => {
+                        let (s_arc, tls) = session.views.fast_shadow_arc_and_reloc_tls(*hit);
+                        self.try_gpu_reloc_cbv(
+                            tls,
+                            Some(s_arc),
+                            address,
+                            size,
+                            gpu,
+                            main_cbv_blocks,
+                            bytes_u32,
+                            false,
+                            amd.driver.raw_4b_ok,
+                            index,
+                        )
+                    }
+                    ShadowSource::Found(s_arc) => self.try_gpu_reloc_cbv(
+                        &mut session.views.gpu_reloc_tls,
+                        Some(s_arc),
+                        address,
+                        size,
+                        gpu,
+                        main_cbv_blocks,
+                        bytes_u32,
+                        false,
+                        amd.driver.raw_4b_ok,
+                        index,
+                    ),
+                };
+            if !gpu_done {
+                if let Some((stride_hi, cbv_flags)) =
+                    (main_cbv_blocks > 0).then_some(amd.driver.cbv_flags).flatten()
+                {
+                    batch.push_amd_main_qwords(
+                        self,
+                        index,
+                        gpu | stride_hi,
+                        u64::from(main_cbv_blocks) | (u64::from(cbv_flags) << 32),
+                    );
+                } else {
+                    batch.push_amd_main_bytes(self, index, amd.driver.null_cbv_rec);
+                }
             }
             if table_sec_dirty {
                 self.clear_sec_if_dirty(amd, index);
             }
-            batch.push_amd_twin_qwords(
-                self,
-                self.raw + index,
-                gpu,
-                u64::from(bytes_u32) | (u64::from(amd.driver.raw_srv_flags) << 32),
-            );
+            if !gpu_done {
+                batch.push_amd_twin_qwords(
+                    self,
+                    self.raw + index,
+                    gpu,
+                    u64::from(bytes_u32) | (u64::from(amd.driver.raw_srv_flags) << 32),
+                );
+            }
             batch.push_twin_set(self, index);
             let (res, mru_shadow, mru_kind) = match source {
                 ShadowSource::Fast(FastShadowHit::Primary) => {
@@ -5824,8 +6435,28 @@ impl HostHeap {
                 valid
             };
             if hit_ok {
-                let q = session.views.placed_mru[slot_idx].main_rec_q;
-                batch.push_amd_pair_qwords(self, index, q[0], q[1]);
+                let views = &mut *session.views;
+                let entry = &views.placed_mru[slot_idx];
+                let q = entry.main_rec_q;
+                let gpu_done = gpu_reloc_on && {
+                    let s_opt = if is_primary {
+                        views.primary_in_place.as_ref()
+                    } else {
+                        entry.shadow.as_ref()
+                    };
+                    self.try_gpu_reloc_placed_srv(
+                        &mut views.gpu_reloc_tls,
+                        s_opt,
+                        entry.address,
+                        q[0],
+                        q[1] as u32,
+                        amd.driver.raw_4b_ok,
+                        index,
+                    )
+                };
+                if !gpu_done {
+                    batch.push_amd_pair_qwords(self, index, q[0], q[1]);
+                }
                 if table_sec_dirty {
                     self.clear_sec_if_dirty(amd, index);
                 }
@@ -5914,7 +6545,33 @@ impl HostHeap {
         let main_rec_q = [main_gpu, u64::from(main_bytes) | (u64::from(amd.driver.raw_srv_flags) << 32)];
         // `PlacedBufMeta` + alignment + `byte_off + view_len <= width`
         // prove the raw twin descriptor is identical to `main_rec`.
-        batch.push_amd_pair_qwords(self, index, main_rec_q[0], main_rec_q[1]);
+        let gpu_done = gpu_reloc_on
+            && match &source {
+                PlacedShadowSource::Fast(hit) => {
+                    let (s_arc, tls) = session.views.fast_shadow_arc_and_reloc_tls(*hit);
+                    self.try_gpu_reloc_placed_srv(
+                        tls,
+                        Some(s_arc),
+                        start,
+                        main_gpu,
+                        main_bytes,
+                        amd.driver.raw_4b_ok,
+                        index,
+                    )
+                }
+                PlacedShadowSource::Found(s_arc) => self.try_gpu_reloc_placed_srv(
+                    &mut session.views.gpu_reloc_tls,
+                    Some(s_arc),
+                    start,
+                    main_gpu,
+                    main_bytes,
+                    amd.driver.raw_4b_ok,
+                    index,
+                ),
+            };
+        if !gpu_done {
+            batch.push_amd_pair_qwords(self, index, main_rec_q[0], main_rec_q[1]);
+        }
         if table_sec_dirty {
             self.clear_sec_if_dirty(amd, index);
         }
@@ -11825,7 +12482,39 @@ fn slab_shadow_set(address: u64) -> usize {
     (((address >> 21) ^ (address >> 29)) as usize) & (SLAB_SHADOW_SETS - 1)
 }
 
+/// Per-thread L1 direct-mapped cache of `Shadow::id()` values already mapped in the
+/// active `HostHeap`'s `GpuPageTable` (`VICTORY_GPU_DESC_RELOC=1`), kept as a disjoint
+/// field on `ListViews` so `write_ephemeral_direct` incurs 0 locks and 0 `Arc::clone()`.
+struct GpuRelocTlsCache {
+    heap_id: u64,
+    pt_epoch: u64,
+    mapped_ids: [u64; Self::LEN],
+}
+
+impl GpuRelocTlsCache {
+    const LEN: usize = 64;
+
+    const fn new() -> Self {
+        Self {
+            heap_id: 0,
+            pt_epoch: 0,
+            mapped_ids: [0u64; Self::LEN],
+        }
+    }
+
+    #[inline(always)]
+    fn remember(&mut self, heap_id: u64, pt_epoch: u64, shadow_id: u64) {
+        if self.heap_id != heap_id || self.pt_epoch != pt_epoch {
+            self.heap_id = heap_id;
+            self.pt_epoch = pt_epoch;
+            self.mapped_ids = [0u64; Self::LEN];
+        }
+        self.mapped_ids[(shadow_id as usize) & (Self::LEN - 1)] = shadow_id;
+    }
+}
+
 struct ListViews {
+    gpu_reloc_tls: GpuRelocTlsCache,
     recording: u64,
     shadow_gen: u64,
     drain_epoch: u64,
@@ -12015,6 +12704,19 @@ impl ListViews {
             FastShadowHit::Slab(s, w) => self.slab_shadows[usize::from(s)][usize::from(w)].shadow.as_ref().unwrap(),
             FastShadowHit::Recent(i) => self.recent_shadows[usize::from(i)].shadow.as_ref().unwrap(),
         }
+    }
+
+    #[inline(always)]
+    fn fast_shadow_arc_and_reloc_tls(
+        &mut self,
+        hit: FastShadowHit,
+    ) -> (&std::sync::Arc<crate::shadow::Shadow>, &mut GpuRelocTlsCache) {
+        let s = match hit {
+            FastShadowHit::Primary => self.primary_in_place.as_ref().unwrap(),
+            FastShadowHit::Slab(s, w) => self.slab_shadows[usize::from(s)][usize::from(w)].shadow.as_ref().unwrap(),
+            FastShadowHit::Recent(i) => self.recent_shadows[usize::from(i)].shadow.as_ref().unwrap(),
+        };
+        (s, &mut self.gpu_reloc_tls)
     }
 
     #[inline]
@@ -12516,6 +13218,7 @@ impl ListViews {
                 Some((rec, sec, driver.raw_srv_flags))
             });
             Some(ListViews {
+                gpu_reloc_tls: GpuRelocTlsCache::new(),
                 recording: 0,
                 shadow_gen: 0,
                 drain_epoch: 0,
@@ -14861,10 +15564,26 @@ mod amd_direct_tests {
 
     #[test]
     fn host_heap_gpu_reloc_opt_in_default_off_zero_overhead() {
+        // Verify TLS shadow-id cache epoch/heap invalidation and packed-entry encoding.
+        let mut tls = GpuRelocTlsCache::new();
+        tls.remember(1, 1, 42);
+        assert_eq!(tls.mapped_ids[42 & (GpuRelocTlsCache::LEN - 1)], 42);
+        tls.remember(1, 2, 7); // epoch bump must clear prior shadow IDs
+        assert_eq!(tls.mapped_ids[42 & (GpuRelocTlsCache::LEN - 1)], 0);
+        assert_eq!(tls.mapped_ids[7 & (GpuRelocTlsCache::LEN - 1)], 7);
+        tls.remember(2, 2, 9); // heap switch must clear prior shadow IDs
+        assert_eq!(tls.mapped_ids[7 & (GpuRelocTlsCache::LEN - 1)], 0);
+        assert_eq!(tls.mapped_ids[9 & (GpuRelocTlsCache::LEN - 1)], 9);
+        assert_ne!(
+            GpuRelocHeapEntry::pack_mapped(1, 42),
+            GpuRelocHeapEntry::pack_mapped(2, 42)
+        );
+
         // Default env has `VICTORY_GPU_DESC_RELOC` unset/0 -> zero-overhead OFF path.
         if crate::gpu_desc_reloc::enabled() {
             return;
         }
+        assert!(!has_pending_gpu_reloc());
         let Some(h) = HostHeap::new(false, 4096) else {
             return;
         };
@@ -14872,5 +15591,6 @@ mod amd_direct_tests {
         assert!(!h.gpu_reloc_map_region(0x05_0000_0000, 0x10_0000_0000, 65_536, 0));
         assert!(!h.gpu_reloc_enqueue(0, crate::gpu_desc_reloc::XboxDescSlot::null()));
         assert_eq!(h.gpu_reloc_telemetry(), (0, 0));
+        assert!(!has_pending_gpu_reloc());
     }
 }

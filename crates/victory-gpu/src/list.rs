@@ -692,6 +692,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(host) = list.host.take() else {
             continue;
         };
+        if list.direct.is_active() && list.direct.force_close_on_detach() {
+            host.close();
+        }
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = {
@@ -775,6 +778,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.take() else {
                 continue;
             };
+            if (*list).direct.is_active() && (*list).direct.force_close_on_detach() {
+                host.close();
+            }
             let uploads = {
                 let mut u = (*list).uploads.lock().unwrap_or_else(|e| e.into_inner());
                 if u.is_empty() { Vec::new() } else { std::mem::take(&mut *u) }
@@ -827,7 +833,7 @@ pub(crate) fn take_direct_host(this: This) -> Option<Detached> {
         return None;
     }
     let host = list.host.take()?;
-    if !list.direct.is_closed() && list.direct.release_on_close() {
+    if list.direct.force_close_on_detach() {
         host.close();
     }
     let uploads = {
@@ -2483,7 +2489,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        let handles: Vec<u64> = if one_range != 0 && count > 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
             (0..u64::from(count)).map(|i| first + 128 * i).collect()

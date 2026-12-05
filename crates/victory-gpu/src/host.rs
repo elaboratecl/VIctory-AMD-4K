@@ -2407,6 +2407,64 @@ impl FlightPreludes {
         }
     }
 
+    /// Records a single flight-prelude command list running `CS_RelocateDescriptors`
+    /// for all active shader-visible `HostHeap`s that have queued descriptors
+    /// (`VICTORY_GPU_DESC_RELOC=1`), sharing this flight's `ID3D12CommandAllocator`.
+    /// Returns `None` with zero allocator/list overhead when disabled or empty.
+    fn record_gpu_reloc(&mut self, h: &Host) -> Option<ID3D12CommandList> {
+        if self.allocs.is_empty() {
+            let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
+            if let Some(alloc) = take_flight_prelude_alloc(h) {
+                self.allocs.push(alloc);
+            }
+        }
+        let spare = &mut self.spare;
+        let open_list = |alloc: &ID3D12CommandAllocator,
+                         spare: &mut Vec<ID3D12GraphicsCommandList>|
+         -> windows::core::Result<ID3D12GraphicsCommandList> {
+            take_flight_prelude_list(h, alloc, spare)
+        };
+        let mut opened = match self.allocs.last() {
+            Some(alloc) => open_list(alloc, spare),
+            None => Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()),
+        };
+        if let Err(ref e) = opened
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            crate::residency::allocation_error(e);
+            h.reclaim_for_oom();
+            if let Some(fresh) = take_flight_prelude_alloc(h) {
+                self.allocs.push(fresh);
+                if let Some(alloc) = self.allocs.last() {
+                    opened = open_list(alloc, spare);
+                }
+            }
+        }
+        let list = match opened {
+            Ok(l) => l,
+            Err(e) => fail(format_args!(
+                "a host flight GPU descriptor relocation prelude did not open ({e})"
+            )),
+        };
+        // SAFETY: free-threaded D3D12 fence read; `list` is open on this flight's allocator.
+        let completed = unsafe { h.fence.GetCompletedValue() };
+        let relocated = crate::descriptor::host::dispatch_pending_gpu_reloc(&list, completed);
+        // SAFETY: `list` is open on this flight's allocator.
+        if let Err(e) = unsafe { list.Close() } {
+            fail(format_args!(
+                "a host flight GPU descriptor relocation prelude did not close ({e})"
+            ));
+        }
+        if relocated == 0 {
+            self.spare.push(list);
+            return None;
+        }
+        let cmd_ref: &ID3D12CommandList = &list;
+        let cmd = cmd_ref.clone();
+        self.lists.push(list);
+        Some(cmd)
+    }
+
     /// Resets flight-owned allocator(s) and returns allocator(s) + closed lists
     /// to the shared pools. MUST ONLY be called after the flight's GPU fence has
     /// completed!
@@ -5280,6 +5338,9 @@ fn land() {
         if completed != u64::MAX {
             crate::gpudetile::reclaim(completed);
             crate::rtas::reclaim(completed);
+            if crate::gpu_desc_reloc::enabled() {
+                crate::descriptor::host::reclaim_gpu_reloc(completed);
+            }
         }
     }
     for preludes in landed_preludes {
@@ -8711,6 +8772,19 @@ impl Host {
             let body_cmd: &ID3D12CommandList = list.list.raw();
             lists.push(Some(body_cmd.clone()));
         }
+        if crate::gpu_desc_reloc::enabled()
+            && crate::descriptor::host::has_pending_gpu_reloc()
+            && let Some(reloc_cmd) = flight_preludes.record_gpu_reloc(self)
+        {
+            lists.insert(0, Some(reloc_cmd));
+            #[cfg(feature = "diagnostics")]
+            {
+                marks.iter_mut().for_each(|m| m.0 += 1);
+                marks.insert(0, (0, crate::copystat::Timed::Prelude));
+            }
+            firsts.iter_mut().for_each(|first| *first += 1);
+            run_bodies.iter_mut().for_each(|body| *body += 1);
+        }
         flight_preludes.finish_recording();
         {
             let _p2_bf = crate::phase2_prof::span(crate::phase2_prof::t::SUB_BATCH_FLUSH);
@@ -8981,6 +9055,9 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             crate::gpudetile::commit_flight(*submitted);
+            if crate::gpu_desc_reloc::enabled() {
+                crate::descriptor::host::commit_gpu_reloc_flight(*submitted);
+            }
             if !rtas_flights.is_empty() {
                 let flights_only: Vec<_> = rtas_flights.into_iter().map(|(_, f)| f).collect();
                 crate::rtas::commit_flights(flights_only, *submitted);
@@ -9114,6 +9191,9 @@ impl Host {
             let _ = (_i, started);
         }
         crate::gpudetile::reclaim_sync(*submitted);
+        if crate::gpu_desc_reloc::enabled() {
+            crate::descriptor::host::reclaim_gpu_reloc_sync(*submitted);
+        }
         if !sync_rtas_flights.is_empty() || crate::rtas::rt_mode().uses_dxr() {
             let flights_only: Vec<_> = sync_rtas_flights.into_iter().map(|(_, f)| f).collect();
             crate::rtas::reclaim_sync(flights_only, *submitted);
@@ -14747,6 +14827,9 @@ impl Meter {
                 }
                 crate::gpudetile::line(frames);
                 crate::rtas::line(frames);
+                if crate::gpu_desc_reloc::enabled() {
+                    crate::descriptor::host::gpu_reloc_periodic_log(frames);
+                }
             }
             {
                 let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);

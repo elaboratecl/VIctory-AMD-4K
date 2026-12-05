@@ -1497,6 +1497,85 @@ pub(super) fn drain() {
     STATS[DRAINS].fetch_add(1, Relaxed);
 }
 
+/// Submits already-closed Direct-to-COM `Detached` host lists directly into
+/// the async submission `LANE` in exact FIFO order alongside `thin` `Job::Lists`,
+/// `Signal`, `Wait`, and `Present`, with zero `Recording::wait()` and zero `thin`
+/// worker synchronization.
+pub(super) fn submit_direct(
+    this: This,
+    taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+) {
+    if order.is_empty() {
+        return;
+    }
+    let queue = this as usize;
+    let before = QUEUED.fetch_add(1, Relaxed);
+    STATS[RUNS].fetch_add(1, Relaxed);
+    STATS[DEPTH].fetch_add(before, Relaxed);
+    STATS[DEEPEST].fetch_max(before + 1, Relaxed);
+    LANE.push_one(queue, Job::Run(queue, taken, order));
+    room(before + 1);
+}
+
+/// Submits a slice of Direct-to-COM command lists to queue `this` in exact FIFO
+/// order through `LANE`:
+/// - Uncut lists take the zero-`Vec<Job>` fast path (`detach_direct` -> [`submit_direct`]).
+/// - Lists cut at memory waits (`cut_list`) are split into `(Job::Value*, Job::Run)`
+///   parts and pushed atomically via `LANE.push` so memory waits preserve strict FIFO order.
+pub(super) fn submit_direct_lists(this: This, lists: &[This]) {
+    if lists.is_empty() {
+        return;
+    }
+    let queue = this as usize;
+    let first = lists
+        .iter()
+        .position(|&l| crate::list::cut_list(l))
+        .unwrap_or(lists.len());
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(queue, || {
+        let named: Vec<String> = lists
+            .iter()
+            .map(|&l| match crate::list::host_list(l) {
+                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+                None => format!("title {l:?}"),
+            })
+            .collect();
+        format!(
+            "SUBMIT DIRECT queue kind {} lists {named:?} to the line (the first {first} in one piece)",
+            super::queue(this).kind
+        )
+    });
+    if first == lists.len() {
+        let (taken, order) = crate::list::detach_direct(lists);
+        submit_direct(this, taken, order);
+        return;
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    if first > 0 {
+        let (taken, order) = crate::list::detach_direct(&lists[..first]);
+        if !order.is_empty() {
+            jobs.push(Job::Run(queue, taken, order));
+        }
+    }
+    for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+        jobs.extend(waits.into_iter().map(Job::Value));
+        if !order.is_empty() {
+            jobs.push(Job::Run(queue, taken, order));
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
+    let before = QUEUED.fetch_add(runs, Relaxed);
+    STATS[RUNS].fetch_add(runs, Relaxed);
+    STATS[DEPTH].fetch_add(before, Relaxed);
+    STATS[DEEPEST].fetch_max(before + runs, Relaxed);
+    LANE.push(queue, jobs);
+    room(before + runs);
+}
+
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
@@ -2335,5 +2414,140 @@ mod tests {
         );
         let st = lane.lock();
         assert_eq!((st.runs, st.items.len()), (0, 0));
+    }
+
+    /// Verifies strict FIFO ordering between interleaved `thin` (`Folded`, delayed
+    /// translation) and `Direct-to-COM` (`DirectRun`, already closed and ready
+    /// immediately) submissions:
+    /// 1. On the same queue, an already-ready `DirectRun` NEVER overtakes an
+    ///    earlier incomplete `Folded` submission.
+    /// 2. Across queues (HWRT scenario), a `DirectRun` (`Q2` RayQuery) behind a
+    ///    fence `Wait` NEVER overtakes `Q0`'s incomplete `Folded` TLAS build +
+    ///    `Signal`, and executes strictly after `Q0` completes and signals.
+    /// 3. A `Present` behind a `DirectRun` never overtakes it, and a `Signal`
+    ///    behind a `DirectRun` never fires ahead of it.
+    #[test]
+    fn interleaved_submit_and_submit_direct_preserve_strict_fifo_order() {
+        use std::sync::atomic::AtomicBool;
+
+        enum MixedJob {
+            /// Simulates `Job::Lists` (thin list still translating on `victory-list-*`).
+            ThinFolded(&'static str, Arc<AtomicBool>, Log),
+            /// Simulates `Job::Run` pushed by `behind::submit_direct` (already closed,
+            /// zero `Recording::wait()`, immediately ready).
+            DirectRun(&'static str, Log),
+            Wait(usize, u64),
+            Signal(usize, u64, Log),
+            Present(&'static str, Log),
+        }
+
+        impl Work for MixedJob {
+            type Ask = (usize, u64);
+            type StealTarget = ();
+            type JoinScratch = ();
+
+            fn ask(&self) -> Option<(usize, u64)> {
+                match self {
+                    &MixedJob::Wait(f, v) => Some((f, v)),
+                    _ => None,
+                }
+            }
+            fn met(ask: &(usize, u64)) -> bool {
+                crate::fence::completed(ask.0 as This) >= ask.1
+            }
+            fn met_fast(&self) -> Option<bool> {
+                match self {
+                    MixedJob::ThinFolded(_, ready, _) => Some(ready.load(Relaxed)),
+                    &MixedJob::Wait(f, v) => Some(crate::fence::completed(f as This) >= v),
+                    _ => Some(true),
+                }
+            }
+            fn shows(&self) -> bool {
+                matches!(self, MixedJob::Present(..))
+            }
+            fn runs(&self) -> bool {
+                matches!(self, MixedJob::ThinFolded(..) | MixedJob::DirectRun(..))
+            }
+            fn folded(&self) -> bool {
+                matches!(self, MixedJob::ThinFolded(..))
+            }
+            fn unfold(self) -> Vec<Self> {
+                match self {
+                    MixedJob::ThinFolded(name, _, log) => vec![MixedJob::DirectRun(name, log)],
+                    other => vec![other],
+                }
+            }
+            fn go(self, _: bool) {
+                match self {
+                    MixedJob::DirectRun(name, log) | MixedJob::Present(name, log) => {
+                        log.lock().unwrap().push(name.into());
+                    }
+                    MixedJob::Signal(f, v, log) => {
+                        log.lock().unwrap().push(format!("signal {v}"));
+                        crate::fence::set(f as This, v);
+                    }
+                    MixedJob::Wait(..) | MixedJob::ThinFolded(..) => {}
+                }
+            }
+        }
+
+        let lane: Lane<MixedJob> = Lane::new();
+        let log: Log = Default::default();
+        let f_tlas = fence();
+        let f_ray = fence();
+
+        // 1) Same-queue interleaving: Q0 gets thin0 (NOT ready) -> direct1 (READY) -> thin2 (READY).
+        let thin0_ready = Arc::new(AtomicBool::new(false));
+        let thin2_ready = Arc::new(AtomicBool::new(true));
+        lane.push_one(1, MixedJob::ThinFolded("q0-thin-0", thin0_ready.clone(), log.clone()));
+        lane.push_one(1, MixedJob::DirectRun("q0-direct-1", log.clone()));
+        lane.push_one(1, MixedJob::ThinFolded("q0-thin-2", thin2_ready, log.clone()));
+        lane.push_behind(1, false, MixedJob::Signal(f_tlas, 1, log.clone()), || {
+            panic!("Q0 has pending work; Signal must enqueue behind it");
+        });
+
+        // 2) Cross-queue HWRT: Q2 (Compute Direct-to-COM) waits for f_tlas == 1, then runs
+        //    RayQuery DirectRun and signals f_ray = 1; Q0 waits for f_ray == 1, then presents.
+        lane.push_behind(2, true, MixedJob::Wait(f_tlas, 1), || {});
+        lane.push_one(2, MixedJob::DirectRun("q2-direct-rayquery", log.clone()));
+        lane.push_behind(2, false, MixedJob::Signal(f_ray, 1, log.clone()), || {
+            panic!("Q2 has pending work; Signal must enqueue behind it");
+        });
+        lane.push_behind(1, true, MixedJob::Wait(f_ray, 1), || {});
+        lane.push_one(1, MixedJob::DirectRun("q0-direct-post", log.clone()));
+        lane.push_one(1, MixedJob::Present("present", log.clone()));
+
+        // While q0-thin-0 is still translating, NOTHING may execute (neither q0-direct-1
+        // nor q2-direct-rayquery may jump ahead of q0-thin-0!).
+        let limit = lane.lock().next;
+        lane.look(limit);
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "ready DirectRun must NEVER overtake an earlier incomplete thin submission: {:?}",
+            *log.lock().unwrap()
+        );
+        assert_eq!(value(f_tlas), 0);
+        assert_eq!(value(f_ray), 0);
+
+        // Once q0-thin-0 finishes translating, EVERY item drains in exact FIFO order.
+        thin0_ready.store(true, Relaxed);
+        lane.look(limit);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "q0-thin-0",
+                "q0-direct-1",
+                "q0-thin-2",
+                "signal 1",
+                "q2-direct-rayquery",
+                "signal 1",
+                "q0-direct-post",
+                "present",
+            ]
+        );
+        assert_eq!(value(f_tlas), 1);
+        assert_eq!(value(f_ray), 1);
+        let st = lane.lock();
+        assert_eq!((st.presents, st.runs, st.items.len()), (0, 0, 0));
     }
 }

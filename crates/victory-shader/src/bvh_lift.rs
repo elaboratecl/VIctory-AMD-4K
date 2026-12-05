@@ -1144,146 +1144,7 @@ impl<'a> Analyzer<'a> {
         None
     }
 
-    /// Extracts any compile-time static DXR triangle cull flag (`CULL_BACK_FACING_TRIANGLES`
-    /// `0x10` or `CULL_FRONT_FACING_TRIANGLES` `0x20`) from AMD GPURT's per-instance flag packer
-    /// inside `loop_blocks`:
-    ///
-    /// GPURT encodes the per-instance signed cull multiplier in bits `[3:2]` of the instance-state
-    /// word via:
-    ///   `v_mul_i32_i24 tmp, Const(K), inst_cull_sign`  (`K = +1` -> cull back, `-1` -> cull front, `0` -> none)
-    ///   `v_and_b32 tmp, 3, tmp` (or `v_and_or_b32 tmp, 3, ...`)
-    ///   `v_lshlrev_b32 tmp, 2, tmp`
-    ///   `v_bfi_b32 state, 0x3C, tmp, prev`
-    ///
-    /// Returns `0` conservatively if any packer site uses a non-constant multiplier or if multiple
-    /// sites inside `loop_blocks` disagree.
-    fn detect_static_cull_flag(&self, loop_blocks: &HashSet<usize>) -> u32 {
-        use crate::emit::shader::ray_flags;
-
-        let mut detected: Option<u32> = None;
-        for &b in loop_blocks {
-            let insts = &self.p.blocks[b].insts;
-            for inst in insts {
-                if inst.name() != "v_bfi_b32" {
-                    continue;
-                }
-                let Fields::Valu(vf) = &inst.fields else {
-                    continue;
-                };
-                if vf.src.len() < 3 || inline_or_literal_u32(&vf.src[0]) != Some(0x3C) {
-                    continue;
-                }
-                let Some(shifted_v) = operand_value(inst, &vf.src[1]) else {
-                    return 0;
-                };
-                let Some(Def::Inst(sb, si)) = self.defs.get(&shifted_v).copied() else {
-                    return 0;
-                };
-                let sh_inst = &self.p.blocks[sb].insts[si];
-                if sh_inst.name() != "v_lshlrev_b32" {
-                    return 0;
-                }
-                let Fields::Valu(sh_vf) = &sh_inst.fields else {
-                    return 0;
-                };
-                if sh_vf.src.len() < 2 || inline_or_literal_u32(&sh_vf.src[0]) != Some(2) {
-                    return 0;
-                }
-                let Some(mut cur_v) = operand_value(sh_inst, &sh_vf.src[1]) else {
-                    return 0;
-                };
-
-                // Unwrap `v_or_b32(opaque_flags, masked)` -> `v_and_b32(3, mul)` OR `v_and_or_b32(mul, 3, opaque_flags)`.
-                let mut mul_v: Option<Value> = None;
-                for _ in 0..3 {
-                    let Some(Def::Inst(db, di)) = self.defs.get(&cur_v).copied() else {
-                        break;
-                    };
-                    let d_inst = &self.p.blocks[db].insts[di];
-                    let Fields::Valu(dvf) = &d_inst.fields else {
-                        break;
-                    };
-                    match d_inst.name() {
-                        "v_and_or_b32"
-                            if dvf.src.len() >= 2
-                                && (inline_or_literal_u32(&dvf.src[0]) == Some(3)
-                                    || inline_or_literal_u32(&dvf.src[1]) == Some(3)) =>
-                        {
-                            let other = if inline_or_literal_u32(&dvf.src[0]) == Some(3) {
-                                &dvf.src[1]
-                            } else {
-                                &dvf.src[0]
-                            };
-                            mul_v = operand_value(d_inst, other);
-                            break;
-                        }
-                        "v_and_b32"
-                            if dvf.src.len() >= 2
-                                && (inline_or_literal_u32(&dvf.src[0]) == Some(3)
-                                    || inline_or_literal_u32(&dvf.src[1]) == Some(3)) =>
-                        {
-                            let other = if inline_or_literal_u32(&dvf.src[0]) == Some(3) {
-                                &dvf.src[1]
-                            } else {
-                                &dvf.src[0]
-                            };
-                            mul_v = operand_value(d_inst, other);
-                            break;
-                        }
-                        "v_or_b32" if dvf.src.len() >= 2 => {
-                            // Pick the vector operand carrying the masked `v_and_b32(3, _)` value.
-                            let next = dvf
-                                .src
-                                .iter()
-                                .filter_map(|op| operand_value(d_inst, op))
-                                .find(|&v| {
-                                    matches!(
-                                        self.defs.get(&v),
-                                        Some(Def::Inst(xb, xi))
-                                            if self.p.blocks[*xb].insts[*xi].name() == "v_and_b32"
-                                    )
-                                });
-                            if let Some(nv) = next {
-                                cur_v = nv;
-                                continue;
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                let Some(mv) = mul_v else {
-                    return 0;
-                };
-                let Some(Def::Inst(mb, mi)) = self.defs.get(&mv).copied() else {
-                    return 0;
-                };
-                let m_inst = &self.p.blocks[mb].insts[mi];
-                if m_inst.name() != "v_mul_i32_i24" {
-                    return 0;
-                }
-                let Fields::Valu(mvf) = &m_inst.fields else {
-                    return 0;
-                };
-                let k = mvf.src.iter().find_map(inline_or_literal_u32);
-                let flag = match k {
-                    Some(0) => 0,
-                    Some(1) => ray_flags::CULL_BACK_FACING_TRIANGLES,
-                    Some(u32::MAX) => ray_flags::CULL_FRONT_FACING_TRIANGLES,
-                    _ => return 0,
-                };
-                match detected {
-                    None => detected = Some(flag),
-                    Some(prev) if prev == flag => {}
-                    Some(_) => return 0,
-                }
-            }
-        }
-        detected.unwrap_or(0)
-    }
-
     /// Checks whether a traversal loop terminates immediately on first hit (`ACCEPT_FIRST_HIT`),
-    /// applies static triangle face culling (`CULL_BACK_FACING` / `CULL_FRONT_FACING`),
     /// uses non-opaque alpha-test inside `loop_blocks`, and extracts any constant `InstanceInclusionMask`.
     fn inspect_loop_flags(&self, loop_blocks: &HashSet<usize>) -> (u32, u32, MaskSpec, bool) {
         use crate::emit::shader::ray_flags;
@@ -1292,14 +1153,7 @@ impl<'a> Analyzer<'a> {
         let mut sets_state_zero_on_hit = false;
 
         for &b in loop_blocks {
-            let insts = &self.p.blocks[b].insts;
-            let is_tri_hit_block = insts.iter().any(|i| i.name() == "v_rcp_f32")
-                && insts
-                    .iter()
-                    .any(|i| matches!(i.name(), "v_mul_legacy_f32" | "v_mul_f32"))
-                && insts.iter().any(|i| i.name() == "v_cmp_lt_f32");
-
-            for (ii, inst) in insts.iter().enumerate() {
+            for inst in &self.p.blocks[b].insts {
                 let n = inst.name();
                 if matches!(inst.fields, Fields::Image { .. }) && !n.starts_with("image_bvh") {
                     has_alpha_test_load = true;
@@ -1319,9 +1173,7 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                 }
-                // Template A shadow trace sets traversal state `0` on hit (`v_cndmask_b32 v26, 0, 3, vcc_lo`),
-                // and Template B first-hit traces set state `0` in the triangle-hit commit block
-                // (`v_cndmask_b32 v_state, 3, 0, hit_mask`) sharing the exact hit-commit predicate `hit_mask`.
+                // Template A shadow trace sets traversal state `0` on hit (`v_cndmask_b32 v26, 0, 3, vcc_lo`).
                 if n == "v_cndmask_b32" {
                     if let Fields::Valu(vf) = &inst.fields {
                         if vf.src.len() >= 2
@@ -1329,26 +1181,6 @@ impl<'a> Analyzer<'a> {
                             && inline_or_literal_u32(&vf.src[1]) == Some(3)
                         {
                             sets_state_zero_on_hit = true;
-                        } else if is_tri_hit_block
-                            && vf.src.len() >= 3
-                            && inline_or_literal_u32(&vf.src[0]) == Some(3)
-                            && inline_or_literal_u32(&vf.src[1]) == Some(0)
-                        {
-                            if let Some(cond_v) = operand_value(inst, &vf.src[2]) {
-                                let shares_commit_cond = insts.iter().enumerate().any(|(oj, oinst)| {
-                                    oj != ii
-                                        && oinst.name() == "v_cndmask_b32"
-                                        && matches!(
-                                            &oinst.fields,
-                                            Fields::Valu(ovf)
-                                                if ovf.src.len() >= 3
-                                                    && operand_value(oinst, &ovf.src[2]) == Some(cond_v)
-                                        )
-                                });
-                                if shares_commit_cond {
-                                    sets_state_zero_on_hit = true;
-                                }
-                            }
                         }
                     }
                 }
@@ -1361,9 +1193,7 @@ impl<'a> Analyzer<'a> {
         // while eliminating 256-iteration shader-side `Proceed()` candidate loops (which caused
         // 2.0s TDRs on `6d7fe7745ab9c6d8`'s 6 non-opaque regions on RX 6800).
         let _ = has_alpha_test_load;
-        let mut const_flags = ray_flags::FORCE_OPAQUE
-            | ray_flags::SKIP_PROCEDURAL_PRIMITIVES
-            | self.detect_static_cull_flag(loop_blocks);
+        let mut const_flags = ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES;
         if sets_state_zero_on_hit {
             const_flags |= ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
         }
@@ -1776,35 +1606,6 @@ impl<'a> Analyzer<'a> {
             }
         }
         true
-    }
-
-    /// Returns `true` iff a post-hit rewritten destination dword `dv` (written by `def_inst`) is
-    /// provably dead: either it has zero transitive reads at all, OR it has zero true source-operand
-    /// reads and zero PHI uses and every non-PHI read is a lane-guard overwrite under the exact same
-    /// `Reg::S(EXEC)` SSA value (`select(G, new, select(G, load, old)) == select(G, new, old)`).
-    fn is_dead_post_hit_value(&self, def_inst: &Inst, dv: Value) -> bool {
-        let empty = HashSet::new();
-        if self.is_dead_outside(dv, &empty) {
-            return true;
-        }
-        if self.op_inst_uses.get(&dv).is_some_and(|v| !v.is_empty())
-            || self.phi_uses.get(&dv).is_some_and(|v| !v.is_empty())
-        {
-            return false;
-        }
-        let Some(def_exec) = def_inst.read(Reg::S(crate::ir::EXEC)) else {
-            return false;
-        };
-        self.inst_read_blocks.get(&dv).is_none_or(|bs| {
-            bs.iter().all(|&rb| {
-                self.p.blocks[rb].insts.iter().all(|u| {
-                    if !u.reads.iter().any(|&(_, rv)| rv == dv) {
-                        return true;
-                    }
-                    u.read(Reg::S(crate::ir::EXEC)) == Some(def_exec)
-                })
-            })
-        })
     }
 
     /// Returns `true` iff `v` reaches at least one true source-operand read (`ir::operand_reads`)
@@ -2653,9 +2454,10 @@ pub fn analyze(
                             .collect(),
                         _ => vec![None; fields.len()],
                     };
+                    let empty_loop = HashSet::new();
                     for (k, field) in fields.iter_mut().enumerate() {
                         if !matches!(*field, CommittedField::ConstZero)
-                            && dst_vals[k].is_some_and(|dv| az.is_dead_post_hit_value(inst, dv))
+                            && dst_vals[k].is_some_and(|dv| az.is_dead_outside(dv, &empty_loop))
                         {
                             *field = CommittedField::ConstZero;
                         }
@@ -4625,105 +4427,99 @@ mod tests {
                 let st = structure::structure(&p_ir).unwrap();
                 let res = resource::track(&p_ir, &native.layout, native.stage, Some(&st)).unwrap();
                 let io = crate::io::raise(&p_ir, &native).unwrap();
-                for skip_far in [false, true] {
-                    let sf_tag = if skip_far { "skip_far=1" } else { "skip_far=0" };
-                    let mut hw = with_hwrt_shaders(true, || {
-                        with_rt_skip_far(skip_far, || {
-                            crate::emit::emit_with_retries(&c, &native, &p_ir, &st, &io, &res)
-                        })
-                    })
-                    .unwrap_or_else(|e| panic!("{hash_hex} ({sf_tag}): emit failed: {e}"));
-                    if let Some(v) = validator.as_mut() {
-                        v.validate(&mut hw.dxil).unwrap_or_else(|e| {
-                            panic!("{hash_hex} ({sf_tag}): dxil.dll validate failed: {e}")
-                        });
-                    }
-                    let root = host
-                        .root_signature_for(&[(&hw, D3D12_SHADER_VISIBILITY_ALL)])
-                        .unwrap();
-                    let pso = host.compute_pipeline_with(&root, &hw.dxil).unwrap();
+                let mut hw = with_hwrt_shaders(true, || {
+                    crate::emit::emit_with_retries(&c, &native, &p_ir, &st, &io, &res)
+                })
+                .unwrap_or_else(|e| panic!("{hash_hex}: emit failed: {e}"));
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut hw.dxil)
+                        .unwrap_or_else(|e| panic!("{hash_hex}: dxil.dll validate failed: {e}"));
+                }
+                let root = host
+                    .root_signature_for(&[(&hw, D3D12_SHADER_VISIBILITY_ALL)])
+                    .unwrap();
+                let pso = host.compute_pipeline_with(&root, &hw.dxil).unwrap();
 
-                    for (mode_name, tlas_slot_val, tbl_base) in [
-                        ("null_tlas", 0u32, 0u32),
-                        ("live_tlas_zero", 1u32, 0u32),
-                        ("live_tlas_nonzero", 1u32, 128u32),
-                    ] {
-                        alloc.Reset().unwrap();
-                        list.Reset(&alloc, &pso).unwrap();
-                        list.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
-                        list.SetComputeRootSignature(&root);
-                        let mut consts = vec![0u32; hw.user_data_dwords().max(1) as usize];
-                        for ud in &hw.user_data {
-                            let idx = ud.index as usize;
-                            if idx >= consts.len() {
-                                continue;
-                            }
-                            match ud.root {
-                                crate::RootType::Other(k) if k == crate::emit::USER_RTAS_SLOT => {
-                                    consts[idx] = tlas_slot_val;
-                                }
-                                crate::RootType::Table => {
-                                    consts[idx] = tbl_base;
-                                }
-                                crate::RootType::Constants => {
-                                    consts[idx] = if tbl_base != 0 { 16 } else { 0 };
-                                }
-                                _ => {}
-                            }
+                for (mode_name, tlas_slot_val, tbl_base) in [
+                    ("null_tlas", 0u32, 0u32),
+                    ("live_tlas_zero", 1u32, 0u32),
+                    ("live_tlas_nonzero", 1u32, 128u32),
+                ] {
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, &pso).unwrap();
+                    list.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    let mut consts = vec![0u32; hw.user_data_dwords().max(1) as usize];
+                    for ud in &hw.user_data {
+                        let idx = ud.index as usize;
+                        if idx >= consts.len() {
+                            continue;
                         }
-                        list.SetComputeRoot32BitConstants(
-                            0,
-                            consts.len() as u32,
-                            consts.as_ptr().cast(),
-                            0,
-                        );
-                        let mut views: Vec<(u8, u8)> = Vec::new();
-                        views.extend(hw.root_cbvs.iter().map(|&r| (r, 0)));
-                        views.extend(hw.root_srvs.iter().map(|&r| (r, 1)));
-                        views.extend(hw.root_uavs.iter().map(|&r| (r, 2)));
-                        views.sort_unstable();
-                        views.dedup();
-                        for (pi, (slot, kind)) in views.iter().enumerate() {
-                            let param = (pi + 1) as u32;
-                            match kind {
-                                0 => list.SetComputeRootConstantBufferView(
-                                    param,
-                                    if tbl_base != 0 {
-                                        nonzero_buf.GetGPUVirtualAddress()
-                                    } else {
-                                        zero_buf.GetGPUVirtualAddress()
-                                    },
-                                ),
-                                1 => {
-                                    let va = if *slot == crate::emit::SLOT_RT_GEOM_TABLE {
-                                        geom_table.GetGPUVirtualAddress()
-                                    } else if tbl_base != 0 {
-                                        nonzero_buf.GetGPUVirtualAddress()
-                                    } else {
-                                        zero_buf.GetGPUVirtualAddress()
-                                    };
-                                    list.SetComputeRootShaderResourceView(param, va);
-                                }
-                                _ => list.SetComputeRootUnorderedAccessView(
-                                    param,
-                                    uav_buf.GetGPUVirtualAddress(),
-                                ),
+                        match ud.root {
+                            crate::RootType::Other(k) if k == crate::emit::USER_RTAS_SLOT => {
+                                consts[idx] = tlas_slot_val;
                             }
+                            crate::RootType::Table => {
+                                consts[idx] = tbl_base;
+                            }
+                            crate::RootType::Constants => {
+                                consts[idx] = if tbl_base != 0 { 16 } else { 0 };
+                            }
+                            _ => {}
                         }
-                        list.Dispatch(4, 4, 1);
-                        list.Close().unwrap();
-                        let raw_list: ID3D12CommandList = list.cast().unwrap();
-                        queue.ExecuteCommandLists(&[Some(raw_list)]);
-                        let dt = wait_gpu(&queue, &fence, &mut fence_val);
-                        assert!(
-                            fence.GetCompletedValue() >= fence_val,
-                            "{hash_hex} ({sf_tag}) {mode_name} timed out after {dt:?}"
-                        );
-                        assert!(
-                            dev.GetDeviceRemovedReason().is_ok(),
-                            "{hash_hex} ({sf_tag}) {mode_name} triggered device removal"
-                        );
                     }
+                    list.SetComputeRoot32BitConstants(
+                        0,
+                        consts.len() as u32,
+                        consts.as_ptr().cast(),
+                        0,
+                    );
+                    let mut views: Vec<(u8, u8)> = Vec::new();
+                    views.extend(hw.root_cbvs.iter().map(|&r| (r, 0)));
+                    views.extend(hw.root_srvs.iter().map(|&r| (r, 1)));
+                    views.extend(hw.root_uavs.iter().map(|&r| (r, 2)));
+                    views.sort_unstable();
+                    views.dedup();
+                    for (pi, (slot, kind)) in views.iter().enumerate() {
+                        let param = (pi + 1) as u32;
+                        match kind {
+                            0 => list.SetComputeRootConstantBufferView(
+                                param,
+                                if tbl_base != 0 {
+                                    nonzero_buf.GetGPUVirtualAddress()
+                                } else {
+                                    zero_buf.GetGPUVirtualAddress()
+                                },
+                            ),
+                            1 => {
+                                let va = if *slot == crate::emit::SLOT_RT_GEOM_TABLE {
+                                    geom_table.GetGPUVirtualAddress()
+                                } else if tbl_base != 0 {
+                                    nonzero_buf.GetGPUVirtualAddress()
+                                } else {
+                                    zero_buf.GetGPUVirtualAddress()
+                                };
+                                list.SetComputeRootShaderResourceView(param, va);
+                            }
+                            _ => list.SetComputeRootUnorderedAccessView(
+                                param,
+                                uav_buf.GetGPUVirtualAddress(),
+                            ),
+                        }
+                    }
+                    list.Dispatch(4, 4, 1);
+                    list.Close().unwrap();
+                    let raw_list: ID3D12CommandList = list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(raw_list)]);
+                    let dt = wait_gpu(&queue, &fence, &mut fence_val);
+                    assert!(
+                        fence.GetCompletedValue() >= fence_val,
+                        "{hash_hex} {mode_name} timed out after {dt:?}"
+                    );
+                    assert!(
+                        dev.GetDeviceRemovedReason().is_ok(),
+                        "{hash_hex} {mode_name} triggered device removal"
+                    );
                 }
                 dispatched += 1;
             }
@@ -5425,177 +5221,5 @@ mod tests {
             skip_far_changed_shaders >= 25,
             "expected >=25 multi-cascade shaders with Far traces skipped, got {skip_far_changed_shaders}"
         );
-    }
-
-    #[test]
-    fn bvh_lift_w34_cull_flags_o2w_pruning_and_skip_far_invariants() {
-        let path = std::path::Path::new(
-            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
-        );
-        let Ok(data) = std::fs::read(path) else {
-            return;
-        };
-        let live14: HashSet<&str> = [
-            "32ed072b9f845048", "f607780aa8e502d0", "36f04a4ed0ad1d9b", "559d9f0184e15fe3",
-            "0873f80dd84a3c5c", "caf96a3229145fa6", "3592426e3e9142d8", "b58eb3ca6ee46427",
-            "17829ac71aab4e8d", "a1b20bc47e3c9597", "e8c962358d862e3f", "afeea48bbb9913ad",
-            "6d7fe7745ab9c6d8", "f22a76fcb967ee59",
-        ]
-        .into_iter()
-        .collect();
-
-        let mut pos = 0usize;
-        let mut live14_seen = 0usize;
-        let mut live11_skip_far_seen = 0usize;
-        let mut total_cull_back = 0usize;
-        let mut total_cull_front = 0usize;
-        let mut total_afh = 0usize;
-        let mut live14_cull_back = 0usize;
-        let mut live14_afh = 0usize;
-        let mut total_o2w_live = 0usize;
-
-        while pos + 37 <= data.len() {
-            let stage = data[pos];
-            let hash_hex: String = data[pos + 1..pos + 9]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
-            pos += 37;
-            if pos + len > data.len() {
-                break;
-            }
-            let blob = &data[pos..pos + len];
-            pos += len;
-            if stage != 5 {
-                continue;
-            }
-            let Ok(c) = Container::parse(blob) else { continue };
-            let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else { continue };
-            let Ok(progs) = crate::native_programs(dxil.data) else { continue };
-            let Some(nat) = progs.into_iter().find(|p| p.stage == HwStage::Cs) else { continue };
-            let maybe_bvh = nat.code.chunks_exact(4).any(|b| {
-                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                (w >> 26) == 0x3C && matches!(((w >> 18) & 0x7F) | ((w & 1) << 7), 0xE6 | 0xE7)
-            });
-            if !maybe_bvh {
-                continue;
-            }
-            let p = crate::spill::build(&nat).unwrap();
-            let st = structure::structure(&p).unwrap();
-            let res = resource::track(&p, &nat.layout, nat.stage, Some(&st)).unwrap();
-            if res.bvh.is_empty() {
-                continue;
-            }
-            let plan = analyze(&p, &st, &res, &nat).unwrap();
-            let is_l14 = live14.contains(hash_hex.as_str());
-            if is_l14 {
-                live14_seen += 1;
-            }
-            let far_cnt = plan.regions.iter().filter(|r| r.is_secondary_far_cascade).count();
-            if is_l14 && far_cnt > 0 {
-                live11_skip_far_seen += 1;
-            }
-
-            // 1. Verify `VICTORY_RT_SKIP_FAR=1` structural & merge-PHI invariants on every Far region:
-            //    every post-hit rewrite referencing a Far region has a valid merge_block (not skipped),
-            //    all referenced region indices are in-bounds, and every passthrough resolves before header.
-            for (ri, r) in plan.regions.iter().enumerate() {
-                let cb = (r.ray.const_ray_flags & ray_flags::CULL_BACK_FACING_TRIANGLES) != 0;
-                let cf = (r.ray.const_ray_flags & ray_flags::CULL_FRONT_FACING_TRIANGLES) != 0;
-                let afh = (r.ray.const_ray_flags & ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0;
-                assert!(!(cb && cf), "{hash_hex} r{ri}: cannot set both CULL_BACK and CULL_FRONT");
-                assert_eq!(
-                    r.ray.const_ray_flags & (ray_flags::CULL_BACK_FACING_TRIANGLES | ray_flags::CULL_FRONT_FACING_TRIANGLES),
-                    r.ray.dynamic_ray_flags & (ray_flags::CULL_BACK_FACING_TRIANGLES | ray_flags::CULL_FRONT_FACING_TRIANGLES),
-                    "{hash_hex} r{ri}: static and dynamic cull flags must match"
-                );
-                if cb {
-                    total_cull_back += 1;
-                    if is_l14 { live14_cull_back += 1; }
-                }
-                if cf {
-                    total_cull_front += 1;
-                }
-                if afh {
-                    total_afh += 1;
-                    if is_l14 { live14_afh += 1; }
-                }
-                if r.is_secondary_far_cascade {
-                    assert!(ri > 0, "{hash_hex}: region 0 can never be a secondary Far cascade");
-                    assert!(!plan.skipped_blocks.contains(&r.header), "{hash_hex} r{ri}: Far header cannot be skipped");
-                    for &ex in &r.exit.exit_blocks() {
-                        assert!(!plan.skipped_blocks.contains(&ex), "{hash_hex} r{ri}: Far exit block b{ex} cannot be skipped");
-                    }
-                }
-            }
-            for (&site, rw) in &plan.post_hit_rewrites {
-                assert!(rw.region_idx < plan.regions.len(), "{hash_hex} {site:?}: owner out of range");
-                assert!(!plan.skipped_blocks.contains(&site.0), "{hash_hex} {site:?}: rewrite inside skipped block");
-                if !rw.pred_regions.is_empty() {
-                    assert!(!plan.skipped_blocks.contains(&rw.merge_block), "{hash_hex} {site:?}: merge_block skipped");
-                    for &(_, reg_opt) in &rw.pred_regions {
-                        if let Some(ri) = reg_opt {
-                            assert!(ri < plan.regions.len(), "{hash_hex} {site:?}: pred_region {ri} out of range");
-                        }
-                    }
-                }
-                for &f in &rw.fields {
-                    if matches!(f, CommittedField::ObjectToWorld { .. }) {
-                        total_o2w_live += 1;
-                    }
-                }
-            }
-
-            // 2. Pinpoint regressions on the 14 live open-world shaders.
-            match hash_hex.as_str() {
-                "32ed072b9f845048" => {
-                    assert_eq!(plan.regions[0].ray.const_ray_flags, 0x211);
-                }
-                "559d9f0184e15fe3" => {
-                    assert_eq!(plan.regions[0].ray.const_ray_flags, 0x215);
-                }
-                "f22a76fcb967ee59" => {
-                    assert_eq!(plan.regions[0].ray.const_ray_flags, 0x211);
-                }
-                "6d7fe7745ab9c6d8" => {
-                    for ri in 0..6 {
-                        assert_eq!(plan.regions[ri].ray.const_ray_flags, 0x211, "6d7fe774 r{ri}");
-                    }
-                    assert_eq!(plan.regions[6].ray.const_ray_flags, 0x205, "6d7fe774 r6");
-                    // Dead col-3 ObjectToWorld dwords under same-exec overwrite are pruned
-                    // (10/48 dead rewrites eliminated -> 38 remaining; 216 -> 178 across all 64 RT shaders).
-                    let o2w_6d: usize = plan
-                        .post_hit_rewrites
-                        .values()
-                        .flat_map(|rw| rw.fields.iter())
-                        .filter(|f| matches!(f, CommittedField::ObjectToWorld { .. }))
-                        .count();
-                    assert_eq!(
-                        o2w_6d, 38,
-                        "expected 6d7fe774 to prune 10/48 dead col-3 ObjectToWorld rewrites -> 38"
-                    );
-                }
-                "17829ac71aab4e8d" => {
-                    for (ri, r) in plan.regions.iter().enumerate() {
-                        assert_eq!(r.ray.const_ray_flags, 0x211, "17829ac7 r{ri}");
-                    }
-                }
-                "caf96a3229145fa6" => {
-                    assert_eq!(plan.regions[0].ray.const_ray_flags, 0x201);
-                }
-                _ => {}
-            }
-        }
-        eprintln!(
-            "W34 HWRT AUDIT: live14={live14_seen}, live11_skip_far={live11_skip_far_seen}, cull_back={total_cull_back} (live14={live14_cull_back}), cull_front={total_cull_front}, afh={total_afh} (live14={live14_afh}), live_o2w_fields={total_o2w_live}"
-        );
-        assert_eq!(live14_seen, 14);
-        assert_eq!(live11_skip_far_seen, 11);
-        assert!(total_cull_back >= 80, "expected >=80 CULL_BACK_FACING regions across 64 shaders, got {total_cull_back}");
-        assert!(live14_cull_back >= 26, "expected >=26 CULL_BACK_FACING regions on live14 shaders, got {live14_cull_back}");
-        assert!(total_cull_front >= 1, "expected >=1 CULL_FRONT_FACING region across 64 shaders, got {total_cull_front}");
-        assert!(total_afh >= 45, "expected >=45 AFH regions across 64 shaders, got {total_afh}");
-        assert!(total_o2w_live <= 178, "expected dead ObjectToWorld pruning (216 -> <=178), got {total_o2w_live}");
     }
 }

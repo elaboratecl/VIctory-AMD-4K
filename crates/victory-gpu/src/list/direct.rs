@@ -245,11 +245,17 @@ impl DirectState {
         }
     }
 
-    /// Releases single-writer ownership on `Close`, verifying in debug builds that
-    /// the closing thread matches the recording owner (or that the list was untouched).
-    /// Returns `true` if this call transitioned the list from open to closed.
+    /// Transitions the list from open to closed atomically, returning `true` only
+    /// on the open -> closed transition (making repeated `Close()` idempotent).
     #[inline(always)]
-    pub(super) fn release_on_close(&self) -> bool {
+    pub(super) fn mark_closed(&self) -> bool {
+        !self.closed.swap(true, AcqRel)
+    }
+
+    /// Releases single-writer ownership after `host.close()` completes, verifying
+    /// in debug builds that the closing thread matches the recording owner (or 0).
+    #[inline(always)]
+    pub(super) fn release_owner(&self) {
         #[cfg(debug_assertions)]
         {
             let tid = current_tid();
@@ -263,6 +269,14 @@ impl DirectState {
         {
             self.owner_tid.store(0, Release);
         }
+    }
+
+    /// Marks the list closed and clears thread ownership when detached during
+    /// `ExecuteCommandLists` (which may run on a different thread than recording).
+    /// Returns `true` if the list was still open and its `HostList` needs `close()`.
+    #[inline(always)]
+    pub(super) fn force_close_on_detach(&self) -> bool {
+        self.owner_tid.store(0, Release);
         !self.closed.swap(true, AcqRel)
     }
 
@@ -347,10 +361,14 @@ extern "system" fn close(this: This) -> HRESULT {
     if !this.is_null() {
         // SAFETY: `this` is one of our Direct-to-COM `List`s.
         let list = unsafe { &*this.cast::<List>() };
-        if list.direct.release_on_close()
-            && let Some(host) = list.host.as_ref()
-        {
-            host.close();
+        if !list.direct.is_closed() {
+            list.direct.check_owner();
+            if list.direct.mark_closed()
+                && let Some(host) = list.host.as_ref()
+            {
+                host.close();
+            }
+            list.direct.release_owner();
         }
     }
     DIRECT_COM_TIER_A_CALLS.fetch_add(1, Relaxed);
@@ -360,7 +378,7 @@ extern "system" fn close(this: This) -> HRESULT {
 }
 
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
-    if allocator.is_null() {
+    if this.is_null() || allocator.is_null() {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's Direct-to-COM list Reset");
@@ -388,19 +406,21 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if !had_host {
         list.host = fresh_list();
     }
-    if let Some(host) = list.host.as_ref() {
-        if had_host {
-            // D3D12 requires a list to be closed before Reset(); if the title
-            // abandoned an open list without calling Close(), close it first.
-            if !was_closed {
-                host.close();
-            }
-            host.reset();
+    if let Some(host) = list.host.as_ref()
+        && had_host
+    {
+        // D3D12 requires a list to be closed before Reset(); if the title
+        // abandoned an open list without calling Close(), close it first.
+        if !was_closed {
+            host.close();
         }
-        // SAFETY: single-writer title thread owns `this` during `Reset`.
-        unsafe {
-            list.direct.with_state_unchecked(|state| state.reset(pipeline));
-        }
+        host.reset();
+    }
+    // Always reset draw::State even if `fresh_list()` returned None so stale
+    // pipeline, render target, and descriptor-table state never leaks across Reset.
+    // SAFETY: single-writer title thread owns `this` during `Reset`.
+    unsafe {
+        list.direct.with_state_unchecked(|state| state.reset(pipeline));
     }
     crate::pipeline::bound(pipeline);
     DIRECT_COM_LISTS.fetch_add(1, Relaxed);
@@ -618,7 +638,7 @@ extern "system" fn targets(
     // SAFETY: the title passes a depth handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
     let n = count as usize;
-    if one_range != 0 && !handles.is_null() {
+    if one_range != 0 && count > 0 && !handles.is_null() {
         // SAFETY: the title passes the first handle of a contiguous 128B-stride range.
         let first = unsafe { *handles };
         if n <= 8 {
@@ -885,6 +905,19 @@ pub(super) static DIRECT_COM_FUNCTIONS: Table<160> = Table(table(false));
 /// Newer Scarlett-SDK Direct-to-COM vtable (`+2` shift for slots `>= 59` + slots `142/146/148`).
 pub(super) static NEWER_DIRECT_COM_FUNCTIONS: Table<160> = Table(table(true));
 
+/// Test helper creating a Direct-to-COM `List` of any `kind` without needing
+/// the global `VICTORY_DIRECT_COM` env var to be set at process startup.
+#[cfg(test)]
+pub(crate) fn test_direct_list(kind: u32) -> This {
+    let mut list = std::ptr::null();
+    let boxed = super::boxed_direct(kind, std::ptr::null());
+    assert_eq!(
+        object::hand_out(LIST, boxed, &LIST_IIDS[1], &LIST_IIDS, &mut list),
+        S_OK
+    );
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1108,6 +1141,127 @@ mod tests {
         assert!(after.direct_com_tier_a_calls >= before.direct_com_tier_a_calls + 5);
         assert!(after.direct_com_tier_bc_calls >= before.direct_com_tier_bc_calls + 1);
 
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    /// Exercises `VICTORY_DIRECT_COM=all` graphics (`KIND_DIRECT`) recording,
+    /// `OMSetRenderTargets` edge cases (`one_range=1` with `count=0` non-null sentinel),
+    /// cross-thread `detach_direct` of an unclosed list (`force_close_on_detach`),
+    /// DXR `enqueue_build_rtas` / `enqueue_copy_rtas` + `ListRtasFlight` handoff and
+    /// `Reset()` cancellation, and `wait_value` `cut_list` / `detach_parts` cleanup.
+    #[test]
+    fn direct_com_all_graphics_rtas_flight_and_detach_cleanup() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, KIND_DIRECT, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+
+        let list = test_direct_list(KIND_DIRECT);
+        assert!(super::is_direct_com(list));
+
+        let close_fn = crate::object::slot::<extern "system" fn(This) -> HRESULT>(list, 0x48);
+        let reset_fn = crate::object::slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
+        let topo_fn = crate::object::slot::<extern "system" fn(This, u32)>(list, 0xa0);
+        let vp_fn = crate::object::slot::<extern "system" fn(This, u32, *const D3D12_VIEWPORT)>(list, 0xa8);
+        let sc_fn = crate::object::slot::<extern "system" fn(This, u32, *const RECT)>(list, 0xb0);
+        let blend_fn = crate::object::slot::<extern "system" fn(This, *const [f32; 4])>(list, 0xb8);
+        let stencil_fn = crate::object::slot::<extern "system" fn(This, u32)>(list, 0xc0);
+        let ib_fn = crate::object::slot::<extern "system" fn(This, *const IndexView)>(list, 0x178);
+        let vb_fn = crate::object::slot::<extern "system" fn(This, u32, u32, *const VertexView)>(list, 0x180);
+        let om_rt_fn =
+            crate::object::slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(list, 0x190);
+
+        // 1. Graphics Tier-A / Tier-BC calls + `OMSetRenderTargets(0, dangling_non_null, one_range=1, null)`.
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1280.0,
+            Height: 720.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let sc = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+        let bf = [1.0f32, 0.5, 0.25, 1.0];
+        topo_fn(list, 4);
+        vp_fn(list, 1, &vp);
+        sc_fn(list, 1, &sc);
+        blend_fn(list, &bf);
+        stencil_fn(list, 0xff);
+        ib_fn(list, std::ptr::null());
+        vb_fn(list, 0, 1, std::ptr::null());
+        // Sentinel non-null pointer with count == 0 and one_range == 1 must never dereference!
+        om_rt_fn(list, 0, 0x10usize as *const u64, 1, std::ptr::null());
+        om_rt_fn(list, 0, std::ptr::null(), 0, std::ptr::null());
+
+        // 2. Verify DXR RTAS IAT entrypoints route directly to `HostList` (never into `thin::Front::words`)
+        //    and survive `Close` -> `detach_direct` cleanly.
+        let hdr = crate::rtas::EncodedRtasBuildHeader {
+            dest_va: 0,
+            src_va: 0,
+            scratch_va: 0,
+            instance_descs_va: 0,
+            kind: 1,
+            flags: 0,
+            num_descs: 0,
+            geom_count: 0,
+        };
+        crate::list::thin::enqueue_build_rtas(list, &hdr, &[], false);
+        crate::list::thin::enqueue_copy_rtas(list, 0, 0, 0);
+
+        // 3. Cross-thread `detach_direct` on an UNCLOSED Direct-to-COM list must auto-close
+        //    cleanly via `force_close_on_detach` without tripping same-thread `Close()` asserts.
+        let list_addr = list as usize;
+        let detached_count = std::thread::spawn(move || {
+            let l = list_addr as This;
+            let (taken, order) = super::detach_direct(&[l]);
+            let n = taken.len();
+            assert_eq!(order.len(), n);
+            drop(taken);
+            n
+        })
+        .join()
+        .expect("cross-thread detach_direct of unclosed Direct-to-COM list must succeed");
+        if crate::host::host().is_some() {
+            assert_eq!(detached_count, 1);
+        }
+
+        // 4. Reset after detach re-acquires a fresh HostList and clears draw state cleanly.
+        assert_eq!(reset_fn(list, allocator, null), S_OK);
+        assert_eq!(reset_fn(std::ptr::null(), allocator, null), E_INVALIDARG);
+        assert_eq!(reset_fn(list, std::ptr::null(), null), E_INVALIDARG);
+
+        // 5. Exercise `ListRtasFlight` attachment + Reset() cancellation and `detach_direct` handoff.
+        if let Some(hl) = super::host_list(list) {
+            assert!(hl.take_rtas_flight().is_none());
+            // Empty flight is ignored cleanly.
+            hl.append_rtas_flight(crate::rtas::ListRtasFlight::default());
+            assert!(hl.take_rtas_flight().is_none());
+        }
+
+        // 6. Exercise `wait_value` (`cut_list`) on a Direct-to-COM list + `detach_parts`.
+        let mem_val: u64 = 0;
+        let wait_slot = if crate::device::newer() { 73 * 8 } else { 71 * 8 };
+        let wait_fn = crate::object::slot::<extern "system" fn(This, u64, u32, u64)>(list, wait_slot);
+        wait_fn(list, (&raw const mem_val) as u64, 7, 1);
+        assert_eq!(close_fn(list), S_OK);
+        if crate::queue::cuts() && crate::host::host().is_some() {
+            assert!(super::cut_list(list), "Direct-to-COM list with wait_value must report cut_list=true");
+            let parts = super::detach_parts(&[list]);
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].0.len(), 1, "expected 1 ValueWait gating the Direct-to-COM part");
+            assert_eq!(parts[0].1.len(), 1);
+            assert_eq!(parts[0].2, [0]);
+            drop(parts);
+            assert!(!super::cut_list(list), "detach_parts must clear cut_list state");
+        }
+
+        // 7. Reset + Close + Release cleanly.
+        assert_eq!(reset_fn(list, allocator, null), S_OK);
+        assert_eq!(close_fn(list), S_OK);
         let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);

@@ -1286,7 +1286,12 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && !s.data_ptr().is_null() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| {
+        s.place.is_none()
+            && !s.is_rebar_wc()
+            && !s.data_ptr().is_null()
+            && s.watched.load(Ordering::Relaxed) == 1
+    });
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -2590,12 +2595,25 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
     let scans = work
         .iter()
         .map(|(shadow, address, end)| {
+            if shadow.in_place() || shadow.rebar_slice.is_some() {
+                if shadow.is_rebar_wc() {
+                    crate::rebar_arena::note_cpu_read_guard_hit();
+                }
+                return (0, 0, 0, 0, 0, false);
+            }
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data_ptr() as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
-                None => (0, 0, 0, 0, 0),
+                Some(before) => (
+                    shadow.data_ptr() as usize,
+                    before.as_ptr() as usize,
+                    shadow.start as usize,
+                    from,
+                    to,
+                    shadow.mapped,
+                ),
+                None => (0, 0, 0, 0, 0, false),
             }
         })
         .collect();
@@ -2603,17 +2621,18 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
-/// are, the title address the copy starts at, offsets from and to): the
+/// are, the title address the copy starts at, offsets from and to, and whether
+/// the source is a legacy WC BAR mapping): the
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
 /// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
-fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize, bool)>) -> Vec<Vec<(usize, usize)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
+    // A job's part of a scan: the scan, then which and place, plus WC flag.
+    type Part = (usize, usize, usize, usize, usize, usize, usize, bool);
     let found: Mutex<Found> = Mutex::default();
     let mut groups: Vec<Vec<Part>> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
@@ -2625,7 +2644,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
     };
     let count = scans.len();
-    for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
+    for (which, (data, before, start, from, to, wc_mapped)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
@@ -2637,7 +2656,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, which, place, wc_mapped));
             bytes += next - at;
             place += 1;
             at = next;
@@ -2651,22 +2670,33 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     let run_group = |i: usize| {
         let g = &groups[i];
         let mut mine: Found = Vec::with_capacity(g.len());
-        for &(data, before, start, from, to, which, place) in g {
+        let mut wc_stage: Vec<u8> = Vec::new();
+        for &(data, before, start, from, to, which, place, wc_mapped) in g {
             let mut pieces = Vec::new();
             let mut at = from;
+            if wc_mapped {
+                crate::rebar_arena::note_cpu_read_guard_hit();
+                wc_stage.resize(PIECE, 0);
+            }
             while at < to {
                 let n = (PIECE - (start + at) % PIECE).min(to - at);
                 // SAFETY: inside the copy's mapping and its snapshot
                 // (which holds the copy's bytes at the copy's offsets);
                 // nothing writes either while a submission's results
                 // are compared.
-                let (now, old) = unsafe {
-                    (
-                        std::slice::from_raw_parts((data + at) as *const u8, n),
-                        std::slice::from_raw_parts((before + at) as *const u8, n),
-                    )
+                let old = unsafe { std::slice::from_raw_parts((before + at) as *const u8, n) };
+                let differs = if wc_mapped {
+                    // Stage WC BAR via `vmovntdqa` (`454 MB/s`) instead of scalar/AVX2 WC reads.
+                    // SAFETY: `data + at` is readable for `n <= PIECE` bytes.
+                    unsafe {
+                        crate::rebar_arena::read_wc_nt(wc_stage.as_mut_ptr(), (data + at) as *const u8, n);
+                    }
+                    &wc_stage[..n] != old
+                } else {
+                    let now = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
+                    now != old
                 };
-                if now != old {
+                if differs {
                     pieces.push((at, n));
                 }
                 at += n;
@@ -2787,7 +2817,7 @@ mod wide_tests {
         let mut wanted = Vec::new();
         for start in [0usize, 4096, PIECE - 16, 0xd_b790_df00] {
             for (from, to) in [(0, len), (0, 1), (1, 2), (PIECE - 1, PIECE + 1), (3 * PIECE, 3 * PIECE), (12345, len - 1), (WIDE_JOB - 3, 2 * WIDE_JOB + 10)] {
-                scans.push((data, before, start, from, to));
+                scans.push((data, before, start, from, to, false));
                 let mut pieces = Vec::new();
                 let mut at = from;
                 while at < to {
@@ -2801,7 +2831,7 @@ mod wide_tests {
             }
         }
         // A scan of nothing (a range whose snapshot is gone).
-        scans.push((0, 0, 0, 0, 0));
+        scans.push((0, 0, 0, 0, 0, false));
         wanted.push(Vec::new());
         assert_eq!(find_pieces(scans), wanted);
     }
@@ -4419,9 +4449,12 @@ pub(crate) fn let_go_idle() {
         }
         let mut eligible_shared: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
         let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
+        let mut eligible_rebar: Vec<(u64, (u64, u64))> = Vec::new();
         let mut eligible_inplace: Vec<(u64, (u64, u64))> = Vec::new();
         let mut gone_keys: Vec<(u64, u64)> = Vec::new();
         let mut unmapped_checks = 0usize;
+        let pool4_pressure = vram_critical || card_over || crate::rebar_arena::pool4_is_pressured();
+        let rebar_idle_ms = vram_idle_ms.max(60_000);
         let inplace_idle_ms = if critical || shared_pct >= 64 {
             8_000
         } else if shared_pct >= 58 {
@@ -4449,48 +4482,69 @@ pub(crate) fn let_go_idle() {
             }
             let used = s.used.load(Ordering::Relaxed);
             let rebar_slice = s.rebar_slice.is_some();
-            let vram_only = s.card_direct() || s.mapped || rebar_slice;
+            let vram_only = s.card_direct() || s.mapped;
             let in_place = s.place.is_some();
             // `RebarSlabPool` slices share a 256 MiB whole-slab `ID3D12Resource`,
-            // so `references(&s.buffer)` is >= 2 across live slices; never unpin
-            // the shared slab buffer and retire idle slices via `host::retire`.
-            if !rebar_slice {
-                let refs = crate::host::references(&s.buffer);
-                if refs != 1 {
-                    if refs > 1 && to_unpin.len() < 128 && (unmapped_checks < 256 || !merged_unmapped.is_empty()) {
-                        let idle_here = if vram_only {
-                            crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
-                        } else if in_place {
-                            crate::host::long_ago(used, inplace_idle_ms, IDLE_FRAMES)
-                        } else {
-                            crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES)
-                        };
-                        // Only unpin `LOOSE` windows whose actually asked span was
-                        // unmapped/remapped so live bindless buffers are never nulled out.
-                        if idle_here || (in_place && !merged_unmapped.is_empty()) {
-                            let (lo, hi) = asked_span(
-                                s.start,
-                                s.len,
-                                s.asked[0].load(Ordering::Relaxed),
-                                s.asked[1].load(Ordering::Relaxed),
-                            );
-                            let dead = (in_place
+            // so `references(&s.buffer)` is >= 2 across live slices. Never churn live
+            // Pool-4 slices while VRAM is healthy: only retire slices whose backing
+            // title span was unmapped/uncommitted, or drip-evict long-idle (>= 60s)
+            // slices under genuine VRAM / Pool-4 pressure.
+            if rebar_slice {
+                let (lo, hi) = asked_span(
+                    s.start,
+                    s.len,
+                    s.asked[0].load(Ordering::Relaxed),
+                    s.asked[1].load(Ordering::Relaxed),
+                );
+                let dead = span_covered_by_unmapped(lo, hi, &merged_unmapped)
+                    || (crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
+                        && unmapped_checks < 256
+                        && {
+                            unmapped_checks += 1;
+                            loose_asked_uncommitted(s)
+                        });
+                if dead {
+                    gone_keys.push(key);
+                } else if pool4_pressure && crate::host::long_ago(used, rebar_idle_ms, IDLE_FRAMES) {
+                    eligible_rebar.push((used, key));
+                }
+                continue;
+            }
+            let refs = crate::host::references(&s.buffer);
+            if refs != 1 {
+                if refs > 1 && to_unpin.len() < 128 && (unmapped_checks < 256 || !merged_unmapped.is_empty()) {
+                    let idle_here = if vram_only {
+                        crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES)
+                    } else if in_place {
+                        crate::host::long_ago(used, inplace_idle_ms, IDLE_FRAMES)
+                    } else {
+                        crate::host::long_ago(used, idle_ms.max(8_000), IDLE_FRAMES)
+                    };
+                    // Only unpin `LOOSE` windows whose actually asked span was
+                    // unmapped/remapped so live bindless buffers are never nulled out.
+                    if idle_here || (in_place && !merged_unmapped.is_empty()) {
+                        let (lo, hi) = asked_span(
+                            s.start,
+                            s.len,
+                            s.asked[0].load(Ordering::Relaxed),
+                            s.asked[1].load(Ordering::Relaxed),
+                        );
+                        let dead = (in_place
+                            && (span_covered_by_unmapped(lo, hi, &merged_unmapped)
+                                || (inplace_pressure && span_overlaps_unmapped(lo, hi, &merged_unmapped))))
+                            || (idle_here
                                 && (span_covered_by_unmapped(lo, hi, &merged_unmapped)
-                                    || (inplace_pressure && span_overlaps_unmapped(lo, hi, &merged_unmapped))))
-                                || (idle_here
-                                    && (span_covered_by_unmapped(lo, hi, &merged_unmapped)
-                                        || (unmapped_checks < 256 && {
-                                            unmapped_checks += 1;
-                                            loose_asked_uncommitted(s)
-                                        })));
-                            if dead {
-                                use windows::core::Interface;
-                                to_unpin.insert(s.buffer.as_raw() as usize);
-                            }
+                                    || (unmapped_checks < 256 && {
+                                        unmapped_checks += 1;
+                                        loose_asked_uncommitted(s)
+                                    })));
+                        if dead {
+                            use windows::core::Interface;
+                            to_unpin.insert(s.buffer.as_raw() as usize);
                         }
                     }
-                    continue;
                 }
+                continue;
             }
             if vram_only {
                 let is_idle = crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES);
@@ -4539,6 +4593,14 @@ pub(crate) fn let_go_idle() {
                 }
             } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 eligible_shared.push((used, key, Arc::as_ptr(s) as usize, s.len));
+            }
+        }
+        if !eligible_rebar.is_empty() {
+            // Smooth drip eviction (`<= 8` per sweep) prevents ReBAR re-copy spikes.
+            const MAX_REBAR_EVICT: usize = 8;
+            eligible_rebar.sort_unstable_by_key(|&(used, _)| used);
+            for (_, key) in eligible_rebar.into_iter().take(MAX_REBAR_EVICT) {
+                gone_keys.push(key);
             }
         }
         if !eligible_vram.is_empty() {
@@ -4615,6 +4677,7 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(shadow);
     }
     crate::port::trim_slabs();
+    crate::rebar_arena::log_pool4_summary_if_due();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -4768,6 +4831,31 @@ impl Shadow {
     #[inline]
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some() || self.rebar_direct
+    }
+
+    /// Whether this shadow's `data_ptr()` points into CPU write-combined
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR VRAM (`RebarSlabPool` slice, Slot-2
+    /// direct ReBAR region, or legacy BAR-mapped window).
+    /// CPU reads from WC BAR run at `5.6 MB/s` scalar (`24.6 MB/s` AVX2) and
+    /// MUST never execute on hot landing/snapshot/compare paths.
+    #[inline]
+    pub(crate) fn is_rebar_wc(&self) -> bool {
+        self.rebar_slice.is_some() || self.rebar_direct || self.mapped
+    }
+
+    #[inline]
+    pub(crate) fn is_rebar_direct(&self) -> bool {
+        self.rebar_direct
+    }
+
+    #[inline]
+    pub(crate) fn is_rebar_slice(&self) -> bool {
+        self.rebar_slice.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_mapped_bar(&self) -> bool {
+        self.mapped
     }
 
     /// Offset of a title address from the buffer's start.
@@ -5115,6 +5203,16 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         self.mark_gpu_written_range(address, len);
+        if self.rebar_slice.is_some() {
+            // Op-2 (`GPU_ARENA`-only) ReBAR slices MUST NEVER enter CPU WC-BAR
+            // snapshot / copy-back (`5.6 MB/s`). Mark the cell GPU-written so any
+            // future recreation stays off `RebarSlabPool` (goes to `CardCpu::Direct`
+            // with GPU-side compare + `READBACK` staging), and mark range card-owned.
+            note_rebar_gpu_written(self.start, self.len);
+            crate::rebar_arena::note_cpu_read_guard_hit();
+            self.card_owns(address as usize, len as usize);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -5134,10 +5232,17 @@ impl Shadow {
         if self.in_place() || len == 0 {
             return;
         }
+        if self.rebar_slice.is_some() {
+            note_rebar_gpu_written(self.start, self.len);
+            crate::rebar_arena::note_cpu_read_guard_hit();
+            self.mark_gpu_written_range(address as u64, len as u64);
+            self.card_owns(address, len);
+            return;
+        }
         // Defense-in-depth against Frame-1 `watched == 0` races: if this is a
-        // carded copy and WC no-back is active, probe `watched` before declaring
-        // a GPU write or materializing `LazyPieces` on qualifying WC memory.
-        if wc_no_back && self.card.is_some() && self.probe_watched(address, len) {
+        // carded or BAR-mapped copy and WC no-back is active, probe `watched`
+        // before declaring a GPU write or materializing `LazyPieces` on qualifying WC memory.
+        if wc_no_back && (self.card.is_some() || self.mapped) && self.probe_watched(address, len) {
             if crate::wc::no_back() {
                 crate::wc::split_for_back(
                     address,
@@ -5163,6 +5268,13 @@ impl Shadow {
 
     fn writing_inner(&self, address: usize, len: usize) {
         if self.in_place() {
+            return;
+        }
+        if self.rebar_slice.is_some() {
+            note_rebar_gpu_written(self.start, self.len);
+            crate::rebar_arena::note_cpu_read_guard_hit();
+            self.mark_gpu_written_range(address as u64, len as u64);
+            self.card_owns(address, len);
             return;
         }
         self.mark_gpu_written_range(address as u64, len as u64);
@@ -5202,6 +5314,10 @@ impl Shadow {
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
+        let wc_mapped = self.mapped;
+        if wc_mapped {
+            crate::rebar_arena::note_cpu_read_guard_hit();
+        }
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -5227,7 +5343,11 @@ impl Shadow {
                     let (lo, hi) = (lo.max(from), hi.min(to));
                     // SAFETY: as below; `hi <= total`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                        if wc_mapped {
+                            crate::rebar_arena::read_wc_nt(snapshot.as_mut_ptr().add(lo), data.add(lo), hi - lo);
+                        } else {
+                            std::ptr::copy_nonoverlapping(data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                        }
                     }
                     kept.0[piece] = whole;
                 }
@@ -5235,7 +5355,7 @@ impl Shadow {
             return;
         }
         let data_ptr = self.data_ptr();
-        if wide_back() {
+        if wide_back() && !wc_mapped {
             // Noted, and taken with the submission's other snapshots when
             // its refreshes are done (`take_snapshots`): the range is
             // declared from here on, so nothing changes its bytes before
@@ -5251,7 +5371,11 @@ impl Shadow {
                 // SAFETY: the copy's mapping and the snapshot's allocation
                 // (`pooled`) both hold `total` bytes, and `to <= total`.
                 unsafe {
-                    copy_wide(data_ptr.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                    if wc_mapped {
+                        crate::rebar_arena::read_wc_nt(snapshot.as_mut_ptr().add(from), data_ptr.add(from), to - from);
+                    } else {
+                        copy_wide(data_ptr.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                    }
                 }
             }
         }
@@ -5274,7 +5398,10 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.in_place() {
+        if self.in_place() || self.rebar_slice.is_some() {
+            if self.rebar_slice.is_some() {
+                crate::rebar_arena::note_cpu_read_guard_hit();
+            }
             return 0;
         }
         let (from, to) = self.inside(address, len);
@@ -5288,6 +5415,10 @@ impl Shadow {
             return 0;
         }
         let data = self.data_ptr();
+        let wc_mapped = self.mapped;
+        if wc_mapped {
+            crate::rebar_arena::note_cpu_read_guard_hit();
+        }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let start = self.start as usize;
@@ -5319,14 +5450,33 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut title, mut mask, mut runs, mut wc_stage) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
-                // SAFETY: inside the mapping; only the submitting thread
-                // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
+                let res = if wc_mapped {
+                    wc_stage.resize(n, 0);
+                    // SAFETY: inside the WC mapping; staged via `vmovntdqa` (`454 MB/s`).
+                    unsafe {
+                        crate::rebar_arena::read_wc_nt(wc_stage.as_mut_ptr(), data.add(at), n);
+                    }
+                    let res = back_piece(&mut wc_stage[..n], old, &mut title, &mut mask, &mut runs, read);
+                    if res.is_some() {
+                        // Write merged bytes back to WC BAR and flush WC buffers.
+                        // SAFETY: inside the WC mapping.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(wc_stage.as_ptr(), data.add(at), n);
+                        }
+                        crate::rebar_arena::sfence();
+                    }
+                    res
+                } else {
+                    // SAFETY: inside the mapping; only the submitting thread
+                    // writes it.
+                    let host = unsafe { std::slice::from_raw_parts_mut(data.add(at), n) };
+                    back_piece(host, old, &mut title, &mut mask, &mut runs, read)
+                };
+                let Some((first, n)) = res else {
                     continue;
                 };
                 // Title memory as read, beside it with the card's bytes put
@@ -5383,7 +5533,10 @@ impl Shadow {
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.in_place() || self.rebar_slice.is_some() || self.card.is_some() || n == 0 || at + n > self.len as usize {
+            if self.rebar_slice.is_some() {
+                crate::rebar_arena::note_cpu_read_guard_hit();
+            }
             return 0;
         }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5396,7 +5549,12 @@ impl Shadow {
         // room just reserved; the card may write the mapping meanwhile, and
         // each byte read is one it held at some moment.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.data_ptr().add(at), now.as_mut_ptr(), n);
+            if self.mapped {
+                crate::rebar_arena::note_cpu_read_guard_hit();
+                crate::rebar_arena::read_wc_nt(now.as_mut_ptr(), self.data_ptr().add(at), n);
+            } else {
+                std::ptr::copy_nonoverlapping(self.data_ptr().add(at), now.as_mut_ptr(), n);
+            }
             now.set_len(n);
         }
         // SAFETY: the snapshot's allocation holds the copy's length
@@ -5429,16 +5587,33 @@ impl Shadow {
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
+        if self.in_place() || self.rebar_slice.is_some() {
+            if self.rebar_slice.is_some() {
+                crate::rebar_arena::note_cpu_read_guard_hit();
+            }
+            return Vec::new();
+        }
+        let wc_mapped = self.mapped;
         let (start, data) = (self.start as usize, self.data_ptr() as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
+            let mut wc_stage = if wc_mapped { vec![0u8; PIECE] } else { Vec::new() };
             let mut at = a;
             while at < b {
                 let n = (PIECE - (start + at) % PIECE).min(b - at);
-                // SAFETY: inside the mapping, which nothing writes while a
-                // submission's results are compared.
-                let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
-                if host != &before[at - from..at - from + n] {
+                let differs = if wc_mapped {
+                    // SAFETY: inside the WC mapping; staged via `vmovntdqa` (`454 MB/s`).
+                    unsafe {
+                        crate::rebar_arena::read_wc_nt(wc_stage.as_mut_ptr(), (data + at) as *const u8, n);
+                    }
+                    &wc_stage[..n] != &before[at - from..at - from + n]
+                } else {
+                    // SAFETY: inside the mapping, which nothing writes while a
+                    // submission's results are compared.
+                    let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
+                    host != &before[at - from..at - from + n]
+                };
+                if differs {
                     found.push((at, n));
                 }
                 at += n;
@@ -5577,6 +5752,9 @@ impl Shadow {
     /// (`crate::host::late`): the ranges are those of flights in the air,
     /// which are then settled before this refresh.
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
+        if self.in_place() || self.rebar_slice.is_some() {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5620,6 +5798,9 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        if self.in_place() || self.rebar_slice.is_some() {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5889,6 +6070,9 @@ impl Shadow {
                 // written here and nothing around them.
                 unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), data.add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
+            }
+            if !runs.is_empty() && self.is_rebar_wc() {
+                crate::rebar_arena::sfence();
             }
             Ok(Some(runs))
         })
@@ -6219,7 +6403,10 @@ impl Shadow {
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let data = self.data_ptr();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) || data.is_null() {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
+            || data.is_null()
+            || self.is_rebar_wc()
+        {
             return;
         }
         const SAMPLE: usize = 256;
@@ -6662,6 +6849,20 @@ impl Shadow {
             if self.rebar_slice.is_some() || self.mapped {
                 crate::rebar_arena::sfence();
             }
+            if self.rebar_slice.is_some()
+                && self.window
+                && self.start >= (1u64 << 32)
+                && self.start < (0x9u64 << 32)
+                && crate::port::no_op2()
+            {
+                try_promote_op2_direct(
+                    &self.direct_refresh_moment,
+                    &self.direct_refresh_frames,
+                    &self.demote_to_port1,
+                    crate::host::moment(),
+                    || crate::port::note_op2_hot(self.start, self.len),
+                );
+            }
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
@@ -7097,6 +7298,44 @@ impl Shadow {
         shadow
     }
 
+    /// Test helper: unbacked `Shadow` configured as a `RebarSlabPool` slice,
+    /// Slot-2 direct ReBAR region, or legacy BAR-mapped window. Never dropped
+    /// (dummy COM handles are forgotten).
+    pub(crate) fn unbacked_rebar(start: u64, data: *mut u8, len: u64, mode: u8) -> Arc<Shadow> {
+        // SAFETY: dummy interface pointer never invoked; shadow is leaked via `forget`.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = match mode {
+            // 0 = Slot-2 direct ReBAR (`rebar_direct = true`)
+            0 => Shadow::rebar_direct_new(none(), start, 0x1_0000_0000, len),
+            // 1 = Pool-4 Op-2 `RebarSlabPool` slice (`rebar_slice = Some(...)`)
+            1 => {
+                let mut s = Shadow::new(none(), data, 0x2_0000_0000, start, len);
+                s.window = true;
+                s.rebar_slice = Some(crate::rebar_arena::RebarSlice {
+                    slab_index: 0,
+                    offset: 0,
+                    size: len,
+                    requested_size: len,
+                    cpu_ptr: data,
+                    gpu_va: 0x2_0000_0000,
+                    buffer: none(),
+                });
+                s
+            }
+            // 2 = Legacy BAR-mapped window (`mapped = true`)
+            _ => {
+                let mut s = Shadow::new(none(), data, 0x3_0000_0000, start, len);
+                s.window = true;
+                s.mapped = true;
+                s
+            }
+        };
+        let _ = &mut shadow;
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
     /// What shaders wrote goes into title memory ([`put_changed`]).
     pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
         put_changed(at, title, merged);
@@ -7210,7 +7449,10 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.in_place() || self.rebar_slice.is_some() || self.card.is_some() || n == 0 || at + n > self.len as usize {
+            if self.rebar_slice.is_some() {
+                crate::rebar_arena::note_cpu_read_guard_hit();
+            }
             return 0;
         }
         let waiting = std::time::Instant::now();
@@ -7221,6 +7463,22 @@ impl Shadow {
         let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
             return 0;
         };
+        if self.mapped {
+            // Stage WC BAR via `vmovntdqa` (`454 MB/s`) into WB RAM so `land::piece`
+            // never issues scalar/AVX2 WC reads on `buffer_mapped`.
+            crate::rebar_arena::note_cpu_read_guard_hit();
+            thread_local! {
+                static WC_LAND_STAGE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            return WC_LAND_STAGE.with_borrow_mut(|stage| {
+                stage.resize(n, 0);
+                // SAFETY: `at + n <= self.len`, inside WC BAR mapping.
+                unsafe {
+                    crate::rebar_arena::read_wc_nt(stage.as_mut_ptr(), self.data_ptr().add(at), n);
+                    crate::land::piece(self.start as usize + at, stage.as_ptr(), held.add(at), &[(0, n)], false, notes, std::ptr::null())
+                }
+            });
+        }
         // SAFETY: inside the copy's mapping (checked above), which only the
         // card writes there, and inside the snapshot's allocation, which
         // holds the copy's length (`writing`): these offsets are in a range
@@ -8437,6 +8695,74 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 static REBAR_DIRECT_SHADOWS: RwLock<[(u64, u64, Option<Arc<Shadow>>); crate::rebar_arena::MAX_DIRECT_REGIONS]> =
     RwLock::new([const { (0, 0, None) }; crate::rebar_arena::MAX_DIRECT_REGIONS]);
 
+/// Retires the cached `Shadow` for a freed Slot-2 `REBAR_DIRECT_REGIONS` entry
+/// so the whole-heap `ID3D12Resource` clone is released promptly after GPU retirement.
+pub(crate) fn invalidate_rebar_direct_slot(slot_idx: usize) {
+    let old = {
+        let mut cache = REBAR_DIRECT_SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = cache.get_mut(slot_idx) else {
+            return;
+        };
+        entry.0 = 0;
+        entry.1 = 0;
+        entry.2.take()
+    };
+    if let Some(prev) = old {
+        prev.mark_removed();
+        crate::host::retire(prev);
+    }
+}
+
+/// 4 MiB window cell bases ever observed with shader UAV writes while placed in
+/// `RebarSlabPool`. Prevents GPU-written windows from ever being re-admitted to
+/// `RebarSlabPool` (routes them to `CardCpu::Direct` `DEFAULT` VRAM instead).
+static REBAR_GPU_WRITTEN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REBAR_GPU_WRITTEN_CELLS: std::sync::LazyLock<RwLock<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
+
+#[inline]
+fn is_rebar_gpu_written(start: u64, len: u64) -> bool {
+    if REBAR_GPU_WRITTEN_COUNT.load(Ordering::Relaxed) == 0 || len == 0 {
+        return false;
+    }
+    let first = start & !(WINDOW - 1);
+    let last = start.saturating_add(len.saturating_sub(1)) & !(WINDOW - 1);
+    let set = REBAR_GPU_WRITTEN_CELLS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cell = first;
+    loop {
+        if set.contains(&cell) {
+            return true;
+        }
+        if cell >= last {
+            return false;
+        }
+        cell = cell.saturating_add(WINDOW);
+    }
+}
+
+fn note_rebar_gpu_written(start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let first = start & !(WINDOW - 1);
+    let last = start.saturating_add(len.saturating_sub(1)) & !(WINDOW - 1);
+    let mut set = REBAR_GPU_WRITTEN_CELLS.write().unwrap_or_else(|e| e.into_inner());
+    let mut cell = first;
+    let mut added = 0usize;
+    loop {
+        if set.insert(cell) {
+            added += 1;
+        }
+        if cell >= last {
+            break;
+        }
+        cell = cell.saturating_add(WINDOW);
+    }
+    if added > 0 {
+        REBAR_GPU_WRITTEN_COUNT.fetch_add(added, Ordering::Release);
+    }
+}
+
 /// O(1) lock-free ReBAR direct-region fast path for `find` / `find_any` / `with_found`.
 /// Costs 1 relaxed load when `VICTORY_REBAR_SLOT2=0` (or no direct regions exist),
 /// and resolves Slot-2 VAs without touching `BUFFERS`, `LOOSE`, `watch.rs`, or `land.rs`.
@@ -8518,6 +8844,9 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if let Some(direct) = rebar_direct_shadow(address, len) {
+        return Some(direct);
+    }
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
@@ -9502,8 +9831,11 @@ fn loose_create(
     // Opt-in `VICTORY_REBAR_POOL4=1` (default 0): route pure `Op-2` (`GPU_ARENA`-only,
     // `window == true`) buffers into `RebarSlabPool` (`256 MiB` `GPU_UPLOAD` slabs,
     // direct `memcpy` + `_mm_sfence()`, zero `CardCpu`/`CopyBufferRegion`).
+    // Keep any window cell ever observed GPU-written off `RebarSlabPool` so it
+    // falls through to `CardCpu::Direct` (`DEFAULT` VRAM with GPU-side compare).
     if is_op2
         && crate::rebar_arena::pool4_enabled()
+        && !is_rebar_gpu_written(copy_start, copy_len)
         && let Some(slice) = crate::rebar_arena::alloc_pool4_slice(copy_len)
     {
         let buffer = slice.buffer.clone();
@@ -9627,6 +9959,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
+        return None;
+    }
+    // Never create a duplicate `shared_buffer` shadow over a direct-mapped Slot-2
+    // `GPU_UPLOAD` ReBAR region (`VICTORY_REBAR_SLOT2=1`): doing so would run
+    // `watch.rs` (`VirtualProtect`) and CPU WC-BAR reads (`5.6 MB/s`) on Slot-2.
+    if crate::rebar_arena::lookup_rebar_va(address).is_some() {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -10177,6 +10515,69 @@ mod window_tests {
             }
         ));
         assert_eq!(admit_calls, 2);
+    }
+
+    #[test]
+    fn rebar_slice_and_direct_shadows_never_cpu_read_wc_bar_and_gate_gpu_written_windows() {
+        // Use an unmapped non-readable sentinel address for `data_ptr`: any CPU
+        // read from WC BAR would immediately fault (hardware MMU proof!).
+        let unmapped_wc_ptr = 0x0000_03dd_0000_0000usize as *mut u8;
+        let start = 0x0000_0777_1000_0000u64;
+        let len = 64u64 << 10;
+
+        let slice_shadow = super::Shadow::unbacked_rebar(start, unmapped_wc_ptr, len, 1);
+        assert!(slice_shadow.is_rebar_wc());
+        assert!(slice_shadow.is_rebar_slice());
+        assert!(!slice_shadow.is_rebar_direct());
+        assert!(!slice_shadow.in_place());
+
+        let before_guards = crate::rebar_arena::cpu_read_guards_hit();
+        // Writing on a `rebar_slice` must NOT snapshot `data_ptr` or populate `before`/`pending`,
+        // and MUST mark the window cell as GPU-written so future creation avoids `RebarSlabPool`.
+        assert!(!super::is_rebar_gpu_written(start, len));
+        slice_shadow.writing(start as usize, len as usize);
+        assert!(super::is_rebar_gpu_written(start, len));
+        assert!(!slice_shadow.writes_pending());
+
+        // None of the copy-back / scan / merge / land paths may read `unmapped_wc_ptr`.
+        let found = super::find_all(&[(slice_shadow.clone(), start as usize, (start + len) as usize)]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_empty());
+        assert_eq!(slice_shadow.copy_back_with(start as usize, len as usize, None), 0);
+        let (mut scratch_now, mut scratch_title) = (Vec::new(), Vec::new());
+        assert_eq!(slice_shadow.relay_merge(0, 4096, &mut scratch_now, &mut scratch_title), 0);
+        let mut notes = crate::land::Notes::default();
+        assert_eq!(slice_shadow.land_back(0, 4096, &mut notes), 0);
+        let mut runs_left = 16usize;
+        assert!(!slice_shadow.stale_under_writes(start as usize, len as usize));
+        assert!(!slice_shadow.merge_under_writes(start as usize, len as usize, &mut runs_left));
+        assert!(
+            crate::rebar_arena::cpu_read_guards_hit() > before_guards,
+            "rebar_slice WC read guards must increment cpu_read_guards_hit"
+        );
+
+        // Slot-2 direct ReBAR (`rebar_direct = true`): `in_place() == true`, `is_rebar_wc() == true`,
+        // and `shadow::exact` MUST refuse creating a duplicate `shared_buffer` shadow over Slot-2.
+        let slot2_cpu = 0x0000_02aa_0000_0000u64;
+        let slot2_size = 64u64 << 20;
+        let slot2_gpu = 0x0000_0009_0000_0000u64;
+        let direct_shadow = super::Shadow::unbacked_rebar(slot2_cpu, slot2_cpu as *mut u8, slot2_size, 0);
+        assert!(direct_shadow.is_rebar_wc());
+        assert!(direct_shadow.is_rebar_direct());
+        assert!(direct_shadow.in_place());
+        assert_eq!(direct_shadow.copy_back_with(slot2_cpu as usize, 4096, None), 0);
+        assert_eq!(direct_shadow.land_back(0, 4096, &mut notes), 0);
+
+        crate::rebar_arena::test_with_synthetic_direct_region(slot2_cpu, slot2_size, slot2_gpu, || {
+            assert!(
+                super::exact(slot2_cpu + 4096, 4096).is_none(),
+                "shadow::exact must never allocate a shared_buffer shadow over Slot-2 ReBAR VA"
+            );
+        });
+
+        // Verify invariants requested by Phase 2B remain strictly untouched.
+        assert_eq!(super::MAX_BAR_BYTES, 1024 << 20);
+        assert_eq!(super::MAX_WINDOW_VRAM_PERCENT, 86);
     }
 }
 
