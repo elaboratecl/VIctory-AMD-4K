@@ -364,11 +364,13 @@ pub(super) struct Recorder {
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
 
 /// The recorder, if it is on.
+#[inline]
 pub(super) fn recorder() -> Option<&'static Recorder> {
     RECORDER.get()
 }
 
 /// Whether the recorder is on.
+#[inline]
 pub fn on() -> bool {
     RECORDER.get().is_some()
 }

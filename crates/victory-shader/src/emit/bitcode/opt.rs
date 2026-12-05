@@ -143,6 +143,7 @@ struct KnownEntry {
     block: usize,
     depth: usize,
     path_inst: usize,
+    local_trace: u32,
 }
 
 /// What the instructions a module writes use, of the features a shader
@@ -335,6 +336,8 @@ impl Module {
         let rdna_legacy =
             super::super::lower::host_rdna() & super::super::rdna::LEGACY != 0;
         self.optimise_inner(passes, reuse_cap, guard_merge, rdna_legacy);
+        #[cfg(test)]
+        self.record_hwrt_metrics();
     }
 
     fn optimise_inner(
@@ -1611,6 +1614,18 @@ impl Module {
         }
     }
 
+    fn is_cbuffer_load(&self, i: u32) -> bool {
+        matches!(
+            &self.insts[i as usize].op,
+            Op::Call(f, _)
+                if self.funcs[*f as usize]
+                    .name
+                    .strip_prefix("dx.op.")
+                    .unwrap_or(&self.funcs[*f as usize].name)
+                    .starts_with("cbufferLoadLegacy")
+        )
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, reuse_cap: Option<ReuseCap>, rdna_legacy: bool) -> bool {
@@ -1624,7 +1639,61 @@ impl Module {
             .iter()
             .map(|&b| self.blocks[b].phis.len() + self.blocks[b].body.len())
             .sum();
-        let active_cap = reuse_cap.filter(|cap| total_insts > cap.min_module_insts);
+        // HWRT-only live-range barrier: `dx.op.rayQuery_TraceRayInline` only exists in
+        // BVH-lifted HWRT modules (`VICTORY_RT_MODE=hw`). Non-BVH and RT-OFF modules have
+        // `trace_fn == None` and follow the 100% byte-identical baseline path.
+        let trace_fn = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.rayQuery_TraceRayInline")
+            .map(|i| i as u32);
+        let mut block_trace_count: Vec<u32> = Vec::new();
+        let mut block_trace_bit: Vec<u128> = Vec::new();
+        let mut reaching_traces: Vec<u128> = Vec::new();
+        let mut has_hwrt_trace = false;
+        if let Some(tfn) = trace_fn {
+            block_trace_count = vec![0u32; self.blocks.len()];
+            block_trace_bit = vec![0u128; self.blocks.len()];
+            reaching_traces = vec![0u128; self.blocks.len()];
+            let mut rpo_num = vec![usize::MAX; self.blocks.len()];
+            for (idx, &b) in tree.order.iter().enumerate() {
+                rpo_num[b] = idx;
+            }
+            let mut next_bit = 0u32;
+            for &b in &tree.order {
+                let mut count = 0u32;
+                for &i in &self.blocks[b].body {
+                    if matches!(self.insts[i as usize].op, Op::Call(f, _) if f == tfn) {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    block_trace_count[b] = count;
+                    block_trace_bit[b] = 1u128 << (next_bit & 127);
+                    next_bit = next_bit.wrapping_add(1);
+                    has_hwrt_trace = true;
+                }
+            }
+            if has_hwrt_trace {
+                for &u in &tree.order {
+                    let out_bits = reaching_traces[u] | block_trace_bit[u];
+                    if out_bits == 0 {
+                        continue;
+                    }
+                    let u_rpo = rpo_num[u];
+                    for &s in successors(self.blocks[u].term).iter() {
+                        if rpo_num[s] > u_rpo {
+                            reaching_traces[s] |= out_bits;
+                        }
+                    }
+                }
+            }
+        }
+        let active_cap = if has_hwrt_trace {
+            reuse_cap
+        } else {
+            reuse_cap.filter(|cap| total_insts > cap.min_module_insts)
+        };
         let mut uses = vec![0u32; self.insts.len()];
         for &b in &tree.order {
             let blk = &self.blocks[b];
@@ -1761,7 +1830,13 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
+            let mut local_trace = 0u32;
             for i in body {
+                if has_hwrt_trace
+                    && matches!(self.insts[i as usize].op, Op::Call(f, _) if trace_fn == Some(f))
+                {
+                    local_trace += 1;
+                }
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -1788,34 +1863,55 @@ impl Module {
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
-                        let allow = match active_cap {
-                            None => true,
-                            Some(cap) => {
-                                let same_block = first.block == b;
-                                let dom_dist = depth.saturating_sub(first.depth);
-                                let inst_dist = cur_path_inst.saturating_sub(first.path_inst);
-                                match self.reuse_kind(i) {
-                                    ReuseKind::Extract => true,
-                                    ReuseKind::Handle => {
-                                        if same_block {
-                                            inst_dist <= cap.cheap_local_dist
-                                        } else {
-                                            dom_dist <= cap.cheap_dom_dist
-                                                && inst_dist <= cap.handle_inst_dist
+                        let crosses_trace = if has_hwrt_trace {
+                            if first.block == b {
+                                first.local_trace != local_trace
+                            } else {
+                                let mut in_bits = reaching_traces[first.block];
+                                if first.local_trace == block_trace_count[first.block] {
+                                    in_bits |= block_trace_bit[first.block];
+                                }
+                                (reaching_traces[b] & !in_bits) != 0 || local_trace != 0
+                            }
+                        } else {
+                            false
+                        };
+                        let kind = self.reuse_kind(i);
+                        let blocked_by_trace = crosses_trace
+                            && (matches!(kind, ReuseKind::Handle | ReuseKind::Cheap)
+                                || self.is_cbuffer_load(i));
+                        let allow = if blocked_by_trace {
+                            false
+                        } else {
+                            match active_cap {
+                                None => true,
+                                Some(cap) => {
+                                    let same_block = first.block == b;
+                                    let dom_dist = depth.saturating_sub(first.depth);
+                                    let inst_dist = cur_path_inst.saturating_sub(first.path_inst);
+                                    match kind {
+                                        ReuseKind::Extract => true,
+                                        ReuseKind::Handle => {
+                                            if same_block {
+                                                inst_dist <= cap.cheap_local_dist
+                                            } else {
+                                                dom_dist <= cap.cheap_dom_dist
+                                                    && inst_dist <= cap.handle_inst_dist
+                                            }
                                         }
-                                    }
-                                    ReuseKind::Cheap => {
-                                        if same_block {
-                                            inst_dist <= cap.cheap_local_dist
-                                        } else {
-                                            dom_dist <= cap.cheap_dom_dist
-                                                && inst_dist <= cap.cheap_inst_dist
+                                        ReuseKind::Cheap => {
+                                            if same_block {
+                                                inst_dist <= cap.cheap_local_dist
+                                            } else {
+                                                dom_dist <= cap.cheap_dom_dist
+                                                    && inst_dist <= cap.cheap_inst_dist
+                                            }
                                         }
-                                    }
-                                    ReuseKind::Other => {
-                                        same_block
-                                            || (dom_dist <= cap.other_dom_dist
-                                                && inst_dist <= cap.other_inst_dist)
+                                        ReuseKind::Other => {
+                                            same_block
+                                                || (dom_dist <= cap.other_dom_dist
+                                                    && inst_dist <= cap.other_inst_dist)
+                                        }
                                     }
                                 }
                             }
@@ -1831,6 +1927,7 @@ impl Module {
                         block: b,
                         depth,
                         path_inst: cur_path_inst,
+                        local_trace,
                     };
                     let prev = known.insert(key.clone(), entry);
                     added.push((key, prev));
@@ -2492,6 +2589,194 @@ impl Module {
             }
         }
     }
+
+    #[cfg(test)]
+    fn record_hwrt_metrics(&self) {
+        let trace_fn = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.rayQuery_TraceRayInline")
+            .map(|i| i as u32);
+        let Some(trace_fn) = trace_fn else {
+            return;
+        };
+        let reached = self.reached();
+        let mut total_insts = 0usize;
+        let mut total_phis = 0usize;
+        let mut alloc_rqs = 0usize;
+        let mut trace_calls = 0usize;
+        let mut proceed_calls = 0usize;
+        let mut committed_calls = 0usize;
+        let mut trace_blocks: Vec<usize> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            total_phis += blk.phis.len();
+            total_insts += blk.phis.len() + blk.body.len();
+            for &i in &blk.body {
+                if let Op::Call(f, _) = self.insts[i as usize].op {
+                    let name = self.funcs[f as usize].name.as_str();
+                    if f == trace_fn {
+                        trace_calls += 1;
+                        if trace_blocks.last() != Some(&b) {
+                            trace_blocks.push(b);
+                        }
+                    } else if name == "dx.op.allocateRayQuery" {
+                        alloc_rqs += 1;
+                    } else if name == "dx.op.rayQuery_Proceed.i1" {
+                        proceed_calls += 1;
+                    } else if name.starts_with("dx.op.rayQuery_State") {
+                        committed_calls += 1;
+                    }
+                }
+            }
+        }
+        // Standard backward dataflow liveness over reached DXIL blocks to compute exact
+        // SSA values live across `TraceRayInline` call sites.
+        let n = self.blocks.len();
+        let mut live_in: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+        let mut live_out: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+        let mut phi_defs: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+        let mut body_defs: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+        let mut body_use: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                phi_defs[b].insert(p);
+            }
+            let mut def = HashSet::new();
+            let mut uses = HashSet::new();
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v
+                        && !def.contains(&u)
+                        && !phi_defs[b].contains(&u)
+                    {
+                        uses.insert(u);
+                    }
+                });
+                def.insert(i);
+            }
+            if let Some(Term::CondBr(V::Inst(u), ..)) = blk.term
+                && !def.contains(&u)
+                && !phi_defs[b].contains(&u)
+            {
+                uses.insert(u);
+            }
+            body_defs[b] = def;
+            body_use[b] = uses;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                if !reached[b] {
+                    continue;
+                }
+                let mut out = HashSet::new();
+                for &s in successors(self.blocks[b].term).iter() {
+                    if !reached[s] {
+                        continue;
+                    }
+                    for &v in &live_in[s] {
+                        if !phi_defs[s].contains(&v) {
+                            out.insert(v);
+                        }
+                    }
+                    for &p in &self.blocks[s].phis {
+                        if let Op::Phi(inc) = &self.insts[p as usize].op {
+                            for &(val, from) in inc {
+                                if from == b
+                                    && let V::Inst(u) = val
+                                {
+                                    out.insert(u);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut inn = body_use[b].clone();
+                for &v in &out {
+                    if !body_defs[b].contains(&v) && !phi_defs[b].contains(&v) {
+                        inn.insert(v);
+                    }
+                }
+                for &p in &phi_defs[b] {
+                    inn.insert(p);
+                }
+                if out != live_out[b] || inn != live_in[b] {
+                    live_out[b] = out;
+                    live_in[b] = inn;
+                    changed = true;
+                }
+            }
+        }
+        let mut max_live_across_trace = 0usize;
+        let mut sum_live_across_trace = 0usize;
+        for &b in &trace_blocks {
+            let mut live = live_out[b].clone();
+            if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term {
+                live.insert(u);
+            }
+            for &i in self.blocks[b].body.iter().rev() {
+                if let Op::Call(f, _) = self.insts[i as usize].op
+                    && f == trace_fn
+                {
+                    let live_now = live.len();
+                    max_live_across_trace = max_live_across_trace.max(live_now);
+                    sum_live_across_trace += live_now;
+                }
+                live.remove(&i);
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        live.insert(u);
+                    }
+                });
+            }
+        }
+        LAST_HWRT_METRICS.with(|cell| {
+            *cell.borrow_mut() = Some(HwrtOptMetrics {
+                total_insts,
+                total_phis,
+                alloc_rqs,
+                trace_calls,
+                proceed_calls,
+                committed_calls,
+                max_live_across_trace,
+                avg_live_across_trace: if trace_calls > 0 {
+                    sum_live_across_trace / trace_calls
+                } else {
+                    0
+                },
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HwrtOptMetrics {
+    pub total_insts: usize,
+    pub total_phis: usize,
+    pub alloc_rqs: usize,
+    pub trace_calls: usize,
+    pub proceed_calls: usize,
+    pub committed_calls: usize,
+    pub max_live_across_trace: usize,
+    pub avg_live_across_trace: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_HWRT_METRICS: std::cell::RefCell<Option<HwrtOptMetrics>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_hwrt_metrics() -> Option<HwrtOptMetrics> {
+    LAST_HWRT_METRICS.with(|cell| cell.borrow_mut().take())
 }
 
 #[cfg(test)]
@@ -3915,5 +4200,82 @@ mod tests {
         m.optimise_inner(ALL, None, true, false);
         assert_eq!(stores(&m, b), [[zero, one]]);
         m.write();
+    }
+
+    #[test]
+    fn hwrt_trace_ray_inline_blocks_cross_trace_cse_without_touching_non_hwrt() {
+        // Build two identical diamond modules except one executes `dx.op.rayQuery_TraceRayInline`
+        // and the other executes a normal write call. In the HWRT module, cheap ALU, handle
+        // creation, and `cbufferLoadLegacy` MUST NOT be stretched across `TraceRayInline`; in
+        // the non-HWRT module, standard CSE MUST merge them identically to baseline.
+        let build_case = |with_trace: bool| -> (usize, usize, usize) {
+            let Kit {
+                mut m,
+                b: entry,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let fty_h = m.func_ty(i32t, vec![i32t]);
+            m.ptr(fty_h);
+            let create_h =
+                m.function("dx.op.createHandleFromHeap", fty_h, Some(Attr::ReadNone), false);
+            let cb_load =
+                m.function("dx.op.cbufferLoadLegacy.i32", fty_h, Some(Attr::ReadOnly), false);
+            let barrier_name = if with_trace {
+                "dx.op.rayQuery_TraceRayInline"
+            } else {
+                "dx.op.bufferStore.dummy"
+            };
+            let barrier = m.function(barrier_name, fty_h, Some(Attr::NoUnwind), false);
+
+            let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let x = m.call(entry, reads, vec![zero, one]);
+            let h1 = m.call(entry, create_h, vec![one]);
+            let c1 = m.call(entry, cb_load, vec![two]);
+            let a1 = m.bin(entry, Bin::Add, x, one);
+            m.call(entry, writes, vec![h1, c1]);
+            m.call(entry, writes, vec![a1, x]);
+
+            let trace_blk = m.new_block();
+            let post_blk = m.new_block();
+            m.terminate(entry, Term::Br(trace_blk));
+            m.call(trace_blk, barrier, vec![zero]);
+            m.terminate(trace_blk, Term::Br(post_blk));
+
+            let h2 = m.call(post_blk, create_h, vec![one]);
+            let c2 = m.call(post_blk, cb_load, vec![two]);
+            let a2 = m.bin(post_blk, Bin::Add, x, one);
+            m.call(post_blk, writes, vec![h2, c2]);
+            m.call(post_blk, writes, vec![a2, x]);
+            m.terminate(post_blk, Term::Ret);
+
+            m.optimise_inner(ALL, Some(ReuseCap::DEFAULT), true, false);
+            let mut h_cnt = 0usize;
+            let mut c_cnt = 0usize;
+            let mut a_cnt = 0usize;
+            for blk in &m.blocks {
+                for &i in &blk.body {
+                    match m.insts[i as usize].op {
+                        Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.createHandleFromHeap" => {
+                            h_cnt += 1
+                        }
+                        Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.cbufferLoadLegacy.i32" => {
+                            c_cnt += 1
+                        }
+                        Op::Bin(Bin::Add, ..) => a_cnt += 1,
+                        _ => {}
+                    }
+                }
+            }
+            m.write();
+            (h_cnt, c_cnt, a_cnt)
+        };
+
+        // HWRT: pre-trace and post-trace stay separate (2 of each) to prevent live-across-trace spill.
+        assert_eq!(build_case(true), (2, 2, 2));
+        // Non-HWRT: baseline CSE merges all three (1 of each) — 100% unchanged!
+        assert_eq!(build_case(false), (1, 1, 1));
     }
 }

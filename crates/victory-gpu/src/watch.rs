@@ -168,6 +168,51 @@ static CHUNK_MAX_WRITE: [std::sync::atomic::AtomicU64; CHUNK_BUCKETS] =
 fn chunk_bucket(chunk: usize) -> usize {
     (chunk ^ (chunk >> 12).wrapping_mul(0x9E37)) & (CHUNK_BUCKETS - 1)
 }
+
+/// Lock-free monotone upper-bound check: returns `true` when every 1 MiB chunk
+/// or 64 MiB shard covering `[first, last)` has its highest noted write asking
+/// `<= floor`. Safe to call without holding `JOURNAL` or any shard lock.
+fn range_max_write_at_most(first: usize, last: usize, floor: u64) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if first >= last {
+        return true;
+    }
+    if floor == 0 {
+        return false;
+    }
+    let c0 = first >> CHUNK_SHIFT;
+    let c1 = (last - 1) >> CHUNK_SHIFT;
+    if c1 - c0 < 64 {
+        let mut clean = true;
+        for c in c0..=c1 {
+            if CHUNK_MAX_WRITE[chunk_bucket(c)].load(Acquire) > floor {
+                clean = false;
+                break;
+            }
+        }
+        if clean {
+            return true;
+        }
+    }
+    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+    if a == b {
+        return SHARD_MAX_WRITE[shard_of_piece(a)].0.load(Acquire) <= floor;
+    }
+    if b - a < 4 * SHARDS {
+        for piece in a..=b {
+            if SHARD_MAX_WRITE[shard_of_piece(piece)].0.load(Acquire) > floor {
+                return false;
+            }
+        }
+        return true;
+    }
+    for shard in 0..SHARDS {
+        if SHARD_MAX_WRITE[shard].0.load(Acquire) > floor {
+            return false;
+        }
+    }
+    true
+}
 /// Highest asking number ever noted into any shard.
 static LAST_NOTE_ASKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1338,7 +1383,17 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    pieces.dedup();
+    // Drop strictly contained sub-ranges without merging across distinct
+    // VirtualAlloc reservations, avoiding redundant binary-split retries.
+    let mut max_end = 0usize;
+    pieces.retain(|&(_, end)| {
+        if end > max_end {
+            max_end = end;
+            true
+        } else {
+            false
+        }
+    });
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -2006,7 +2061,7 @@ fn nothing_new_inner(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    if known && floor > 0 && LAST_NOTE_ASKING.load(Acquire) <= floor {
+    if known && floor > 0 && (LAST_NOTE_ASKING.load(Acquire) <= floor || range_max_write_at_most(first, last, floor)) {
         return true;
     }
     let owned_guard;
@@ -3197,6 +3252,33 @@ impl Guards {
         })
     }
 
+    /// Batch rest check for `blocks` under a single `self.opened` lock and one
+    /// `Instant::now()` timestamp; returns `None` when no blocks are resting.
+    fn rests_batch(&self, blocks: &[usize], rest: std::time::Duration) -> Option<Vec<bool>> {
+        if rest.is_zero() || blocks.is_empty() {
+            return None;
+        }
+        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if opened.is_empty() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut out: Option<Vec<bool>> = None;
+        for (i, &block) in blocks.iter().enumerate() {
+            if let Some(o) = opened.get(&block) {
+                let elapsed = now.saturating_duration_since(o.at);
+                let longer = o.rest(rest);
+                if elapsed >= rest && elapsed < longer {
+                    port6_count(P6_RESTED_HOT, 1);
+                }
+                if elapsed < longer {
+                    out.get_or_insert_with(|| vec![false; blocks.len()])[i] = true;
+                }
+            }
+        }
+        out
+    }
+
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
         const MANY: usize = 1 << 13;
@@ -3356,6 +3438,79 @@ pub(crate) fn landing(at: usize, len: usize) {
 }
 
 
+/// Lock-free check for whether writing directly to `[at, at + len)` requires
+/// opening a read-only guard or clearing `NO_GUARD_CLEAN` first.
+#[inline]
+pub(crate) fn needs_open_before_write(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    !light() || PROTECTED.any(first, last) || NO_GUARD_CLEAN.any(first, last)
+}
+
+/// Batched post-merge notification for direct (unguarded) landed pieces:
+/// stamps `LANDED` for `pages`, notes deduplicated physical-page aliases, and
+/// notifies `descriptor::host::remapped` once per coalesced span instead of
+/// once per piece.
+pub(crate) fn landed_direct_batch(pages: &[usize], spans: &[(usize, usize)]) {
+    if pages.is_empty() && spans.is_empty() {
+        return;
+    }
+    let frame = crate::frame::current();
+    for &page in pages {
+        LANDED.note(page, frame);
+    }
+    // Deduplicate 64 KiB blocks before querying `elsewhere` so multiple pieces
+    // in the same block do one alias lookup instead of repeating it per piece.
+    let mut seen_blocks: Vec<usize> = Vec::with_capacity(spans.len());
+    let mut aliases: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let b0 = at / BLOCK;
+        let b1 = at.saturating_add(len).div_ceil(BLOCK);
+        for b in b0..b1 {
+            if seen_blocks.last() != Some(&b) && !seen_blocks.contains(&b) {
+                seen_blocks.push(b);
+                aliases.extend(elsewhere(b * BLOCK, BLOCK));
+            }
+        }
+    }
+    for (block, others) in &aliases {
+        let first = block / KERNEL_PAGE;
+        for &page in pages.iter().filter(|&&page| (first..first + BLOCK / KERNEL_PAGE).contains(&page)) {
+            others
+                .iter()
+                .for_each(|other| LANDED.note(page - first + other / KERNEL_PAGE, frame));
+        }
+    }
+    // Coalesce contiguous/overlapping spans before notifying placed texture slots.
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        match coalesced.last_mut() {
+            Some(last) if at <= last.1 && end >= last.0 => {
+                last.0 = last.0.min(at);
+                last.1 = last.1.max(end);
+            }
+            _ => coalesced.push((at, end)),
+        }
+    }
+    for (start, end) in coalesced {
+        crate::descriptor::host::remapped(start, end - start);
+    }
+    for (_, others) in aliases {
+        for other in others {
+            crate::descriptor::host::remapped(other, BLOCK);
+        }
+    }
+}
+
 /// What shaders wrote went into title memory through another view of the
 /// same pages (`crate::inplace::beside`): `pages` (of 4 KiB, by number)
 /// hold some of it, all of them in `spans` (address, bytes).
@@ -3376,15 +3531,29 @@ pub(crate) fn landing(at: usize, len: usize) {
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
-    // The same pages at other addresses: copies of the memory there have not
-    // what was put in either.
-    let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
+    // The same pages at other addresses: deduplicate 64 KiB blocks so multiple
+    // pieces landing in the same block query `elsewhere` and note aliases once.
+    let mut seen_blocks: Vec<usize> = Vec::with_capacity(spans.len());
+    let mut elsewhere_all: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let b0 = at / BLOCK;
+        let b1 = at.saturating_add(len).div_ceil(BLOCK);
+        for b in b0..b1 {
+            if seen_blocks.last() != Some(&b) && !seen_blocks.contains(&b) {
+                seen_blocks.push(b);
+                elsewhere_all.extend(elsewhere(b * BLOCK, BLOCK));
+            }
+        }
+    }
     {
         let frame = crate::frame::current();
         for &page in pages {
             LANDED.note(page, frame);
         }
-        for (block, others) in &elsewhere {
+        for (block, others) in &elsewhere_all {
             let first = block / KERNEL_PAGE;
             for &page in pages.iter().filter(|&&page| (first..first + BLOCK / KERNEL_PAGE).contains(&page)) {
                 others.iter().for_each(|other| LANDED.note(page - first + other / KERNEL_PAGE, frame));
@@ -3400,7 +3569,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
                 _ => blocks.push((block, part)),
             }
         }
-        let others = || elsewhere.iter().flat_map(|(_, others)| others.iter().map(|other| other / PAGE));
+        let others = || elsewhere_all.iter().flat_map(|(_, others)| others.iter().map(|other| other / PAGE));
         if port_journal() {
             // Renderer port #7: shared, the parts of its pages held.
             let j = journal();
@@ -3426,11 +3595,25 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     for &(at, len) in spans {
-        // A placed texture there changes with no descriptor written.
-        crate::descriptor::host::remapped(at, len);
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        match coalesced.last_mut() {
+            Some(last) if at <= last.1 && end >= last.0 => {
+                last.0 = last.0.min(at);
+                last.1 = last.1.max(end);
+            }
+            _ => coalesced.push((at, end)),
+        }
     }
-    for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
+    for (start, end) in coalesced {
+        // A placed texture there changes with no descriptor written.
+        crate::descriptor::host::remapped(start, end - start);
+    }
+    for other in elsewhere_all.into_iter().flat_map(|(_, others)| others) {
         crate::descriptor::host::remapped(other, BLOCK);
     }
     (noted, before)
@@ -3498,7 +3681,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !beside_any(first, last) {
+            if g.clean.0.all(first, last) && !beside_any(first, last) {
                 return None;
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
@@ -3555,8 +3738,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    let resting = g.rests_batch(&written, rest);
     let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
+    for (wi, &block) in written.iter().enumerate() {
         if let Some((from, to)) = run
             && to != block
         {
@@ -3572,6 +3756,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             BESIDE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        let is_resting = resting.as_ref().is_some_and(|r| r[wi]);
         if g.protected.contains(block) {
             // Read-only by way of another view of its page, or not clean
             // because one could not be made so. (Or clean, and bytes were put
@@ -3585,7 +3770,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !is_resting {
             match try_skip_gpu_arena_guard(&g, block, false) {
                 GpuArenaNoGuard::Skipped => {
                     if let Some((from, to)) = run.take() {
@@ -3640,8 +3825,9 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    let resting = g.rests_batch(&written, rest);
     let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
+    for (wi, &block) in written.iter().enumerate() {
         if let Some((from, to)) = run
             && to != block
         {
@@ -3653,6 +3839,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             BESIDE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        let is_resting = resting.as_ref().is_some_and(|r| r[wi]);
         if g.protected.contains(block) {
             if let Some((from, to)) = run.take() {
                 protect_claimed(&g, from, to);
@@ -3665,7 +3852,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !is_resting {
             match try_skip_gpu_arena_guard(&g, block, true) {
                 GpuArenaNoGuard::Skipped => {
                     if let Some((from, to)) = run.take() {
@@ -7203,6 +7390,8 @@ mod rearm_tests {
             )
         } as usize;
         assert_ne!(p, 0);
+        // Clear any stale VIEWS/PUBLISHED bits if Windows reused a VA from an earlier test.
+        title_memory_freed(p, PAGES * PAGE);
         ask_first(vec![(p, p + PAGES * PAGE)]).wait();
         use std::sync::atomic::{AtomicU64, Ordering};
         let floor = LAST_NOTE_ASKING.load(Ordering::Acquire).max(1);
@@ -7406,6 +7595,104 @@ mod rearm_tests {
         assert!(notes.iter().any(|&(pg, at)| pg == p / PAGE && at >= after));
         ask_once_end();
         PORT_JOURNAL_IN_TEST.set(prev);
+        title_memory_freed(p, PAGE);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn w33_range_max_write_fast_skip_and_ask_once_contained_collapse() {
+        let _turn = ASK_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let len = 2 * PAGE;
+        // SAFETY: fresh 128 KiB write-watched allocation owned by this test.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        title_memory_freed(p, len);
+        let first = p / PAGE;
+        let last = (p + len).div_ceil(PAGE);
+
+        // Pass nested sub-ranges into ask_once: inner ranges must collapse without dropping outer coverage.
+        ask_once(&[(p, p + len), (p + 0x1000, p + PAGE), (p + 0x2000, p + len - 0x1000)]);
+        assert!(is_kept());
+        let floor = journal().ahead_asked;
+        let copied = [
+            std::sync::atomic::AtomicU64::new(floor),
+            std::sync::atomic::AtomicU64::new(floor),
+        ];
+        let block_min = [std::sync::atomic::AtomicU64::new(floor)];
+        assert!(
+            range_max_write_at_most(first, last, floor),
+            "clean freshly asked pages must satisfy lock-free max-write <= floor"
+        );
+        assert!(
+            nothing_new(p, p + len, first, &copied, &block_min, floor, false),
+            "nothing_new must return true via lock-free fast path"
+        );
+
+        // Writing via `wrote` must bump SHARD/CHUNK max write above `floor`.
+        wrote(p, PAGE);
+        assert!(
+            !range_max_write_at_most(first, last, floor),
+            "after wrote(), lock-free max-write check must detect write > floor"
+        );
+        assert!(
+            !nothing_new(p, p + len, first, &copied, &block_min, floor, false),
+            "nothing_new must return false once page is dirty"
+        );
+
+        ask_once_end();
+        title_memory_freed(p, len);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn w33_guards_rests_batch_and_landed_direct_batch() {
+        let blocks = [700_001usize, 700_002, 700_003];
+        {
+            let g = guards();
+            {
+                let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+                for b in blocks {
+                    opened.remove(&b);
+                }
+            }
+            assert!(
+                g.rests_batch(&blocks, std::time::Duration::from_millis(50)).is_none(),
+                "unopened blocks must not be resting"
+            );
+            g.opened.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                700_002,
+                Opened {
+                    at: std::time::Instant::now(),
+                    hot: 0,
+                },
+            );
+            let flags = g
+                .rests_batch(&blocks, std::time::Duration::from_millis(50))
+                .expect("recently opened block in batch must report resting");
+            assert_eq!(flags, vec![false, true, false]);
+            assert!(
+                g.rests_batch(&blocks, std::time::Duration::ZERO).is_none(),
+                "zero rest duration must not report resting"
+            );
+            g.opened.lock().unwrap_or_else(|e| e.into_inner()).remove(&700_002);
+        }
+
+        // `landed_direct_batch` stamps `LANDED` and `landed_lately` in one batch.
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: fresh 64 KiB page owned by this test.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        title_memory_freed(p, PAGE);
+        assert!(!needs_open_before_write(p, PAGE), "unguarded fresh page needs no pre-write open");
+        landed_direct_batch(&[p / 4096], &[(p, 4096)]);
+        assert!(landed_lately(p, 4096, 10), "landed_direct_batch must stamp LANDED for landed_lately");
         title_memory_freed(p, PAGE);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };

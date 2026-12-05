@@ -6,8 +6,9 @@
 //! When `VICTORY_RT_MODE=off` (default), this module allocates zero VRAM,
 //! zero Host RAM, and zero D3D12 resources.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 #[cfg(windows)]
@@ -92,6 +93,20 @@ pub const DEFAULT_MAX_BLAS_RT30: u32 = 16;
 /// Default burst governor cap on heavy BLAS builds per frame under `VICTORY_RT_PRESET=full`
 /// (`VICTORY_RT_MAX_BLAS_PER_FRAME`).
 pub const DEFAULT_MAX_BLAS_PER_FRAME: u32 = 24;
+
+/// Default secondary-TLAS rebuild stride under `VICTORY_RT_PRESET=rt30` (rebuild each
+/// secondary TLAS every 2nd frame, staggered across frames; primary TLAS rebuilds every frame).
+pub const DEFAULT_TLAS_STRIDE_RT30: u64 = 2;
+
+/// Default secondary-TLAS rebuild stride under `VICTORY_RT_PRESET=full` (every frame).
+pub const DEFAULT_TLAS_STRIDE_FULL: u64 = 1;
+
+/// Upper clamp for `VICTORY_RT_TLAS_STRIDE` (bounds retirement latency).
+pub const MAX_TLAS_STRIDE: u64 = 8;
+
+/// Pending retired BLAS slice backlog above which secondary-TLAS staggering temporarily
+/// yields so all TLASes rebuild every frame to drain retired slices promptly.
+pub const TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD: usize = 48;
 
 /// `RT-30` quality/performance preset parsed from `VICTORY_RT_PRESET` (`rt30` | `full`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +233,31 @@ pub fn rt_tlas_skip_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         parse_rt_tlas_skip(std::env::var("VICTORY_RT_TLAS_SKIP").ok().as_deref())
+    })
+}
+
+/// Parses `VICTORY_RT_TLAS_STRIDE` (`1..=8`): defaults to [`DEFAULT_TLAS_STRIDE_RT30`] (`2`)
+/// under [`RtPreset::Rt30`] and [`DEFAULT_TLAS_STRIDE_FULL`] (`1`) under [`RtPreset::Full`].
+/// Set `VICTORY_RT_TLAS_STRIDE=1` to roll back staggered secondary-TLAS throttling completely.
+pub fn parse_rt_tlas_stride(value: Option<&str>, preset: RtPreset) -> u64 {
+    let default = match preset {
+        RtPreset::Rt30 => DEFAULT_TLAS_STRIDE_RT30,
+        RtPreset::Full => DEFAULT_TLAS_STRIDE_FULL,
+    };
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default, |n| n.clamp(1, MAX_TLAS_STRIDE))
+}
+
+/// Cached process-wide `VICTORY_RT_TLAS_STRIDE` (`2` in `Rt30`, `1` in `Full`, rollback `=1`).
+#[inline]
+pub fn rt_tlas_stride() -> u64 {
+    static STRIDE: OnceLock<u64> = OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        parse_rt_tlas_stride(
+            std::env::var("VICTORY_RT_TLAS_STRIDE").ok().as_deref(),
+            rt_preset(),
+        )
     })
 }
 
@@ -748,9 +788,10 @@ struct RingAllocEntry {
     id: u64,
     new_tail: u64,
     bytes: u64,
-    /// `None` while still uncommitted on a recording `HostList`; `Some(fence)` once submitted
-    /// (or `Some(0)` if cancelled on an unsubmitted speculative list).
-    fence: Option<u64>,
+    /// Number of uncommitted `HostList` flights still holding a reference to this slice (`0` once all committed/cancelled).
+    pending_owners: u32,
+    /// Highest committed GPU fence across all owners (`0` when cancelled/never submitted).
+    max_fence: u64,
 }
 
 /// Pure fence-gated contiguous ring allocator for transient GPU buffers (`unpack_ring`,
@@ -840,9 +881,26 @@ impl FenceGatedRing {
             id,
             new_tail: self.head,
             bytes: total,
-            fence: None,
+            pending_owners: 1,
+            max_fence: 0,
         });
         Some((off, wrapped, id))
+    }
+
+    /// Retains an existing still-live ring allocation `alloc_id` for an additional uncommitted
+    /// `HostList` flight (e.g. sharing one `tlas_hash_upload` slice across multiple TLAS builds
+    /// in the same frame at the same `blas_gen`). Returns `false` if `alloc_id` was already reclaimed.
+    pub fn retain_id(&mut self, alloc_id: u64) -> bool {
+        if alloc_id == 0 {
+            return false;
+        }
+        for entry in &mut self.in_flight {
+            if entry.id == alloc_id {
+                entry.pending_owners = entry.pending_owners.saturating_add(1);
+                return true;
+            }
+        }
+        false
     }
 
     /// Allocates a contiguous `align`-aligned slice of `size` bytes, returning `(offset, wrapped)`.
@@ -854,8 +912,9 @@ impl FenceGatedRing {
     /// Seals all uncommitted entries behind `fence_value` (single-threaded / direct test path).
     pub fn commit_flight(&mut self, fence_value: u64) {
         for entry in &mut self.in_flight {
-            if entry.fence.is_none() {
-                entry.fence = Some(fence_value);
+            if entry.pending_owners > 0 {
+                entry.pending_owners = 0;
+                entry.max_fence = entry.max_fence.max(fence_value);
             }
         }
     }
@@ -865,9 +924,12 @@ impl FenceGatedRing {
         if ids.is_empty() {
             return;
         }
-        for entry in &mut self.in_flight {
-            if entry.fence.is_none() && ids.contains(&entry.id) {
-                entry.fence = Some(fence_value);
+        for &id in ids {
+            if let Some(entry) = self.in_flight.iter_mut().find(|e| e.id == id) {
+                if entry.pending_owners > 0 {
+                    entry.pending_owners -= 1;
+                }
+                entry.max_fence = entry.max_fence.max(fence_value);
             }
         }
     }
@@ -877,20 +939,23 @@ impl FenceGatedRing {
         if ids.is_empty() {
             return;
         }
-        for entry in &mut self.in_flight {
-            if entry.fence.is_none() && ids.contains(&entry.id) {
-                entry.fence = Some(0);
+        for &id in ids {
+            if let Some(entry) = self.in_flight.iter_mut().find(|e| e.id == id) {
+                if entry.pending_owners > 0 {
+                    entry.pending_owners -= 1;
+                }
             }
         }
     }
 
-    /// Reclaims all contiguous head-of-queue flights whose GPU fence has completed
-    /// (`fence <= completed_fence`). Stops immediately at any uncommitted (`fence == None`)
-    /// or still-in-flight entry so out-of-order parallel submissions NEVER overwrite live slices!
+    /// Reclaims all contiguous head-of-queue flights whose owners have all committed/cancelled
+    /// AND whose highest GPU fence has completed (`pending_owners == 0 && max_fence <= completed_fence`).
+    /// Stops immediately at any uncommitted or still-in-flight entry so out-of-order parallel
+    /// submissions NEVER overwrite live slices!
     pub fn reclaim(&mut self, completed_fence: u64) -> u64 {
         let mut freed = 0u64;
         while let Some(front) = self.in_flight.front() {
-            if front.fence.is_some_and(|f| f <= completed_fence) {
+            if front.pending_owners == 0 && front.max_fence <= completed_fence {
                 let entry = self.in_flight.pop_front().unwrap();
                 self.tail = entry.new_tail;
                 self.used = self.used.saturating_sub(entry.bytes);
@@ -1062,6 +1127,7 @@ pub struct RetiredAsSlice {
     pub is_blas: bool,
     pub retire_fence: u64,
     pub retire_frame: u64,
+    pub min_frames: u64,
     pub retire_tlas_epoch: u64,
     pub min_tlas_rebuilds: u64,
     /// Optional `(geom_base, geom_count)` to return to `RtasRegistry` once safe.
@@ -1073,24 +1139,61 @@ pub struct RetiredAsSlice {
 ///
 /// - **Displaced BLAS slices** stay pinned until ALL THREE hold:
 ///   1. `completed_fence >= retire_fence`
-///   2. `current_frame >= retire_frame + BLAS_RETIRE_MIN_FRAMES` (`+4` frames)
-///   3. `completed_tlas_epoch >= retire_tlas_epoch + min_tlas_rebuilds` (`>= max(2, live_tlas)`
-///      subsequent TLAS rebuilds have actually landed on the GPU when any TLAS is active!)
+///   2. `current_frame >= retire_frame + min_frames` (`+4` frames at `stride=1`, scaled to
+///      `+4 + (stride - 1)` when secondary TLASes stagger across `stride > 1` frames!)
+///   3. `completed_tlas_epoch >= retire_tlas_epoch + min_tlas_rebuilds` (`>= max(2, live_tlas)` at
+///      `stride=1`, scaled to `>= live_tlas * stride` when `live_tlas >= 2 && stride > 1` so EVERY
+///      staggered secondary TLAS is mathematically guaranteed to have rebuilt at least once after
+///      retirement before any displaced BLAS slice is freed!)
 /// - **Displaced TLAS slices** stay pinned until `completed_fence >= retire_fence` AND
 ///   `current_frame >= retire_frame + TLAS_RETIRE_MIN_FRAMES` (`+2` frames).
 #[derive(Default, Debug)]
 pub struct DeferredSliceRetirer {
-    uncommitted: Vec<(AsSlice, bool, u64, Option<(u32, u32)>)>,
+    uncommitted: Vec<(AsSlice, bool, u64, u64, Option<(u32, u32)>)>,
     in_flight: VecDeque<RetiredAsSlice>,
     tlas_build_epoch: u64,
     uncommitted_tlas_builds: u64,
     in_flight_tlas_epochs: VecDeque<(u64, u64)>,
     completed_tlas_epoch: u64,
+    tlas_stride: u64,
 }
 
 impl DeferredSliceRetirer {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_tlas_stride(1)
+    }
+
+    pub fn with_tlas_stride(stride: u64) -> Self {
+        Self {
+            tlas_stride: stride.clamp(1, MAX_TLAS_STRIDE),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_tlas_stride(&mut self, stride: u64) {
+        self.tlas_stride = stride.clamp(1, MAX_TLAS_STRIDE);
+    }
+
+    pub fn tlas_stride(&self) -> u64 {
+        self.tlas_stride.max(1)
+    }
+
+    fn compute_blas_guards(&self, live_tlas_count: usize) -> (u64, u64) {
+        let stride = self.tlas_stride.max(1);
+        if live_tlas_count >= 2 && stride > 1 {
+            let min_frames = BLAS_RETIRE_MIN_FRAMES.saturating_add(stride - 1);
+            let min_tlas = ((live_tlas_count.min(8) as u64).saturating_mul(stride))
+                .max(BLAS_RETIRE_MIN_TLAS_REBUILDS);
+            (min_frames, min_tlas)
+        } else {
+            let min_tlas = if live_tlas_count > 0 || self.tlas_build_epoch > 0 {
+                (live_tlas_count as u64).clamp(BLAS_RETIRE_MIN_TLAS_REBUILDS, 8)
+            } else {
+                // Even before the first TLAS exists, require at least BLAS_RETIRE_MIN_FRAMES (+4 frames).
+                0
+            };
+            (BLAS_RETIRE_MIN_FRAMES, min_tlas)
+        }
     }
 
     pub fn tlas_build_epoch(&self) -> u64 {
@@ -1103,6 +1206,18 @@ impl DeferredSliceRetirer {
 
     pub fn pending_count(&self) -> usize {
         self.uncommitted.len() + self.in_flight.len()
+    }
+
+    /// Number of displaced BLAS slices currently awaiting retirement (uncommitted + in-flight).
+    pub fn pending_blas_count(&self) -> usize {
+        self.uncommitted.iter().filter(|x| x.1).count()
+            + self.in_flight.iter().filter(|x| x.is_blas).count()
+    }
+
+    /// Returns `true` if retired BLAS backlog exceeds `backlog_threshold` and staggering should
+    /// temporarily yield so all TLASes rebuild every frame and drain retired slices promptly.
+    pub fn needs_urgent_tlas_rebuild(&self, backlog_threshold: usize) -> bool {
+        self.pending_blas_count() > backlog_threshold
     }
 
     /// Returns `true` if any retired BLAS slice still requires additional TLAS rebuilds before it
@@ -1129,15 +1244,13 @@ impl DeferredSliceRetirer {
         live_tlas_count: usize,
         geom_range: Option<(u32, u32)>,
     ) {
-        let min_tlas = if !is_blas {
-            0
-        } else if live_tlas_count > 0 || self.tlas_build_epoch > 0 {
-            (live_tlas_count as u64).clamp(BLAS_RETIRE_MIN_TLAS_REBUILDS, 8)
+        let (min_frames, min_tlas) = if is_blas {
+            self.compute_blas_guards(live_tlas_count)
         } else {
-            // Even before the first TLAS exists, require at least BLAS_RETIRE_MIN_FRAMES (+4 frames).
-            0
+            (TLAS_RETIRE_MIN_FRAMES, 0)
         };
-        self.uncommitted.push((slice, is_blas, min_tlas, geom_range));
+        self.uncommitted
+            .push((slice, is_blas, min_frames, min_tlas, geom_range));
     }
 
     /// Tags all slices and TLAS rebuilds recorded since the previous submission with `(fence_value, current_frame)`.
@@ -1148,12 +1261,14 @@ impl DeferredSliceRetirer {
             self.uncommitted_tlas_builds = 0;
         }
         let retire_epoch = self.tlas_build_epoch;
-        for (slice, is_blas, min_tlas_rebuilds, geom_range) in self.uncommitted.drain(..) {
+        for (slice, is_blas, min_frames, min_tlas_rebuilds, geom_range) in self.uncommitted.drain(..)
+        {
             self.in_flight.push_back(RetiredAsSlice {
                 slice,
                 is_blas,
                 retire_fence: fence_value,
                 retire_frame: current_frame,
+                min_frames,
                 retire_tlas_epoch: retire_epoch,
                 min_tlas_rebuilds,
                 geom_range,
@@ -1182,18 +1297,17 @@ impl DeferredSliceRetirer {
         fence_value: u64,
         current_frame: u64,
     ) {
-        let min_tlas = if !is_blas {
-            0
-        } else if live_tlas_count > 0 || self.tlas_build_epoch > 0 {
-            (live_tlas_count as u64).clamp(BLAS_RETIRE_MIN_TLAS_REBUILDS, 8)
+        let (min_frames, min_tlas) = if is_blas {
+            self.compute_blas_guards(live_tlas_count)
         } else {
-            0
+            (TLAS_RETIRE_MIN_FRAMES, 0)
         };
         self.in_flight.push_back(RetiredAsSlice {
             slice,
             is_blas,
             retire_fence: fence_value,
             retire_frame: current_frame,
+            min_frames,
             retire_tlas_epoch: self.tlas_build_epoch,
             min_tlas_rebuilds: min_tlas,
             geom_range,
@@ -1222,15 +1336,12 @@ impl DeferredSliceRetirer {
         while let Some(item) = self.in_flight.pop_front() {
             let fence_ok = completed_fence >= item.retire_fence;
             let not_pinned = !is_pinned(item.slice.pc_gpuva);
+            let frame_ok = current_frame >= item.retire_frame.saturating_add(item.min_frames);
             let ready_now = if item.is_blas {
-                let frame_ok =
-                    current_frame >= item.retire_frame.saturating_add(BLAS_RETIRE_MIN_FRAMES);
                 let tlas_ok = self.completed_tlas_epoch
                     >= item.retire_tlas_epoch.saturating_add(item.min_tlas_rebuilds);
                 fence_ok && frame_ok && tlas_ok && not_pinned
             } else {
-                let frame_ok =
-                    current_frame >= item.retire_frame.saturating_add(TLAS_RETIRE_MIN_FRAMES);
                 fence_ok && frame_ok && not_pinned
             };
             if ready_now {
@@ -1573,6 +1684,150 @@ pub fn should_skip_tlas_rebuild(
         bank_gpuva,
         retirer_needs_tlas,
     ) == TlasSkipDecision::Skip
+}
+
+/// Decision returned by [`TlasStaggerTracker::evaluate`] for secondary-TLAS staggered throttling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlasStaggerDecision {
+    /// Must rebuild this TLAS on the current frame (primary, first build, urgent retire, or scheduled turn).
+    Build,
+    /// Already-live secondary TLAS skipped on this staggered frame (reuses valid live GPUVA & bank slot).
+    StaggerSkip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlasTrackEntry {
+    slot_idx: u64,
+    last_instance_count: u32,
+    last_seen_frame: u64,
+    last_built_frame: u64,
+}
+
+/// Tracks active TLASes (`title_tlas_va`), identifies the primary TLAS (largest `instance_count`),
+/// and schedules staggered rebuilds (`(frame + tlas_slot_idx) % stride == 0`) for already-live
+/// secondary TLASes when `VICTORY_RT_TLAS_STRIDE > 1` (default `2` in `Rt30`, `1` in `Full`).
+#[derive(Default, Debug)]
+pub struct TlasStaggerTracker {
+    tracks: HashMap<u64, TlasTrackEntry>,
+    next_slot_idx: u64,
+    primary_va: u64,
+}
+
+impl TlasStaggerTracker {
+    const STALE_FRAMES: u64 = 120;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the currently elected primary TLAS `title_va` (largest `instance_count`), or `0` if none.
+    #[inline]
+    pub fn primary_va(&self) -> u64 {
+        self.primary_va
+    }
+
+    /// Returns the stable stagger `slot_idx` assigned to `title_tlas_va`, if tracked.
+    #[inline]
+    pub fn slot_idx(&self, title_tlas_va: u64) -> Option<u64> {
+        self.tracks.get(&title_tlas_va).map(|e| e.slot_idx)
+    }
+
+    fn elect_primary(&mut self) {
+        let mut best_va = 0u64;
+        let mut best_count = 0u32;
+        let mut best_slot = u64::MAX;
+        for (&va, e) in &self.tracks {
+            if e.last_instance_count > best_count
+                || (e.last_instance_count == best_count && e.slot_idx < best_slot)
+            {
+                best_va = va;
+                best_count = e.last_instance_count;
+                best_slot = e.slot_idx;
+            }
+        }
+        self.primary_va = best_va;
+    }
+
+    fn observe(&mut self, title_tlas_va: u64, instance_count: u32, cur_frame: u64) -> TlasTrackEntry {
+        // Prune long-unseen TLAS VAs (e.g., across level/resolution reallocations).
+        if self.tracks.len() > 8 {
+            self.tracks.retain(|&va, e| {
+                va == title_tlas_va || cur_frame.saturating_sub(e.last_seen_frame) <= Self::STALE_FRAMES
+            });
+        }
+        let next_slot = &mut self.next_slot_idx;
+        let entry = *self.tracks.entry(title_tlas_va).and_modify(|e| {
+            e.last_instance_count = instance_count;
+            e.last_seen_frame = cur_frame;
+        }).or_insert_with(|| {
+            let slot_idx = *next_slot;
+            *next_slot = next_slot.saturating_add(1);
+            TlasTrackEntry {
+                slot_idx,
+                last_instance_count: instance_count,
+                last_seen_frame: cur_frame,
+                last_built_frame: 0,
+            }
+        });
+        self.elect_primary();
+        entry
+    }
+
+    /// Evaluates whether `title_tlas_va` can be stagger-skipped on `cur_frame`.
+    ///
+    /// ALWAYS returns [`TlasStaggerDecision::Build`] when:
+    /// - `stride <= 1` (`Full` preset or `VICTORY_RT_TLAS_STRIDE=1` rollback), OR
+    /// - `!is_live` (`ready_on_gpu == false`, `pc_gpuva == 0`, or bank slot invalid), OR
+    /// - `title_tlas_va` is the primary TLAS (largest `instance_count`), OR
+    /// - `retirer_urgent` (`retired_backlog > threshold` or low sub-heap headroom), OR
+    /// - `(cur_frame + slot_idx) % stride == 0`, OR
+    /// - this TLAS has gone `>= stride` frames without a build, OR was already built on `cur_frame`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate(
+        &mut self,
+        title_tlas_va: u64,
+        instance_count: u32,
+        cur_frame: u64,
+        stride: u64,
+        is_live: bool,
+        retirer_urgent: bool,
+    ) -> TlasStaggerDecision {
+        if title_tlas_va == 0 || instance_count == 0 {
+            return TlasStaggerDecision::Build;
+        }
+        let entry = self.observe(title_tlas_va, instance_count, cur_frame);
+        if stride <= 1 || !is_live || retirer_urgent || title_tlas_va == self.primary_va {
+            return TlasStaggerDecision::Build;
+        }
+        if cur_frame == entry.last_built_frame
+            || cur_frame.saturating_sub(entry.last_built_frame) >= stride
+        {
+            return TlasStaggerDecision::Build;
+        }
+        if cur_frame.wrapping_add(entry.slot_idx).is_multiple_of(stride) {
+            TlasStaggerDecision::Build
+        } else {
+            TlasStaggerDecision::StaggerSkip
+        }
+    }
+
+    /// Records that `title_tlas_va` was actually built on `cur_frame`.
+    pub fn note_built(&mut self, title_tlas_va: u64, instance_count: u32, cur_frame: u64) {
+        if title_tlas_va == 0 {
+            return;
+        }
+        let _ = self.observe(title_tlas_va, instance_count, cur_frame);
+        if let Some(e) = self.tracks.get_mut(&title_tlas_va) {
+            e.last_built_frame = cur_frame;
+        }
+    }
+
+    /// Removes `title_tlas_va` (e.g., when cleared to 0 instances) and re-elects primary TLAS.
+    pub fn remove(&mut self, title_tlas_va: u64) {
+        if self.tracks.remove(&title_tlas_va).is_some() {
+            self.elect_primary();
+        }
+    }
 }
 
 /// Coalescing slot allocator for `t252` (`SLOT_RT_GEOM_TABLE`) geometry records in
@@ -1920,6 +2175,14 @@ pub fn dxr_1_1_supported(device: &ID3D12Device) -> bool {
     query_raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0 && device.cast::<ID3D12Device5>().is_ok()
 }
 
+/// Cached serialized GPU hash table keyed by `(blas_gen, min_capacity)` when no pending
+/// list-local BLASes exist for the requesting command list.
+struct CachedGpuHashTable {
+    blas_gen: u64,
+    min_capacity: usize,
+    table: Vec<TlasHashEntry>,
+}
+
 /// Registry mapping 40-bit Xbox BLAS/TLAS VAs to native PC DXR 1.1 acceleration structures,
 /// backed by a lazy GPU-only `DEFAULT` sub-heap (`0 B` Host RAM).
 pub struct RtasRegistry {
@@ -1929,6 +2192,12 @@ pub struct RtasRegistry {
     /// Monotonic BLAS-table generation incremented whenever any visible BLAS entry is inserted,
     /// becomes GPU-visible (`ready_on_gpu` / `Q[3]` submitted), is compacted, or is removed/evicted.
     blas_gen: u64,
+    /// Active count of list-local (`!ready_on_gpu && q3_fence_val == 0 && origin_list_raw != 0`)
+    /// BLAS entries per `origin_list_raw`, allowing O(1) cache eligibility checks in `build_gpu_hash_table_cached`.
+    pending_local_lists: HashMap<usize, u32>,
+    /// Reusable CPU cache of the open-addressed GPU hash table for `(blas_gen, min_capacity)`
+    /// (shared across all 5 TLAS builds per frame with zero HashMap scans or allocations!).
+    cached_hash_table: Option<CachedGpuHashTable>,
     geom_slots: GeomSlotAllocator,
     budget_bytes: u64,
     #[cfg(windows)]
@@ -1953,6 +2222,8 @@ impl RtasRegistry {
             slices: HashMap::new(),
             next_gen: 1,
             blas_gen: 1,
+            pending_local_lists: HashMap::new(),
+            cached_hash_table: None,
             geom_slots: GeomSlotAllocator::new(RT_GEOM_MAX_RECORDS),
             budget_bytes: budget_bytes.clamp(64 << 20, MAX_DXR_SUBHEAP_BYTES),
             #[cfg(windows)]
@@ -1960,6 +2231,40 @@ impl RtasRegistry {
             #[cfg(windows)]
             dxr_checked: None,
         }
+    }
+
+    #[inline]
+    fn pending_local_key(e: &RtasEntry) -> Option<usize> {
+        (!e.is_tlas && e.pc_gpuva != 0 && !e.ready_on_gpu && e.q3_fence_val == 0 && e.origin_list_raw != 0)
+            .then_some(e.origin_list_raw)
+    }
+
+    #[inline]
+    fn note_local_add(&mut self, list_raw: usize) {
+        *self.pending_local_lists.entry(list_raw).or_insert(0) += 1;
+    }
+
+    #[inline]
+    fn note_local_remove(&mut self, list_raw: usize) {
+        if let Some(cnt) = self.pending_local_lists.get_mut(&list_raw) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.pending_local_lists.remove(&list_raw);
+            }
+        }
+    }
+
+    /// Returns `true` iff `current_list_raw` owns at least one pending list-local BLAS not yet
+    /// visible globally (`!ready_on_gpu && q3_fence_val == 0`). Strictly O(1).
+    #[inline]
+    pub fn has_pending_local_blas(&self, current_list_raw: usize) -> bool {
+        current_list_raw != 0
+            && self
+                .pending_local_lists
+                .get(&current_list_raw)
+                .copied()
+                .unwrap_or(0)
+                > 0
     }
 
     /// Current monotonic BLAS-table generation (changes whenever any BLAS entry changes visibility or GPUVA).
@@ -2045,7 +2350,11 @@ impl RtasRegistry {
             origin_list_raw: 0,
             q3_fence_val: 0,
         };
-        self.entries.insert(title_va, entry);
+        if let Some(old) = self.entries.insert(title_va, entry)
+            && let Some(list_raw) = Self::pending_local_key(&old)
+        {
+            self.note_local_remove(list_raw);
+        }
         if !is_tlas {
             self.bump_blas_gen();
         }
@@ -2055,10 +2364,22 @@ impl RtasRegistry {
     /// Marks `title_va` as pending GPU build on `origin_list_raw` so out-of-order parallel-translated
     /// TLAS lists NEVER reference an unbuilt BLAS slice before `origin_list_raw` finishes on the GPU.
     pub fn set_pending_gpu(&mut self, title_va: u64, origin_list_raw: usize) {
+        let mut old_local = None;
+        let mut new_local = None;
         if let Some(e) = self.entries.get_mut(&title_va) {
+            old_local = Self::pending_local_key(e);
             e.ready_on_gpu = false;
             e.origin_list_raw = origin_list_raw;
             e.q3_fence_val = 0;
+            new_local = Self::pending_local_key(e);
+        }
+        if old_local != new_local {
+            if let Some(old_l) = old_local {
+                self.note_local_remove(old_l);
+            }
+            if let Some(new_l) = new_local {
+                self.note_local_add(new_l);
+            }
         }
     }
 
@@ -2069,14 +2390,19 @@ impl RtasRegistry {
             return;
         }
         let mut changed = false;
+        let mut old_local = None;
         if let Some(e) = self.entries.get_mut(&title_va)
             && e.pc_gpuva == pc_gpuva
             && !e.ready_on_gpu
         {
+            old_local = Self::pending_local_key(e);
             if e.q3_fence_val != q3_fence_val {
                 e.q3_fence_val = q3_fence_val;
                 changed = true;
             }
+        }
+        if let Some(old_l) = old_local {
+            self.note_local_remove(old_l);
         }
         if changed {
             self.bump_blas_gen();
@@ -2086,18 +2412,36 @@ impl RtasRegistry {
     /// Marks `title_va` as GPU-ready once the submission that built `pc_gpuva` has landed.
     pub fn mark_ready_on_gpu(&mut self, title_va: u64, pc_gpuva: u64) {
         let mut became_visible = false;
+        let mut old_local = None;
         if let Some(e) = self.entries.get_mut(&title_va)
             && e.pc_gpuva == pc_gpuva
         {
-            if !e.ready_on_gpu && e.q3_fence_val == 0 {
+            old_local = Self::pending_local_key(e);
+            if !e.is_tlas && !e.ready_on_gpu && e.q3_fence_val == 0 {
                 became_visible = true;
             }
             e.ready_on_gpu = true;
             e.origin_list_raw = 0;
             e.q3_fence_val = 0;
         }
+        if let Some(old_l) = old_local {
+            self.note_local_remove(old_l);
+        }
         if became_visible {
             self.bump_blas_gen();
+        }
+    }
+
+    /// Marks a live TLAS entry (`is_tlas && pc_gpuva != 0`) as GPU-ready once its first Q[0]
+    /// build fence has landed (handles pipelined frames where a newer TLAS slice may already be
+    /// queued ahead on FIFO Q[0] when the first build's fence completes; never bumps `blas_gen`).
+    pub fn mark_tlas_ready_on_gpu(&mut self, title_va: u64) {
+        if let Some(e) = self.entries.get_mut(&title_va)
+            && e.is_tlas
+            && e.pc_gpuva != 0
+        {
+            e.ready_on_gpu = true;
+            e.origin_list_raw = 0;
         }
     }
 
@@ -2111,6 +2455,9 @@ impl RtasRegistry {
             return None;
         }
         if let Some(e) = self.entries.remove(&title_va) {
+            if let Some(old_l) = Self::pending_local_key(&e) {
+                self.note_local_remove(old_l);
+            }
             if e.geom_base != 0 && e.geom_count != 0 {
                 self.free_geom_range(e.geom_base, e.geom_count);
             }
@@ -2134,6 +2481,9 @@ impl RtasRegistry {
     /// Removes `title_va` from the registry (and frees any sub-heap slice owned by it).
     pub fn remove(&mut self, title_va: u64) -> Option<RtasEntry> {
         let entry = self.entries.remove(&title_va)?;
+        if let Some(old_l) = Self::pending_local_key(&entry) {
+            self.note_local_remove(old_l);
+        }
         if !entry.is_tlas {
             self.bump_blas_gen();
         }
@@ -2155,6 +2505,9 @@ impl RtasRegistry {
     /// returning them so the caller can retire them strictly behind GPU fence + `+4` frame grace.
     pub fn remove_deferred(&mut self, title_va: u64) -> Option<(RtasEntry, Option<AsSlice>)> {
         let entry = self.entries.remove(&title_va)?;
+        if let Some(old_l) = Self::pending_local_key(&entry) {
+            self.note_local_remove(old_l);
+        }
         if !entry.is_tlas {
             self.bump_blas_gen();
         }
@@ -2216,17 +2569,24 @@ impl RtasRegistry {
         new_size_bytes: u64,
         new_slice: Option<AsSlice>,
     ) -> Option<(RtasEntry, Option<AsSlice>)> {
-        let existing = self.entries.get_mut(&title_va)?;
-        let generation = self.next_gen;
-        self.next_gen = self.next_gen.wrapping_add(1).max(1);
-        existing.pc_gpuva = new_pc_gpuva;
-        existing.compacted = true;
-        existing.size_bytes = new_size_bytes;
-        existing.generation = generation;
-        existing.ready_on_gpu = true;
-        existing.origin_list_raw = 0;
-        existing.q3_fence_val = 0;
-        let updated = *existing;
+        let old_local;
+        let updated = {
+            let existing = self.entries.get_mut(&title_va)?;
+            old_local = Self::pending_local_key(existing);
+            let generation = self.next_gen;
+            self.next_gen = self.next_gen.wrapping_add(1).max(1);
+            existing.pc_gpuva = new_pc_gpuva;
+            existing.compacted = true;
+            existing.size_bytes = new_size_bytes;
+            existing.generation = generation;
+            existing.ready_on_gpu = true;
+            existing.origin_list_raw = 0;
+            existing.q3_fence_val = 0;
+            *existing
+        };
+        if let Some(old_l) = old_local {
+            self.note_local_remove(old_l);
+        }
         self.bump_blas_gen();
         let old = new_slice.and_then(|slice| self.slices.insert(title_va, slice));
         Some((updated, old))
@@ -2371,13 +2731,12 @@ impl RtasRegistry {
         self.subheap.as_ref().and_then(|h| h.find_va(va))
     }
 
-    /// Builds a power-of-two open-addressed GPU hash table of all GPU-ready BLAS entries (plus
-    /// Q[3]-submitted BLASes and BLASes recorded earlier on `current_list_raw`) for [`TLAS_PATCH_HLSL`].
-    pub fn build_gpu_hash_table_for_list(
-        &self,
+    fn populate_gpu_hash_table(
+        entries: &HashMap<u64, RtasEntry>,
         min_capacity: usize,
         current_list_raw: usize,
-    ) -> Vec<TlasHashEntry> {
+        table: &mut Vec<TlasHashEntry>,
+    ) {
         let is_visible = |e: &RtasEntry| -> bool {
             !e.is_tlas
                 && e.pc_gpuva != 0
@@ -2385,11 +2744,12 @@ impl RtasRegistry {
                     || e.q3_fence_val != 0
                     || (current_list_raw != 0 && e.origin_list_raw == current_list_raw))
         };
-        let blas_count = self.entries.values().filter(|e| is_visible(e)).count();
+        let blas_count = entries.values().filter(|e| is_visible(e)).count();
         let cap = (blas_count.saturating_mul(2).max(min_capacity).max(16)).next_power_of_two();
         let mask = (cap - 1) as u32;
-        let mut table = vec![TlasHashEntry::default(); cap];
-        for (&title_va, entry) in &self.entries {
+        table.clear();
+        table.resize(cap, TlasHashEntry::default());
+        for (&title_va, entry) in entries {
             if title_va == 0 || !is_visible(entry) {
                 continue;
             }
@@ -2411,7 +2771,49 @@ impl RtasRegistry {
                 slot = (slot + 1) & (mask as usize);
             }
         }
+    }
+
+    /// Builds a power-of-two open-addressed GPU hash table of all GPU-ready BLAS entries (plus
+    /// Q[3]-submitted BLASes and BLASes recorded earlier on `current_list_raw`) for [`TLAS_PATCH_HLSL`].
+    pub fn build_gpu_hash_table_for_list(
+        &self,
+        min_capacity: usize,
+        current_list_raw: usize,
+    ) -> Vec<TlasHashEntry> {
+        let mut table = Vec::new();
+        Self::populate_gpu_hash_table(&self.entries, min_capacity, current_list_raw, &mut table);
         table
+    }
+
+    /// Cached per-`blas_gen` GPU hash table builder:
+    /// - When `current_list_raw` has NO pending list-local BLASes (99%+ of TLAS builds, including
+    ///   all async `Q[3]` frames), reuses the cached serialized `Vec<TlasHashEntry>` in O(1) with
+    ///   zero HashMap iteration and zero heap allocation across all TLAS builds at the same `blas_gen`!
+    /// - On `blas_gen` advance, rebuilds directly into the cached `Vec` (reusing its heap allocation).
+    /// - When `current_list_raw` has pending list-local BLASes, builds an owned table without
+    ///   polluting the shared `blas_gen` cache.
+    pub fn build_gpu_hash_table_cached(
+        &mut self,
+        min_capacity: usize,
+        current_list_raw: usize,
+    ) -> Cow<'_, [TlasHashEntry]> {
+        if self.has_pending_local_blas(current_list_raw) {
+            return Cow::Owned(self.build_gpu_hash_table_for_list(min_capacity, current_list_raw));
+        }
+        let need_rebuild = self.cached_hash_table.as_ref().is_none_or(|c| {
+            c.blas_gen != self.blas_gen || c.min_capacity != min_capacity
+        });
+        if need_rebuild {
+            let cache = self.cached_hash_table.get_or_insert_with(|| CachedGpuHashTable {
+                blas_gen: 0,
+                min_capacity,
+                table: Vec::new(),
+            });
+            Self::populate_gpu_hash_table(&self.entries, min_capacity, 0, &mut cache.table);
+            cache.blas_gen = self.blas_gen;
+            cache.min_capacity = min_capacity;
+        }
+        Cow::Borrowed(&self.cached_hash_table.as_ref().unwrap().table)
     }
 
     /// Builds a power-of-two open-addressed GPU hash table of all GPU-ready BLAS entries for [`TLAS_PATCH_HLSL`].
@@ -2633,8 +3035,8 @@ pub fn geom_table_gpuva() -> u64 {
 /// 0=prebuild, 1=build_hook, 2=rehydrate_hook, 3=copy_hook,
 /// 4=blas_built, 5=blas_unpacked, 6=blas_empty, 7=blas_deferred,
 /// 8=blas_compacted, 9=tlas_built, 10=copies_exec, 11=geom_records_written,
-/// 12=tlas_skipped, 13=async_q3_submits.
-static HOOK_COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// 12=tlas_skipped, 13=async_q3_submits, 14=tlas_staggered.
+static HOOK_COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 /// TLAS skip-reject reason counters for telemetry (`rtas::line`):
 /// 0=no_sig, 1=gpu_written, 2=unreadable_vq, 3=retire_epoch, 4=blas_gen, 5=count_diff, 6=hash_diff.
@@ -2658,6 +3060,7 @@ pub fn line(frames: f64) {
     let geoms = HOOK_COUNTS[11].swap(0, Ordering::Relaxed) as f64 / f;
     let tlas_skipped = HOOK_COUNTS[12].swap(0, Ordering::Relaxed) as f64 / f;
     let async_q3_submits = HOOK_COUNTS[13].swap(0, Ordering::Relaxed) as f64 / f;
+    let tlas_staggered = HOOK_COUNTS[14].swap(0, Ordering::Relaxed) as f64 / f;
     let rej_nosig = TLAS_SKIP_REJECTS[0].swap(0, Ordering::Relaxed);
     let rej_gpu = TLAS_SKIP_REJECTS[1].swap(0, Ordering::Relaxed);
     let rej_vq = TLAS_SKIP_REJECTS[2].swap(0, Ordering::Relaxed);
@@ -2698,13 +3101,14 @@ pub fn line(frames: f64) {
         String::new()
     };
     tracing::info!(
-        "DXR 1.1 ({:?}, preset={:?}, tier={}, cap={}/f, compact_cap={}/f, async_q3={}): per frame prebuild={:.1}, BLAS={:.1} (unpack={:.1}, empty={:.1}, defer={:.1}, compact={:.1}), TLAS={:.1} (tlas_skipped={:.1}/f{}), async_q3_submits={:.1}/f, copy={:.1}, geoms={:.1}; live BLAS={} TLAS={}, bank={}/63 (free={}), retired={}, subheap={:.1}/{:.1} MiB (0 B Host RAM)",
+        "DXR 1.1 ({:?}, preset={:?}, tier={}, cap={}/f, compact_cap={}/f, async_q3={}, tlas_stride={}): per frame prebuild={:.1}, BLAS={:.1} (unpack={:.1}, empty={:.1}, defer={:.1}, compact={:.1}), TLAS={:.1} (tlas_skipped={:.1}/f, tlas_staggered={:.1}/f{}), async_q3_submits={:.1}/f, copy={:.1}, geoms={:.1}; live BLAS={} TLAS={}, bank={}/63 (free={}), retired={}, subheap={:.1}/{:.1} MiB (0 B Host RAM)",
         mode,
         rt_preset(),
         rt_tier(),
         max_blas_per_frame(),
         max_compacts_per_frame(),
         rt_async_q_enabled(),
+        rt_tlas_stride(),
         prebuild,
         blas,
         unpacked,
@@ -2713,6 +3117,7 @@ pub fn line(frames: f64) {
         compacted,
         tlas,
         tlas_skipped,
+        tlas_staggered,
         rej_suffix,
         async_q3_submits,
         copies,
@@ -3328,6 +3733,7 @@ struct DeferredBlas {
 
 /// Result of resolving one title geometry buffer (`Shadow` or test buffer) for BLAS build.
 #[cfg(windows)]
+#[derive(Clone, Copy, Default)]
 pub struct ResolvedGeomInput {
     pub raw: RawGeometryDesc,
     pub vb_buf_gpuva: u64,
@@ -3339,6 +3745,16 @@ pub struct ResolvedGeomInput {
     pub ib_buf_bytes: u32,
     pub ib_host_slot: u32,
     pub transform_gpuva: u64,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CachedTlasHashSlice {
+    frame: u64,
+    blas_gen: u64,
+    alloc_id: u64,
+    gpuva: u64,
+    table_len: usize,
 }
 
 /// Lazy GPU-only DXR 1.1 runtime owning the 64 MiB transient unpack ring, 64 MiB scratch ring,
@@ -3407,6 +3823,8 @@ pub struct DxrRuntime {
     in_flight_blas_ready: VecDeque<(u64, u64, u64)>,
     /// Zone 0+1 RTAS SRV refreshes deferred until the TLAS build fence lands on the GPU.
     in_flight_tlas_refreshes: VecDeque<(u64, u64, u64)>,
+    /// Standalone/test-path TLAS readiness markers awaiting `commit_flight_at`.
+    uncommitted_tlas_ready: Vec<(u64, u64)>,
     /// Deferred BLAS/TLAS slice & `t252` geom-slot retirer (`+4` frames + `>= 2` TLAS rebuilds for BLAS).
     retirer: DeferredSliceRetirer,
     /// Temporary oversized/overflow buffers kept alive until flight fence completes.
@@ -3421,6 +3839,16 @@ pub struct DxrRuntime {
     async_q: Option<AsyncRtasQueue>,
     /// Last live TLAS build signature per `title_tlas_va` for skipping redundant unchanged TLAS rebuilds.
     tlas_signatures: HashMap<u64, TlasBuildSignature>,
+    /// Primary vs secondary TLAS staggered throttling tracker (`VICTORY_RT_TLAS_STRIDE`).
+    tlas_stagger: TlasStaggerTracker,
+    /// Active secondary-TLAS stride (`1` = disabled/every frame; `2` = default in `Rt30`).
+    tlas_stride: u64,
+    /// Cached `tlas_hash_upload` GPU ring slice shared across all TLAS builds in the same `(frame, blas_gen)`.
+    cached_tlas_hash: CachedTlasHashSlice,
+    /// Reusable BLAS geometry scratch buffers avoiding repeated heap allocations on the 16x BLAS/f hot path.
+    scratch_prebuild_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    scratch_d3d_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    scratch_geom_records: Vec<RtGeomRecord>,
     /// Highest `Q[0]` fence value committed so far (used when `Q[3]` compaction publication retires an old BLAS slice).
     last_q0_committed_fence: u64,
 }
@@ -3772,6 +4200,7 @@ impl DxrRuntime {
             uncommitted_blas_ready: Vec::new(),
             in_flight_blas_ready: VecDeque::new(),
             in_flight_tlas_refreshes: VecDeque::new(),
+            uncommitted_tlas_ready: Vec::new(),
             retirer: DeferredSliceRetirer::new(),
             uncommitted_temp_bufs: Vec::new(),
             in_flight_temp_bufs: VecDeque::new(),
@@ -3781,8 +4210,25 @@ impl DxrRuntime {
             deferred_blas: VecDeque::new(),
             async_q,
             tlas_signatures: HashMap::new(),
+            tlas_stagger: TlasStaggerTracker::new(),
+            tlas_stride: 1,
+            cached_tlas_hash: CachedTlasHashSlice::default(),
+            scratch_prebuild_geoms: Vec::new(),
+            scratch_d3d_geoms: Vec::new(),
+            scratch_geom_records: Vec::new(),
             last_q0_committed_fence: 0,
         })
+    }
+
+    /// Configures secondary-TLAS stagger stride and synchronizes `DeferredSliceRetirer`'s safety guards.
+    pub fn set_tlas_stride(&mut self, stride: u64) {
+        let clamped = stride.clamp(1, MAX_TLAS_STRIDE);
+        self.tlas_stride = clamped;
+        self.retirer.set_tlas_stride(clamped);
+    }
+
+    pub fn tlas_stride(&self) -> u64 {
+        self.tlas_stride
     }
 
     pub fn has_async_q(&self) -> bool {
@@ -3997,12 +4443,13 @@ impl DxrRuntime {
         Some((Some(tmp), 0))
     }
 
-    /// Uploads `hash_table` into the fence-gated `tlas_hash_upload` ring (or transient `UPLOAD` fallback).
-    fn stage_hash_upload(
+    /// Uploads `hash_table` into the fence-gated `tlas_hash_upload` ring (or transient `UPLOAD` fallback),
+    /// returning `(gpuva, ring_alloc_id)` where `ring_alloc_id == 0` indicates a transient fallback buffer.
+    fn stage_hash_upload_tracked(
         &mut self,
         hash_table: &[TlasHashEntry],
         flight: Option<&mut ListRtasFlight>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let byte_len = std::mem::size_of_val(hash_table);
         let len_u64 = byte_len as u64;
         if let Some((off, _, id)) = self.tlas_hash_alloc.alloc_tracked(len_u64, AS_ALIGN) {
@@ -4017,7 +4464,7 @@ impl DxrRuntime {
                     byte_len,
                 );
             }
-            return Some(self.tlas_hash_upload_gpuva + off);
+            return Some((self.tlas_hash_upload_gpuva + off, id));
         }
         let tmp = Self::make_buffer(
             &self.device,
@@ -4045,7 +4492,7 @@ impl DxrRuntime {
         } else {
             self.uncommitted_temp_bufs.push(tmp);
         }
-        Some(gpuva)
+        Some((gpuva, 0))
     }
 
     /// Returns whether `vfmt` is a legal native PC DXR 1.1 triangle vertex format.
@@ -4342,8 +4789,9 @@ impl DxrRuntime {
         }
 
         let mut validated: Vec<ValidatedGeom<'_>> = Vec::with_capacity(resolved.len());
-        let mut prebuild_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
-            Vec::with_capacity(resolved.len());
+        let mut prebuild_geoms = std::mem::take(&mut self.scratch_prebuild_geoms);
+        prebuild_geoms.clear();
+        prebuild_geoms.reserve(resolved.len());
 
         for g in resolved {
             let canon = canonicalize_geometry_desc(&g.raw);
@@ -4482,6 +4930,7 @@ impl DxrRuntime {
         }
 
         if validated.is_empty() {
+            self.scratch_prebuild_geoms = prebuild_geoms;
             let entry = reg.insert(title_blas_va, 0, 0, true, 0, false);
             return (Some(entry), false);
         }
@@ -4508,6 +4957,7 @@ impl DxrRuntime {
             self.device5
                 .GetRaytracingAccelerationStructurePrebuildInfo(&prebuild_inputs, &mut prebuild);
         }
+        self.scratch_prebuild_geoms = prebuild_geoms;
         if prebuild.ResultDataMaxSizeInBytes == 0 {
             let entry = reg.insert(title_blas_va, 0, 0, true, 0, false);
             return (Some(entry), false);
@@ -4540,9 +4990,12 @@ impl DxrRuntime {
         };
 
         // Phase 3: Dispatch RTAS_UNPACK_HLSL for any Rockstar custom VB/IB geometries.
-        let mut d3d_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
-            Vec::with_capacity(validated.len());
-        let mut geom_records: Vec<RtGeomRecord> = Vec::with_capacity(validated.len());
+        let mut d3d_geoms = std::mem::take(&mut self.scratch_d3d_geoms);
+        d3d_geoms.clear();
+        d3d_geoms.reserve(validated.len());
+        let mut geom_records = std::mem::take(&mut self.scratch_geom_records);
+        geom_records.clear();
+        geom_records.reserve(validated.len());
         let mut used_unpack_ring = false;
         let mut any_unpacked = false;
         let mut transient_unpack_bufs: Vec<ID3D12Resource> = Vec::new();
@@ -4672,6 +5125,8 @@ impl DxrRuntime {
         }
 
         if d3d_geoms.is_empty() {
+            self.scratch_d3d_geoms = d3d_geoms;
+            self.scratch_geom_records = geom_records;
             reg.free_slice(slice);
             for tb in transient_unpack_bufs {
                 if let Some(f) = flight.as_deref_mut() {
@@ -4953,6 +5408,8 @@ impl DxrRuntime {
             reg.free_geom_range(gb, gc);
         }
         HOOK_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+        self.scratch_d3d_geoms = d3d_geoms;
+        self.scratch_geom_records = geom_records;
         // When unpack ran on Q[3], Q[0]'s compute RS/PSO was NOT clobbered!
         (Some(entry), any_unpacked && !use_q3)
     }
@@ -5145,6 +5602,58 @@ impl DxrRuntime {
         .map(|(entry, slot, _)| (entry, slot))
     }
 
+    /// Evaluates staggered secondary-TLAS throttling for `(title_tlas_va, instance_count, cur_frame)`.
+    /// Returns `Some((live_entry, bank_slot))` when an already-live secondary TLAS should reuse its
+    /// valid live GPUVA & bank slot on this staggered frame (zero shadow refresh, zero hash upload,
+    /// zero GPU build!). ALWAYS returns `None` (force build) when:
+    /// - `stride <= 1`, OR
+    /// - this TLAS is not yet live (`ready_on_gpu == false`, `pc_gpuva == 0`, or bank mismatch), OR
+    /// - this TLAS is the primary TLAS (largest `instance_count`), OR
+    /// - `retirer` urgently needs TLAS rebuilds (`retired_backlog > threshold`) or sub-heap headroom is tight, OR
+    /// - `(cur_frame + slot_idx) % stride == 0` or `cur_frame - last_built_frame >= stride`.
+    pub(crate) fn try_stagger_skip_tlas(
+        &mut self,
+        reg: &mut RtasRegistry,
+        bank: &RtasBank,
+        title_tlas_va: u64,
+        instance_count: u32,
+        cur_frame: u64,
+        stride: u64,
+    ) -> Option<(RtasEntry, u32)> {
+        if title_tlas_va == 0 || instance_count == 0 {
+            return None;
+        }
+        let existing = reg.get(title_tlas_va).filter(|e| e.is_tlas);
+        let existing_slot = bank.lookup_slot(title_tlas_va);
+        let existing_bank_gpuva = bank.lookup_gpuva(title_tlas_va);
+        let is_live = existing.is_some_and(|e| {
+            e.pc_gpuva != 0
+                && e.ready_on_gpu
+                && existing_slot != 0
+                && existing_bank_gpuva == e.pc_gpuva
+        });
+        let retirer_urgent = self
+            .retirer
+            .needs_urgent_tlas_rebuild(TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD)
+            || reg.subheap_available_bytes() < SUBHEAP_TLAS_RESERVE_BYTES.saturating_mul(2);
+        if self.tlas_stagger.evaluate(
+            title_tlas_va,
+            instance_count,
+            cur_frame,
+            stride,
+            is_live,
+            retirer_urgent,
+        ) == TlasStaggerDecision::StaggerSkip
+            && let Some(ex) = existing
+        {
+            reg.touch_last_used_frame(title_tlas_va, cur_frame);
+            HOOK_COUNTS[12].fetch_add(1, Ordering::Relaxed);
+            HOOK_COUNTS[14].fetch_add(1, Ordering::Relaxed);
+            return Some((ex, existing_slot));
+        }
+        None
+    }
+
     /// Returns `Some((entry, bank_slot, skipped))`. When `skipped == true`, the TLAS's input
     /// instance descriptors and `reg.blas_gen()` were unchanged since its last live build, so the
     /// redundant GPU rebuild was skipped and the existing live TLAS GPUVA & bank slot are reused!
@@ -5160,6 +5669,41 @@ impl DxrRuntime {
         instance_count: u32,
         inst_hash: Option<u64>,
         skip_unchanged: bool,
+        flight: Option<&mut ListRtasFlight>,
+    ) -> Option<(RtasEntry, u32, bool)> {
+        let cur_frame = crate::frame::current();
+        self.build_tlas_resolved_with_flight_ex(
+            reg,
+            bank,
+            mode,
+            list,
+            title_tlas_va,
+            src_instances_gpuva,
+            instance_count,
+            inst_hash,
+            skip_unchanged,
+            1,
+            cur_frame,
+            flight,
+        )
+    }
+
+    /// Full TLAS builder supporting both unchanged-content skipping and staggered secondary-TLAS
+    /// throttling (`tlas_stride > 1`) with per-`(frame, blas_gen)` cached GPU hash table reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_tlas_resolved_with_flight_ex(
+        &mut self,
+        reg: &mut RtasRegistry,
+        bank: &mut RtasBank,
+        mode: RtMode,
+        list: &ID3D12GraphicsCommandList,
+        title_tlas_va: u64,
+        src_instances_gpuva: u64,
+        instance_count: u32,
+        inst_hash: Option<u64>,
+        skip_unchanged: bool,
+        tlas_stride: u64,
+        cur_frame: u64,
         mut flight: Option<&mut ListRtasFlight>,
     ) -> Option<(RtasEntry, u32, bool)> {
         if title_tlas_va == 0 {
@@ -5167,6 +5711,7 @@ impl DxrRuntime {
         }
         if instance_count == 0 || src_instances_gpuva == 0 {
             self.tlas_signatures.remove(&title_tlas_va);
+            self.tlas_stagger.remove(title_tlas_va);
             let entry = reg.insert(title_tlas_va, 0, 0, false, 0, true);
             let slot = if let Some(f) = flight.as_deref_mut() {
                 let (s, old) = bank.assign_deferred(title_tlas_va, 0);
@@ -5179,10 +5724,9 @@ impl DxrRuntime {
             };
             return Some((entry, slot, false));
         }
-        let cur_frame = crate::frame::current();
         let blas_gen = reg.blas_gen();
 
-        // Fast-path: skip redundant TLAS rebuild when instance content hash & BLAS-table generation
+        // Fast-path 1: skip redundant TLAS rebuild when instance content hash & BLAS-table generation
         // are identical to the existing live TLAS and no retired BLAS slice needs more TLAS epochs!
         if skip_unchanged {
             let existing = reg.get(title_tlas_va).filter(|e| e.is_tlas);
@@ -5226,6 +5770,20 @@ impl DxrRuntime {
                     // `NoHash` granular reason (`gpu` vs `vq`) is counted at hash-capture site.
                 }
             }
+        }
+
+        // Fast-path 2: staggered secondary-TLAS throttling when `tlas_stride > 1`.
+        if tlas_stride > 1
+            && let Some((ex, existing_slot)) = self.try_stagger_skip_tlas(
+                reg,
+                bank,
+                title_tlas_va,
+                instance_count,
+                cur_frame,
+                tlas_stride,
+            )
+        {
+            return Some((ex, existing_slot, true));
         }
 
         let Ok(list4) = list.cast::<ID3D12GraphicsCommandList4>() else {
@@ -5282,15 +5840,47 @@ impl DxrRuntime {
             return None;
         };
 
-        let hash_table = reg.build_gpu_hash_table_for_list(64, list.as_raw() as usize);
-        let q3_needed = if let Some(ref q3) = self.async_q {
-            reg.max_in_flight_q3_fence().max(q3.submitted)
+        let list_raw = list.as_raw() as usize;
+        let has_local_blas = reg.has_pending_local_blas(list_raw);
+        let q3_needed = self.async_q.as_ref().map_or(0, |q3| q3.submitted);
+
+        // Reuse ONE GPU hash table upload slice across all TLAS builds in the same `(frame, blas_gen)`
+        // when no list-local BLASes exist (0 HashMap scans, 0 Vec allocs, 0 duplicate uploads!).
+        let cached_hit = if !has_local_blas
+            && self.cached_tlas_hash.alloc_id != 0
+            && self.cached_tlas_hash.frame == cur_frame
+            && self.cached_tlas_hash.blas_gen == blas_gen
+            && flight.is_some()
+            && self.tlas_hash_alloc.retain_id(self.cached_tlas_hash.alloc_id)
+        {
+            if let Some(f) = flight.as_deref_mut() {
+                f.tlas_hash_ids.push(self.cached_tlas_hash.alloc_id);
+            }
+            Some((self.cached_tlas_hash.gpuva, self.cached_tlas_hash.table_len))
         } else {
-            0
+            None
         };
-        let Some(hash_gpuva) = self.stage_hash_upload(&hash_table, flight.as_deref_mut()) else {
-            reg.free_slice(slice);
-            return None;
+        let (hash_gpuva, hash_table_len) = if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let hash_table = reg.build_gpu_hash_table_cached(64, list_raw);
+            let tbl_len = hash_table.len();
+            let Some((gpuva, alloc_id)) =
+                self.stage_hash_upload_tracked(&hash_table, flight.as_deref_mut())
+            else {
+                reg.free_slice(slice);
+                return None;
+            };
+            if !has_local_blas && alloc_id != 0 && flight.is_some() {
+                self.cached_tlas_hash = CachedTlasHashSlice {
+                    frame: cur_frame,
+                    blas_gen,
+                    alloc_id,
+                    gpuva,
+                    table_len: tbl_len,
+                };
+            }
+            (gpuva, tbl_len)
         };
 
         let inst_bytes = u64::from(instance_count) * 64;
@@ -5305,8 +5895,8 @@ impl DxrRuntime {
         // 3. Dispatch `TLAS_PATCH_HLSL` -> writes patched PC instances (`u0`) and `blas_geom_base[inst]` (`u1`).
         let params: [u32; 4] = [
             instance_count,
-            (hash_table.len() - 1) as u32,
-            hash_table.len().min(64) as u32,
+            (hash_table_len - 1) as u32,
+            hash_table_len.min(64) as u32,
             0,
         ];
         // SAFETY: open command list, valid PSO/RS, live non-overlapping GPUVAs.
@@ -5413,7 +6003,10 @@ impl DxrRuntime {
         } else {
             self.retirer.note_tlas_built();
         }
-        let entry = reg.insert_with_meta(
+        let prev_tlas_ready = reg
+            .get(title_tlas_va)
+            .is_some_and(|e| e.is_tlas && e.pc_gpuva != 0 && e.ready_on_gpu);
+        let mut entry = reg.insert_with_meta(
             title_tlas_va,
             slice.pc_gpuva,
             0,
@@ -5423,6 +6016,16 @@ impl DxrRuntime {
             true,
             cur_frame,
         );
+        // Gate staggering on first build: keep `ready_on_gpu == false` until this TLAS's first
+        // Q[0] build fence actually lands in `reclaim_full` (subsequent rebuilds of an already-live
+        // TLAS preserve `ready_on_gpu == true` so pipelined frames stagger cleanly on FIFO Q[0]).
+        if !prev_tlas_ready {
+            reg.set_pending_gpu(title_tlas_va, list_raw);
+            entry.ready_on_gpu = false;
+            entry.origin_list_raw = list_raw;
+        }
+        self.tlas_stagger
+            .note_built(title_tlas_va, instance_count, cur_frame);
         if let Some(hash) = inst_hash {
             self.tlas_signatures.insert(
                 title_tlas_va,
@@ -5451,6 +6054,8 @@ impl DxrRuntime {
             f.tlas_view_refreshes.push((title_tlas_va, slice.pc_gpuva));
             s
         } else {
+            self.uncommitted_tlas_ready
+                .push((title_tlas_va, slice.pc_gpuva));
             bank.assign(title_tlas_va, slice.pc_gpuva)
         };
         HOOK_COUNTS[9].fetch_add(1, Ordering::Relaxed);
@@ -5574,6 +6179,10 @@ impl DxrRuntime {
         }
         for (va, gpuva) in self.uncommitted_blas_ready.drain(..) {
             self.in_flight_blas_ready
+                .push_back((fence_value, va, gpuva));
+        }
+        for (va, gpuva) in self.uncommitted_tlas_ready.drain(..) {
+            self.in_flight_tlas_refreshes
                 .push_back((fence_value, va, gpuva));
         }
         self.unpack_ring_alloc.commit_flight(fence_value);
@@ -6071,11 +6680,13 @@ impl DxrRuntime {
             }
         }
 
-        // 7. Collect completed Zone 0+1 TLAS view refreshes (caller publishes outside locks).
+        // 7. Collect completed Zone 0+1 TLAS view refreshes (caller publishes outside locks)
+        //    and mark first-built TLASes `ready_on_gpu = true` now that their Q[0] fence landed.
         let mut tlas_refreshes = Vec::new();
         while let Some(&(fence, title_va, pc_gpuva)) = self.in_flight_tlas_refreshes.front() {
             if fence <= completed_fence {
                 self.in_flight_tlas_refreshes.pop_front();
+                reg.mark_tlas_ready_on_gpu(title_va);
                 tlas_refreshes.push((title_va, pc_gpuva));
             } else {
                 break;
@@ -6130,19 +6741,36 @@ struct PinnedSrvSlot {
 unsafe impl Send for PinnedSrvSlot {}
 
 #[cfg(windows)]
-static SHADOW_SRV_SLOTS: OnceLock<Mutex<HashMap<(u64, u64), PinnedSrvSlot>>> = OnceLock::new();
+static SHADOW_SRV_SLOTS: OnceLock<RwLock<HashMap<(u64, u64), PinnedSrvSlot>>> = OnceLock::new();
+
+/// Fast-path atomic hint: frame index on which the per-frame BLAS burst governor reached `max_blas_per_frame()`
+/// (`u64::MAX` = none). Allows overflow BLASes in burst frames to skip `resolve_geom_for_host` completely.
+#[cfg(windows)]
+static GOVERNOR_FULL_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Fast-path atomic mirror of `DxrRuntime::deferred_blas.len()` so steady-state TLAS builds avoid
+/// acquiring `DXR_RUNTIME` twice when no deferred BLASes are queued.
+#[cfg(windows)]
+static DEFERRED_BLAS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(windows)]
-fn ensure_shadow_srv_slot(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> u32 {
-    let cache = SHADOW_SRV_SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+fn ensure_shadow_srv_slot_for_heap(
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    heap_id: u64,
+    last_slot: &mut (u64, u32),
+) -> u32 {
+    if heap_id == 0 {
+        return 0;
+    }
     let shadow_id = shadow.id();
-    let heap_id = match crate::descriptor::with_view_heap(|h| h.id()) {
-        Some(id) => id,
-        None => return 0,
-    };
+    if last_slot.0 == shadow_id && last_slot.1 != 0 {
+        return last_slot.1;
+    }
+    let cache = SHADOW_SRV_SLOTS.get_or_init(|| RwLock::new(HashMap::new()));
     {
-        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&(heap_id, shadow_id)) {
+            *last_slot = (shadow_id, entry.slot);
             return entry.slot;
         }
     }
@@ -6156,7 +6784,7 @@ fn ensure_shadow_srv_slot(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> u32
     })
     .flatten();
     if let Some(slot) = allocated {
-        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
         // Drop pins belonging to obsolete view heaps if the heap rotated.
         if map.len() > 2048 {
             map.retain(|&(hid, _), _| hid == heap_id);
@@ -6168,6 +6796,7 @@ fn ensure_shadow_srv_slot(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> u32
                 _buffer: shadow.buffer.clone(),
             },
         );
+        *last_slot = (shadow_id, slot);
         slot
     } else {
         0
@@ -6184,8 +6813,9 @@ fn with_runtime<R>(f: impl FnOnce(&mut DxrRuntime) -> R) -> Option<R> {
         let mut guard = DXR_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() && !DXR_RUNTIME_TRIED.swap(true, Ordering::AcqRel) {
             if let Some(host) = crate::host::host()
-                && let Some(rt) = DxrRuntime::new_with_async(&host.device, rt_async_q_enabled())
+                && let Some(mut rt) = DxrRuntime::new_with_async(&host.device, rt_async_q_enabled())
             {
+                rt.set_tlas_stride(rt_tlas_stride());
                 GEOM_TABLE_GPUVA.store(rt.geom_table_gpuva(), Ordering::Release);
                 let null_va = rt.null_tlas_gpuva();
                 if null_va != 0 {
@@ -6254,9 +6884,19 @@ fn read_and_hash_tlas_instances(va: u64, bytes: u64) -> Option<u64> {
 }
 
 #[cfg(windows)]
+#[inline]
+fn push_q3_pin_dedup(pins: &mut Vec<ID3D12Resource>, buf: &ID3D12Resource) {
+    if pins.last().is_none_or(|p| p.as_raw() != buf.as_raw()) {
+        pins.push(buf.clone());
+    }
+}
+
+#[cfg(windows)]
 fn resolve_geom_for_host(
     hl: &crate::host::HostList,
     raw: &RawGeometryDesc,
+    heap_id: u64,
+    last_srv_slot: &mut (u64, u32),
     mut q3_pins: Option<&mut Vec<ID3D12Resource>>,
     intra_list_gpu_dep: &mut bool,
 ) -> ResolvedGeomInput {
@@ -6270,15 +6910,19 @@ fn resolve_geom_for_host(
             if let Some(sh) = crate::shadow::find(aabb_va, aabb_bytes) {
                 sh.refresh(hl, aabb_va, aabb_bytes);
                 hl.keep(&sh.buffer);
-                if hl.has_gpu_write_overlapping(
-                    std::sync::Arc::as_ptr(&sh) as usize,
-                    aabb_va as usize,
-                    aabb_bytes as usize,
-                ) {
+                if !*intra_list_gpu_dep
+                    && hl.has_gpu_write_overlapping(
+                        std::sync::Arc::as_ptr(&sh) as usize,
+                        aabb_va as usize,
+                        aabb_bytes as usize,
+                    )
+                {
                     *intra_list_gpu_dep = true;
                 }
-                if let Some(pins) = q3_pins.as_deref_mut() {
-                    pins.push(sh.buffer.clone());
+                if !*intra_list_gpu_dep
+                    && let Some(pins) = q3_pins.as_deref_mut()
+                {
+                    push_q3_pin_dedup(pins, &sh.buffer);
                 }
                 (sh.buffer_gpu(), sh.offset(aabb_va) as u32)
             } else {
@@ -6322,17 +6966,21 @@ fn resolve_geom_for_host(
                 let eff_va = query_va.max(sh.span().0);
                 sh.refresh(hl, eff_va, query_len);
                 hl.keep(&sh.buffer);
-                if hl.has_gpu_write_overlapping(
-                    std::sync::Arc::as_ptr(&sh) as usize,
-                    eff_va as usize,
-                    query_len as usize,
-                ) {
+                if !*intra_list_gpu_dep
+                    && hl.has_gpu_write_overlapping(
+                        std::sync::Arc::as_ptr(&sh) as usize,
+                        eff_va as usize,
+                        query_len as usize,
+                    )
+                {
                     *intra_list_gpu_dep = true;
                 }
-                if let Some(pins) = q3_pins.as_deref_mut() {
-                    pins.push(sh.buffer.clone());
+                if !*intra_list_gpu_dep
+                    && let Some(pins) = q3_pins.as_deref_mut()
+                {
+                    push_q3_pin_dedup(pins, &sh.buffer);
                 }
-                let slot = ensure_shadow_srv_slot(&sh);
+                let slot = ensure_shadow_srv_slot_for_heap(&sh, heap_id, last_srv_slot);
                 let width = sh.width().min(u64::from(u32::MAX)) as u32;
                 (sh.buffer_gpu(), sh.offset(raw.vertex_buffer) as u32, width, slot)
             } else {
@@ -6344,32 +6992,55 @@ fn resolve_geom_for_host(
 
     let (ib_buf_gpuva, ib_byte_off, ib_buf_bytes, ib_host_slot) =
         if raw.index_buffer != 0 && raw.index_count() > 0 {
-            let ib_bytes = if canon.orig_index_format == dxgi_fmt::R16_TYPELESS_MESHLET {
-                meshlet_ib_byte_span(raw.index_count(), |off| {
-                    // SAFETY: title memory VA read only if page is mapped; guard via shadow range if present.
-                    let addr = raw.index_buffer.checked_add(off)?;
-                    crate::shadow::find(addr, 4).and_then(|_| {
-                        Some(unsafe { (addr as *const u32).read_unaligned() })
-                    })
-                })
+            let (ib_sh, ib_bytes) = if canon.orig_index_format == dxgi_fmt::R16_TYPELESS_MESHLET {
+                // Single shadow lookup up front instead of locking the global shadow table per cluster
+                // header (up to 4,096x per meshlet geometry!).
+                if let Some(initial_sh) = crate::shadow::find(raw.index_buffer, 16) {
+                    let (span_start, span_len) = initial_sh.span();
+                    let span_end = span_start.saturating_add(span_len);
+                    let computed = meshlet_ib_byte_span(raw.index_count(), |off| {
+                        let addr = raw.index_buffer.checked_add(off)?;
+                        let in_initial = addr >= span_start && addr.saturating_add(4) <= span_end;
+                        if in_initial || crate::shadow::find(addr, 4).is_some() {
+                            // SAFETY: title memory VA verified inside mapped shadow span.
+                            Some(unsafe { (addr as *const u32).read_unaligned() })
+                        } else {
+                            None
+                        }
+                    });
+                    let need = computed.max(16);
+                    let sh = if raw.index_buffer.saturating_add(need) <= span_end {
+                        Some(initial_sh)
+                    } else {
+                        crate::shadow::find(raw.index_buffer, need)
+                    };
+                    (sh, need)
+                } else {
+                    (None, 0)
+                }
             } else {
                 let elem = if canon.orig_index_format == dxgi_fmt::R32_UINT { 4u64 } else { 2u64 };
-                u64::from(raw.index_count()).saturating_mul(elem)
+                let need = u64::from(raw.index_count()).saturating_mul(elem).max(16);
+                (crate::shadow::find(raw.index_buffer, need), need)
             };
-            if let Some(sh) = crate::shadow::find(raw.index_buffer, ib_bytes.max(16)) {
-                sh.refresh(hl, raw.index_buffer, ib_bytes.max(16));
+            if let Some(sh) = ib_sh {
+                sh.refresh(hl, raw.index_buffer, ib_bytes);
                 hl.keep(&sh.buffer);
-                if hl.has_gpu_write_overlapping(
-                    std::sync::Arc::as_ptr(&sh) as usize,
-                    raw.index_buffer as usize,
-                    ib_bytes.max(16) as usize,
-                ) {
+                if !*intra_list_gpu_dep
+                    && hl.has_gpu_write_overlapping(
+                        std::sync::Arc::as_ptr(&sh) as usize,
+                        raw.index_buffer as usize,
+                        ib_bytes as usize,
+                    )
+                {
                     *intra_list_gpu_dep = true;
                 }
-                if let Some(pins) = q3_pins.as_deref_mut() {
-                    pins.push(sh.buffer.clone());
+                if !*intra_list_gpu_dep
+                    && let Some(pins) = q3_pins.as_deref_mut()
+                {
+                    push_q3_pin_dedup(pins, &sh.buffer);
                 }
-                let slot = ensure_shadow_srv_slot(&sh);
+                let slot = ensure_shadow_srv_slot_for_heap(&sh, heap_id, last_srv_slot);
                 let width = sh.width().min(u64::from(u32::MAX)) as u32;
                 (sh.buffer_gpu(), sh.offset(raw.index_buffer) as u32, width, slot)
             } else {
@@ -6383,15 +7054,19 @@ fn resolve_geom_for_host(
         if let Some(sh) = crate::shadow::find(raw.f0, 48) {
             sh.refresh(hl, raw.f0, 48);
             hl.keep(&sh.buffer);
-            if hl.has_gpu_write_overlapping(
-                std::sync::Arc::as_ptr(&sh) as usize,
-                raw.f0 as usize,
-                48,
-            ) {
+            if !*intra_list_gpu_dep
+                && hl.has_gpu_write_overlapping(
+                    std::sync::Arc::as_ptr(&sh) as usize,
+                    raw.f0 as usize,
+                    48,
+                )
+            {
                 *intra_list_gpu_dep = true;
             }
-            if let Some(pins) = q3_pins.as_deref_mut() {
-                pins.push(sh.buffer.clone());
+            if !*intra_list_gpu_dep
+                && let Some(pins) = q3_pins.as_deref_mut()
+            {
+                push_q3_pin_dedup(pins, &sh.buffer);
             }
             sh.gpu(raw.f0)
         } else {
@@ -6412,6 +7087,24 @@ fn resolve_geom_for_host(
         ib_buf_bytes,
         ib_host_slot,
         transform_gpuva,
+    }
+}
+
+/// Stack-backed geometry resolution buffer (zero heap allocation for `<= 8` geometries per BLAS).
+#[cfg(windows)]
+enum ResolvedGeomsBuf {
+    Inline([ResolvedGeomInput; 8], usize),
+    Heap(Vec<ResolvedGeomInput>),
+}
+
+#[cfg(windows)]
+impl ResolvedGeomsBuf {
+    #[inline]
+    fn as_slice(&self) -> &[ResolvedGeomInput] {
+        match self {
+            Self::Inline(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
     }
 }
 
@@ -6438,32 +7131,85 @@ pub(crate) fn execute_build_rtas(
             return;
         }
 
+        let cur_frame = crate::frame::current();
+        let blas_cap = max_blas_per_frame();
+
+        // Fast-path: if the burst governor already hit its cap on `cur_frame`, defer immediately
+        // BEFORE running `resolve_geom_for_host` / `shadow::find` / `sh.refresh`!
+        if GOVERNOR_FULL_FRAME.load(Ordering::Relaxed) == cur_frame {
+            let deferred_now = with_runtime(|rt| {
+                if rt.governor_frame == cur_frame && rt.governor_blas_this_frame >= blas_cap {
+                    if rt.deferred_blas.len() < MAX_DEFERRED_BLAS {
+                        rt.deferred_blas.push_back(DeferredBlas {
+                            hdr: *hdr,
+                            geoms: geoms.to_vec(),
+                            rehydrate,
+                        });
+                        DEFERRED_BLAS_COUNT.store(rt.deferred_blas.len(), Ordering::Relaxed);
+                    }
+                    HOOK_COUNTS[7].fetch_add(1, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if deferred_now {
+                return;
+            }
+        }
+
         // Resolve resident shadows BEFORE acquiring DXR runtime lock (avoids lock-order inversion).
+        // Fetch `heap_id` once per BLAS and store `<= 8` geoms inline on the stack (0 heap allocs!).
+        let heap_id = crate::descriptor::with_view_heap(|h| h.id()).unwrap_or(0);
+        let mut last_srv_slot = (0u64, 0u32);
         let use_q3_pins = rt_async_q_enabled();
-        let mut q3_pins = Vec::new();
+        let mut q3_pins = if use_q3_pins {
+            Vec::with_capacity(geoms.len().min(16) * 2)
+        } else {
+            Vec::new()
+        };
         let mut intra_list_gpu_dep = false;
-        let resolved: Vec<ResolvedGeomInput> = geoms
-            .iter()
-            .map(|g| {
-                resolve_geom_for_host(
+        let resolved = if geoms.len() <= 8 {
+            let mut arr = [ResolvedGeomInput::default(); 8];
+            for (dst, g) in arr.iter_mut().zip(geoms.iter()) {
+                *dst = resolve_geom_for_host(
                     hl,
                     g,
+                    heap_id,
+                    &mut last_srv_slot,
                     if use_q3_pins {
                         Some(&mut q3_pins)
                     } else {
                         None
                     },
                     &mut intra_list_gpu_dep,
-                )
-            })
-            .collect();
+                );
+            }
+            ResolvedGeomsBuf::Inline(arr, geoms.len())
+        } else {
+            let mut v = Vec::with_capacity(geoms.len());
+            for g in geoms {
+                v.push(resolve_geom_for_host(
+                    hl,
+                    g,
+                    heap_id,
+                    &mut last_srv_slot,
+                    if use_q3_pins {
+                        Some(&mut q3_pins)
+                    } else {
+                        None
+                    },
+                    &mut intra_list_gpu_dep,
+                ));
+            }
+            ResolvedGeomsBuf::Heap(v)
+        };
         let allow_q3 = !intra_list_gpu_dep;
 
         hl.list.flush_barriers();
         hl.note_light_marker("rtas:build_blas");
         let raw_list = hl.list.raw();
-        let cur_frame = crate::frame::current();
-        let blas_cap = max_blas_per_frame();
         let compact_cap = max_compacts_per_frame();
 
         // Take any existing flight on `hl` so multiple BLAS builds in one `HostList` share ONE open `Q[3]` list!
@@ -6493,17 +7239,22 @@ pub(crate) fn execute_build_rtas(
 
             // Burst Governor: cap heavy BLAS builds per frame (`VICTORY_RT_MAX_BLAS_PER_FRAME`).
             if rt.governor_blas_this_frame >= blas_cap {
+                GOVERNOR_FULL_FRAME.store(cur_frame, Ordering::Relaxed);
                 if rt.deferred_blas.len() < MAX_DEFERRED_BLAS {
                     rt.deferred_blas.push_back(DeferredBlas {
                         hdr: *hdr,
                         geoms: geoms.to_vec(),
                         rehydrate,
                     });
+                    DEFERRED_BLAS_COUNT.store(rt.deferred_blas.len(), Ordering::Relaxed);
                 }
                 HOOK_COUNTS[7].fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             rt.governor_blas_this_frame += 1;
+            if rt.governor_blas_this_frame >= blas_cap {
+                GOVERNOR_FULL_FRAME.store(cur_frame, Ordering::Relaxed);
+            }
             let emit_compact = !rehydrate && rt_compact_enabled();
             if allow_q3 && rt.has_async_q() && !q3_pins.is_empty() {
                 flight.q3_kept_resources.extend(q3_pins.drain(..));
@@ -6513,7 +7264,7 @@ pub(crate) fn execute_build_rtas(
                 mode,
                 raw_list,
                 hdr.dest_va,
-                &resolved,
+                resolved.as_slice(),
                 emit_compact,
                 Some(&mut flight),
                 allow_q3,
@@ -6534,6 +7285,31 @@ pub(crate) fn execute_build_rtas(
         }
     } else if hdr.kind == 0 {
         // TLAS build: never throttled by BLAS burst governor; also drains deferred BLASes if budget remains.
+        let cur_frame = crate::frame::current();
+        let tlas_stride = rt_tlas_stride();
+
+        // Fast-path staggered secondary-TLAS throttling: skip BEFORE shadow lookup / refresh / VirtualQuery /
+        // hash / GPU build when an already-live secondary TLAS is off-stride on `cur_frame`!
+        if tlas_stride > 1 && hdr.instance_descs_va != 0 && hdr.num_descs > 0 {
+            let staggered_skip = with_runtime(|rt| {
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                let bank = rtas_bank().read().unwrap_or_else(|e| e.into_inner());
+                rt.try_stagger_skip_tlas(
+                    &mut reg,
+                    &bank,
+                    hdr.dest_va,
+                    hdr.num_descs,
+                    cur_frame,
+                    tlas_stride,
+                )
+                .is_some()
+            })
+            .unwrap_or(false);
+            if staggered_skip {
+                return;
+            }
+        }
+
         let skip_enabled = rt_tlas_skip_enabled();
         let (src_inst_gpuva, safe_inst_count, inst_hash) = if hdr.instance_descs_va != 0 && hdr.num_descs > 0 {
             let bytes = u64::from(hdr.num_descs).saturating_mul(64);
@@ -6577,31 +7353,34 @@ pub(crate) fn execute_build_rtas(
             (0, 0, None)
         };
 
-        // Drain up to 4 deferred BLAS builds before TLAS if frame governor has budget left.
-        let cur_frame = crate::frame::current();
+        // Drain up to 4 deferred BLAS builds before TLAS if frame governor has budget left
+        // (skip extra DXR_RUNTIME lock completely when `DEFERRED_BLAS_COUNT == 0`!).
         let blas_cap = max_blas_per_frame();
         let compact_cap = max_compacts_per_frame();
-        let deferred_batch: Vec<DeferredBlas> = with_runtime(|rt| {
-            if rt.governor_frame != cur_frame {
-                rt.governor_frame = cur_frame;
-                rt.governor_blas_this_frame = 0;
-                rt.governor_compacts_this_frame = 0;
-            }
-            let room = blas_cap.saturating_sub(rt.governor_blas_this_frame).min(4) as usize;
-            let mut batch = Vec::with_capacity(room);
-            for _ in 0..room {
-                if let Some(item) = rt.deferred_blas.pop_front() {
-                    batch.push(item);
-                } else {
-                    break;
+        if DEFERRED_BLAS_COUNT.load(Ordering::Relaxed) > 0 {
+            let deferred_batch: Vec<DeferredBlas> = with_runtime(|rt| {
+                if rt.governor_frame != cur_frame {
+                    rt.governor_frame = cur_frame;
+                    rt.governor_blas_this_frame = 0;
+                    rt.governor_compacts_this_frame = 0;
                 }
-            }
-            batch
-        })
-        .unwrap_or_default();
+                let room = blas_cap.saturating_sub(rt.governor_blas_this_frame).min(4) as usize;
+                let mut batch = Vec::with_capacity(room);
+                for _ in 0..room {
+                    if let Some(item) = rt.deferred_blas.pop_front() {
+                        batch.push(item);
+                    } else {
+                        break;
+                    }
+                }
+                DEFERRED_BLAS_COUNT.store(rt.deferred_blas.len(), Ordering::Relaxed);
+                batch
+            })
+            .unwrap_or_default();
 
-        for item in deferred_batch {
-            execute_build_rtas(hl, &item.hdr, &item.geoms, item.rehydrate);
+            for item in deferred_batch {
+                execute_build_rtas(hl, &item.hdr, &item.geoms, item.rehydrate);
+            }
         }
 
         hl.list.flush_barriers();
@@ -6629,7 +7408,7 @@ pub(crate) fn execute_build_rtas(
                 rt.governor_compacts_this_frame =
                     rt.governor_compacts_this_frame.saturating_add(done as u32);
             }
-            rt.build_tlas_resolved_with_flight(
+            rt.build_tlas_resolved_with_flight_ex(
                 &mut reg,
                 &mut bank,
                 mode,
@@ -6639,6 +7418,8 @@ pub(crate) fn execute_build_rtas(
                 safe_inst_count,
                 inst_hash,
                 skip_enabled,
+                1, // stagger already evaluated before shadow refresh
+                cur_frame,
                 Some(&mut flight),
             )
             .map(|(entry, slot, skipped)| (slot, entry.pc_gpuva, skipped))
@@ -7340,6 +8121,232 @@ mod tests {
             1 => [py, pz, px],
             _ => [px, py, pz],
         }
+    }
+
+    #[test]
+    fn tlas_stagger_primary_first_build_stride_rollback_and_retirer_uaf_safety() {
+        // 1. Parse VICTORY_RT_TLAS_STRIDE defaults & rollback (=1).
+        assert_eq!(parse_rt_tlas_stride(None, RtPreset::Rt30), DEFAULT_TLAS_STRIDE_RT30);
+        assert_eq!(DEFAULT_TLAS_STRIDE_RT30, 2);
+        assert_eq!(parse_rt_tlas_stride(None, RtPreset::Full), DEFAULT_TLAS_STRIDE_FULL);
+        assert_eq!(DEFAULT_TLAS_STRIDE_FULL, 1);
+        assert_eq!(parse_rt_tlas_stride(Some("1"), RtPreset::Rt30), 1);
+        assert_eq!(parse_rt_tlas_stride(Some("0"), RtPreset::Rt30), 1);
+        assert_eq!(parse_rt_tlas_stride(Some("3"), RtPreset::Full), 3);
+        assert_eq!(parse_rt_tlas_stride(Some("99"), RtPreset::Rt30), MAX_TLAS_STRIDE);
+
+        // 2. Simulate 5 GTA VI TLASes: 1 primary (4000 insts) + 4 secondaries (800, 600, 400, 200).
+        let tlas_vas = [
+            (0x20_0001_0000u64, 4000u32), // primary
+            (0x20_0002_0000u64, 800u32),  // secondary 1
+            (0x20_0003_0000u64, 600u32),  // secondary 2
+            (0x20_0004_0000u64, 400u32),  // secondary 3
+            (0x20_0005_0000u64, 200u32),  // secondary 4
+        ];
+        let mut tracker = TlasStaggerTracker::new();
+
+        // Frame 1: none are live yet (`is_live = false` / `ready_on_gpu = false`) -> ALL 5 MUST build!
+        for &(va, count) in &tlas_vas {
+            assert_eq!(
+                tracker.evaluate(va, count, 1, 2, false, false),
+                TlasStaggerDecision::Build,
+                "first build of TLAS {va:#x} must NEVER be skipped"
+            );
+            tracker.note_built(va, count, 1);
+        }
+        assert_eq!(tracker.primary_va(), tlas_vas[0].0, "largest TLAS must be elected primary");
+
+        // Frames 2..=11 at stride=2 with all 5 live:
+        // - Primary builds EVERY single frame (10/10).
+        // - Exactly 2 secondaries build and 2 secondaries stagger-skip every frame (total 3 built, 2 skipped).
+        // - Every secondary rebuilds at least once every 2 frames (never skipped 2 frames in a row).
+        let mut built_per_tlas = [0u32; 5];
+        let mut prev_skipped = [false; 5];
+        for frame in 2..=11u64 {
+            let mut frame_built = 0u32;
+            let mut frame_staggered = 0u32;
+            for (idx, &(va, count)) in tlas_vas.iter().enumerate() {
+                let dec = tracker.evaluate(va, count, frame, 2, true, false);
+                if dec == TlasStaggerDecision::Build {
+                    tracker.note_built(va, count, frame);
+                    built_per_tlas[idx] += 1;
+                    frame_built += 1;
+                    prev_skipped[idx] = false;
+                } else {
+                    assert_ne!(idx, 0, "primary TLAS must NEVER be stagger-skipped");
+                    assert!(
+                        !prev_skipped[idx],
+                        "secondary TLAS {idx} must never skip 2 consecutive frames at stride=2"
+                    );
+                    prev_skipped[idx] = true;
+                    frame_staggered += 1;
+                }
+            }
+            assert_eq!(frame_built, 3, "frame {frame}: expected 1 primary + 2 secondary builds");
+            assert_eq!(frame_staggered, 2, "frame {frame}: expected 2 staggered secondary skips");
+        }
+        assert_eq!(built_per_tlas[0], 10, "primary built every frame");
+        for i in 1..5 {
+            assert_eq!(built_per_tlas[i], 5, "secondary {i} built on half the frames");
+        }
+
+        // Urgent retirer backlog bypasses staggering -> ALL 5 build immediately!
+        for &(va, count) in &tlas_vas {
+            assert_eq!(
+                tracker.evaluate(va, count, 12, 2, true, true),
+                TlasStaggerDecision::Build,
+                "urgent retirer backlog must disable staggering"
+            );
+        }
+
+        // VICTORY_RT_TLAS_STRIDE=1 rollback disables staggering -> ALL 5 build every frame!
+        for &(va, count) in &tlas_vas {
+            assert_eq!(
+                tracker.evaluate(va, count, 12, 1, true, false),
+                TlasStaggerDecision::Build,
+                "stride=1 rollback must build all TLASes every frame"
+            );
+        }
+
+        // 3. DeferredSliceRetirer 100% UAF-safety when secondary TLASes stagger at stride=2:
+        //    5 live TLASes * stride 2 = min 10 completed TLAS rebuilds AND min 5 frames (+4 + (2-1))!
+        let mut ret = DeferredSliceRetirer::with_tlas_stride(2);
+        let old_blas = AsSlice {
+            chunk_idx: 0,
+            offset: 0x2000,
+            size: 0x4000,
+            pc_gpuva: 0x5_0000_2000,
+        };
+        // Retire BLAS at frame 100, fence 10 while 5 TLASes are live.
+        ret.retire_committed(old_blas, true, 5, Some((1, 2)), 10, 100);
+        assert_eq!(ret.pending_blas_count(), 1);
+        assert!(!ret.needs_urgent_tlas_rebuild(TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD));
+
+        // Simulate 3 frames of staggered TLAS builds (3 rebuilds/frame = 9 total < 10 required).
+        // Even if frame reaches 105, only 9 TLAS rebuilds have landed -> MUST STAY PINNED!
+        for step in 1..=3u64 {
+            ret.note_tlas_built_committed(3, 10 + step);
+        }
+        assert!(
+            ret.reclaim(13, 105).is_empty(),
+            "displaced BLAS must stay pinned at 9 < 10 TLAS rebuilds under stride=2"
+        );
+        // 4th staggered frame brings total completed TLAS rebuilds to 12 >= 10, BUT frame 104 < 105 -> STILL PINNED!
+        ret.note_tlas_built_committed(3, 14);
+        assert!(
+            ret.reclaim(14, 104).is_empty(),
+            "displaced BLAS must stay pinned before +5 frame grace under stride=2"
+        );
+        // Once fence 14 lands (12 >= 10 TLAS rebuilds, guaranteeing every staggered secondary rebuilt)
+        // AND frame >= 105 (+5 frames) -> cleanly freed!
+        assert_eq!(ret.reclaim(14, 105), vec![(old_blas, Some((1, 2)))]);
+        assert_eq!(ret.pending_blas_count(), 0);
+
+        // Verify urgent backlog threshold trips strictly above TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD.
+        for i in 0..=TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD {
+            let s = AsSlice {
+                chunk_idx: 0,
+                offset: (i as u64) * 256,
+                size: 256,
+                pc_gpuva: 0x6_0000_0000 + (i as u64) * 256,
+            };
+            ret.retire_committed(s, true, 5, None, 20, 200);
+        }
+        assert!(ret.needs_urgent_tlas_rebuild(TLAS_STAGGER_RETIRE_BACKLOG_THRESHOLD));
+    }
+
+    #[test]
+    fn cached_blas_gen_hash_table_bit_identical_and_shared_ring_retain() {
+        let mut reg = RtasRegistry::default();
+        for i in 1..=120u64 {
+            let title_va = 0x10_0000_0000 + i * 0x1000;
+            let pc_gpuva = 0xA_0000_0000 + i * 0x1000;
+            let gb = reg.alloc_geom_base(1);
+            reg.insert_with_meta(title_va, pc_gpuva, gb, 1, i % 3 == 0, 4096, false, 1);
+        }
+        // Insert 5 TLASes (excluded from BLAS hash table).
+        for t in 1..=5u64 {
+            reg.insert_with_meta(0x20_0000_0000 + t * 0x1000, 0xB_0000_0000 + t * 0x1000, 0, 0, false, 8192, true, 1);
+        }
+
+        let list_a = 0x1111usize;
+        let list_b = 0x2222usize;
+        let baseline = reg.build_gpu_hash_table_for_list(64, list_a);
+
+        // Multiple calls at same blas_gen produce bit-identical slices and hit the Cow::Borrowed cache!
+        let c1 = reg.build_gpu_hash_table_cached(64, list_a);
+        assert!(matches!(c1, Cow::Borrowed(_)));
+        assert_eq!(c1.as_ref(), baseline.as_slice());
+        drop(c1);
+
+        let c2 = reg.build_gpu_hash_table_cached(64, list_b);
+        assert!(matches!(c2, Cow::Borrowed(_)));
+        assert_eq!(c2.as_ref(), baseline.as_slice());
+        drop(c2);
+
+        // Marking a TLAS ready on GPU must NOT bump blas_gen or invalidate the BLAS hash table!
+        let gen_before_tlas = reg.blas_gen();
+        reg.set_pending_gpu(0x20_0000_1000, list_a);
+        assert!(!reg.has_pending_local_blas(list_a), "pending TLAS is not a pending local BLAS");
+        reg.mark_tlas_ready_on_gpu(0x20_0000_1000);
+        assert_eq!(reg.blas_gen(), gen_before_tlas);
+        assert!(reg.get(0x20_0000_1000).unwrap().ready_on_gpu);
+
+        // Add a pending list-local BLAS on `list_a`:
+        // - `list_a` sees it (Cow::Owned, bit-identical to uncached build_gpu_hash_table_for_list).
+        // - `list_b` does NOT see it (Cow::Borrowed cache hit without unready BLAS!).
+        let local_va = 0x10_9999_0000u64;
+        let local_gpuva = 0xA_9999_0000u64;
+        reg.insert_with_meta(local_va, local_gpuva, 1, 1, false, 4096, false, 2);
+        reg.set_pending_gpu(local_va, list_a);
+        assert!(reg.has_pending_local_blas(list_a));
+        assert!(!reg.has_pending_local_blas(list_b));
+
+        let expected_a = reg.build_gpu_hash_table_for_list(64, list_a);
+        let expected_b = reg.build_gpu_hash_table_for_list(64, list_b);
+        assert_ne!(expected_a, expected_b);
+
+        let got_a = reg.build_gpu_hash_table_cached(64, list_a);
+        assert!(matches!(got_a, Cow::Owned(_)));
+        assert_eq!(got_a.as_ref(), expected_a.as_slice());
+        drop(got_a);
+
+        let got_b = reg.build_gpu_hash_table_cached(64, list_b);
+        assert!(matches!(got_b, Cow::Borrowed(_)));
+        assert_eq!(got_b.as_ref(), expected_b.as_slice());
+        drop(got_b);
+
+        // Once submitted on Q[3], `list_a` is no longer local-only and BOTH lists hit the updated cache!
+        reg.mark_q3_submitted(local_va, local_gpuva, 7);
+        assert!(!reg.has_pending_local_blas(list_a));
+        let expected_post_q3 = reg.build_gpu_hash_table_for_list(64, list_b);
+        let got_post_q3 = reg.build_gpu_hash_table_cached(64, list_b);
+        assert!(matches!(got_post_q3, Cow::Borrowed(_)));
+        assert_eq!(got_post_q3.as_ref(), expected_post_q3.as_slice());
+        drop(got_post_q3);
+
+        // Verify FenceGatedRing::retain_id keeps a shared tlas_hash_upload slice pinned across
+        // multiple HostList flights until ALL owners commit/cancel AND the highest fence lands!
+        let mut ring = FenceGatedRing::new(4096);
+        let (off, _, id) = ring.alloc_tracked(1024, 256).unwrap();
+        assert_eq!(off, 0);
+        // Flight 2 and speculative Flight 3 share the exact same uploaded hash slice!
+        assert!(ring.retain_id(id));
+        assert!(ring.retain_id(id));
+        assert_eq!(ring.used_bytes(), 1024, "retaining shared slice consumes 0 extra ring bytes");
+
+        // Flight 1 submits at fence 10; Flight 3 cancels; Flight 2 still uncommitted -> MUST STAY PINNED!
+        ring.commit_ids(&[id], 10);
+        ring.cancel_ids(&[id]);
+        assert_eq!(ring.reclaim(10), 0, "uncommitted Flight 2 must keep shared slice pinned");
+        assert_eq!(ring.used_bytes(), 1024);
+
+        // Flight 2 submits at fence 12 -> fence 10/11 MUST NOT reclaim; fence 12 reclaims cleanly!
+        ring.commit_ids(&[id], 12);
+        assert_eq!(ring.reclaim(11), 0);
+        assert_eq!(ring.reclaim(12), 1024);
+        assert_eq!(ring.used_bytes(), 0);
+        assert!(!ring.retain_id(id), "reclaimed slice must reject retain_id");
     }
 
     #[test]
@@ -9683,6 +10690,231 @@ mod tests {
                 "DXR 1.1 async Q[3] + TLAS skip PASS on RX 6800: compacted={}, q3_submits={}, live_tlas={:#x}",
                 compacted, q3_val1, tlas_mut.pc_gpuva
             );
+        }
+
+        #[test]
+        fn dxr_1_1_staggered_tlas_and_cached_hash_upload_on_hw() {
+            let Some(mut rig) = ComputeRig::new(true) else {
+                eprintln!("no hardware D3D12 device available; skipping staggered TLAS HW test");
+                return;
+            };
+            if !dxr_1_1_supported(&rig.device) {
+                eprintln!("hardware adapter lacks DXR Tier 1.1; skipping staggered TLAS HW test");
+                return;
+            }
+
+            let mut rt = DxrRuntime::new_with_async(&rig.device, true)
+                .expect("DxrRuntime::new_with_async(true)");
+            rt.set_tlas_stride(2);
+            let mut reg = RtasRegistry::new(64 << 20);
+            let mut bank = RtasBank::new();
+
+            // Build 1 simple BLAS so TLAS instances reference a real PC DXR BLAS.
+            let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            let vb_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), size_of_val(&verts))
+            };
+            let vb_buf = rig.upload_bytes(vb_bytes);
+            let title_blas_va = 0x10_4444_0000u64;
+            let resolved = ResolvedGeomInput {
+                raw: RawGeometryDesc::triangles(
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32,
+                    0,
+                    0,
+                    dxgi_fmt::R32G32B32_FLOAT,
+                    0,
+                    3,
+                    0,
+                    0x10_1111_0000,
+                    12,
+                ),
+                vb_buf_gpuva: unsafe { vb_buf.GetGPUVirtualAddress() },
+                vb_byte_off: 0,
+                vb_buf_bytes: vb_bytes.len() as u32,
+                vb_host_slot: 100,
+                ib_buf_gpuva: 0,
+                ib_byte_off: 0,
+                ib_buf_bytes: 0,
+                ib_host_slot: 0,
+                transform_gpuva: 0,
+            };
+            let mut fl0 = ListRtasFlight::default();
+            fl0.q3_kept_resources.push(vb_buf.clone());
+            let (blas_e, _) = rt.build_blas_resolved_with_flight(
+                &mut reg,
+                RtMode::Hw,
+                &rig.list,
+                title_blas_va,
+                &[resolved],
+                false,
+                Some(&mut fl0),
+            );
+            assert!(blas_e.is_some());
+            {
+                let mut slice = [&mut fl0];
+                let _ = rt.submit_q3_flights_inner(&mut reg, &mut slice, None, 1);
+            }
+            rt.wait_q3_cpu_idle_inner();
+            rig.execute_and_wait();
+            rt.commit_list_flights_at(vec![fl0], &mut bank, 1, 1);
+            let _ = rt.reclaim_at(&mut reg, 1, 1);
+
+            // Prepare 3 TLAS instance buffers: primary (4 instances) + 2 secondaries (1 instance each).
+            let make_inst = |tx: f32| D3D12_RAYTRACING_INSTANCE_DESC {
+                Transform: [1.0, 0.0, 0.0, tx, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                _bitfield1: 0xFF00_0001,
+                _bitfield2: 0,
+                AccelerationStructure: title_blas_va,
+            };
+            let pri_insts = [make_inst(0.0), make_inst(2.0), make_inst(4.0), make_inst(6.0)];
+            let pri_buf = rig.upload_bytes(unsafe {
+                std::slice::from_raw_parts(pri_insts.as_ptr().cast::<u8>(), size_of_val(&pri_insts))
+            });
+            let sec_inst = make_inst(1.0);
+            let sec_buf = rig.upload_bytes(unsafe {
+                std::slice::from_raw_parts((&raw const sec_inst).cast::<u8>(), size_of_val(&sec_inst))
+            });
+
+            let pri_va = 0x20_1000_0000u64;
+            let sec1_va = 0x20_2000_0000u64;
+            let sec2_va = 0x20_3000_0000u64;
+
+            // Frame 10 (first builds, ready_on_gpu == false): ALL 3 MUST build, AND all 3 share ONE
+            // `tlas_hash_upload` ring slice (because frame & blas_gen are identical!).
+            let mut fl_f10 = ListRtasFlight::default();
+            let (_, _, sk_p) = rt
+                .build_tlas_resolved_with_flight_ex(
+                    &mut reg,
+                    &mut bank,
+                    RtMode::Hw,
+                    &rig.list,
+                    pri_va,
+                    unsafe { pri_buf.GetGPUVirtualAddress() },
+                    4,
+                    None,
+                    false,
+                    2,
+                    10,
+                    Some(&mut fl_f10),
+                )
+                .expect("primary frame 10");
+            assert!(!sk_p);
+            let hash_used_after_first = rt.tlas_hash_alloc.used_bytes();
+            assert!(hash_used_after_first > 0);
+
+            let (s1_e, s1_slot, sk_s1) = rt
+                .build_tlas_resolved_with_flight_ex(
+                    &mut reg,
+                    &mut bank,
+                    RtMode::Hw,
+                    &rig.list,
+                    sec1_va,
+                    unsafe { sec_buf.GetGPUVirtualAddress() },
+                    1,
+                    None,
+                    false,
+                    2,
+                    10,
+                    Some(&mut fl_f10),
+                )
+                .expect("sec1 frame 10");
+            assert!(!sk_s1, "first build of sec1 must not skip");
+            let (s2_e, s2_slot, sk_s2) = rt
+                .build_tlas_resolved_with_flight_ex(
+                    &mut reg,
+                    &mut bank,
+                    RtMode::Hw,
+                    &rig.list,
+                    sec2_va,
+                    unsafe { sec_buf.GetGPUVirtualAddress() },
+                    1,
+                    None,
+                    false,
+                    2,
+                    10,
+                    Some(&mut fl_f10),
+                )
+                .expect("sec2 frame 10");
+            assert!(!sk_s2, "first build of sec2 must not skip");
+            assert_eq!(
+                rt.tlas_hash_alloc.used_bytes(),
+                hash_used_after_first,
+                "3 TLAS builds at same (frame, blas_gen) must share ONE tlas_hash_upload slice"
+            );
+
+            rig.execute_and_wait();
+            rig.assert_no_debug_errors("staggered TLAS first frame with shared hash upload");
+            rt.commit_list_flights_at(vec![fl_f10], &mut bank, 2, 10);
+            let _ = rt.reclaim_at(&mut reg, 2, 10);
+            let _ = bank.reclaim(2);
+            assert!(reg.get(sec1_va).unwrap().ready_on_gpu);
+            assert!(reg.get(sec2_va).unwrap().ready_on_gpu);
+            assert_eq!(rt.tlas_hash_alloc.used_bytes(), 0, "shared hash slice reclaimed cleanly");
+
+            // Frame 11 (stride=2, all live): primary MUST rebuild; one secondary rebuilds & the other STAGGER-SKIPS!
+            let mut fl_f11 = ListRtasFlight::default();
+            let (_, _, sk_p11) = rt
+                .build_tlas_resolved_with_flight_ex(
+                    &mut reg,
+                    &mut bank,
+                    RtMode::Hw,
+                    &rig.list,
+                    pri_va,
+                    unsafe { pri_buf.GetGPUVirtualAddress() },
+                    4,
+                    None,
+                    false,
+                    2,
+                    11,
+                    Some(&mut fl_f11),
+                )
+                .expect("primary frame 11");
+            assert!(!sk_p11, "primary TLAS must rebuild every frame");
+            let (s1_e11, s1_slot11, sk_s1_11) = rt
+                .build_tlas_resolved_with_flight_ex(
+                    &mut reg,
+                    &mut bank,
+                    RtMode::Hw,
+                    &rig.list,
+                    sec1_va,
+                    unsafe { sec_buf.GetGPUVirtualAddress() },
+                    1,
+                    None,
+                    false,
+                    2,
+                    11,
+                    Some(&mut fl_f11),
+                )
+                .expect("sec1 frame 11");
+            let (s2_e11, s2_slot11, sk_s2_11) = rt
+                .build_tlas_resolved_with_flight_ex(
+                    &mut reg,
+                    &mut bank,
+                    RtMode::Hw,
+                    &rig.list,
+                    sec2_va,
+                    unsafe { sec_buf.GetGPUVirtualAddress() },
+                    1,
+                    None,
+                    false,
+                    2,
+                    11,
+                    Some(&mut fl_f11),
+                )
+                .expect("sec2 frame 11");
+            assert_ne!(
+                sk_s1_11, sk_s2_11,
+                "at stride=2, exactly one of the two secondaries must stagger-skip on frame 11"
+            );
+            if sk_s1_11 {
+                assert_eq!(s1_e11.pc_gpuva, s1_e.pc_gpuva);
+                assert_eq!(s1_slot11, s1_slot);
+            } else {
+                assert_eq!(s2_e11.pc_gpuva, s2_e.pc_gpuva);
+                assert_eq!(s2_slot11, s2_slot);
+            }
+            rig.execute_and_wait();
+            rig.assert_no_debug_errors("staggered TLAS frame 11 on RX 6800");
         }
     }
 }

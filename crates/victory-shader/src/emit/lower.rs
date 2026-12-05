@@ -517,9 +517,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// DXR 1.1 HWRT `RayQuery` lifting plan (`None` when RT-OFF).
     bvh_lift: Option<&'a crate::bvh_lift::LiftPlan>,
-    /// Pre-allocated `dx.op.allocateRayQuery(178)` handles hoisted to `self.s.entry` (by `region_idx`)
-    /// matching DXC so `RayQuery` allocations never sit inside loops or divergent branches.
-    lifted_rqs: Vec<V>,
+    /// Pre-allocated `dx.op.allocateRayQuery(178)` handles hoisted to `self.s.entry` (by `region_idx`),
+    /// pooled by `const_ray_flags` (`None` for secondary Far regions skipped via `VICTORY_RT_SKIP_FAR=1`).
+    lifted_rqs: Vec<Option<V>>,
     /// Lifted TLAS `HostHeap` slot per `StaticTable` TLAS descriptor load site: `(slot_val, nonuniform)`.
     rtas_slots: HashMap<Site, (V, bool)>,
     /// Committed `RayQuery` values produced at each lifted region's `merge_blk` (by `region_idx`).
@@ -3202,10 +3202,24 @@ impl<'a> Lower<'a> {
         }
         if let Some(pl) = self.bvh_lift {
             let entry = self.s.entry;
+            let skip_far = crate::bvh_lift::rt_skip_far();
+            // Regions never nest and consume all Committed* state before leaving `merge_blk`,
+            // so at most one `RayQuery` is live at any point; pooling by `const_ray_flags` drops
+            // `allocateRayQuery` from 7-36 down to 1-2 per shader and eliminates live-handle pressure.
+            let mut rq_pool: HashMap<u32, V> = HashMap::new();
             self.lifted_rqs = pl
                 .regions
                 .iter()
-                .map(|r| self.s.allocate_ray_query(entry, r.ray.const_ray_flags))
+                .map(|r| {
+                    if skip_far && r.is_secondary_far_cascade {
+                        None
+                    } else {
+                        let rq = *rq_pool
+                            .entry(r.ray.const_ray_flags)
+                            .or_insert_with(|| self.s.allocate_ray_query(entry, r.ray.const_ray_flags));
+                        Some(rq)
+                    }
+                })
                 .collect();
         }
         for &b in &order {
@@ -14438,6 +14452,184 @@ impl<'a> Lower<'a> {
         let pre_blk = self.block[region.header].expect("reachable");
         self.cur = pre_blk;
         self.cur_ir = region.header;
+        let zero = self.s.m.i32(0);
+        let i32t = self.s.t.i32;
+        let k_hit = self
+            .s
+            .m
+            .i32(super::shader::ray_query_status::COMMITTED_TRIANGLE_HIT);
+        let k_fe = self.s.m.i32(0xFE);
+        let k_ff = self.s.m.i32(0xFF);
+        let one_f_bits = self.s.m.i32(1.0f32.to_bits());
+
+        // Demand-driven committed-field masks: track `live_outs` vs `post_hit_rewrites`
+        // separately so `hit_blk`, `Committed*` getters, `t252`, and `lifted_exit_phis`
+        // emit strictly what downstream code consumes.
+        let plan_ref = self.bvh_lift.expect("bvh_lift plan");
+        let mut need_ray_t = false;
+        let mut need_bary_u = false;
+        let mut need_bary_v = false;
+        let mut need_ff_byte = false;
+        let mut need_ff_bool = false;
+        let mut need_inst_idx = region.needs_geom_table;
+        let mut need_inst_id = false;
+        let mut need_geom_idx = region.needs_geom_table;
+        let mut need_prim_idx = region.needs_geom_table;
+        let mut need_contrib = false;
+        let mut need_o2w = [[false; 4]; 3];
+        let mut need_w2o = [[false; 4]; 3];
+        let mut post_need_status = false;
+        let mut post_need_ray_t = false;
+        let mut post_need_bary_u = false;
+        let mut post_need_bary_v = false;
+        let mut post_need_ff_byte = false;
+        let mut post_need_ff_bool = false;
+        let mut post_need_inst_idx = false;
+        let mut post_need_inst_id = false;
+        let mut post_need_geom_idx = false;
+        let mut post_need_prim_idx = false;
+        let mut post_need_contrib = false;
+        let mut post_need_o2w = [[false; 4]; 3];
+        let mut post_need_w2o = [[false; 4]; 3];
+        let mut post_need_tri_verts = false;
+        let mut mark_field = |f: crate::bvh_lift::CommittedField, from_post: bool| {
+            use crate::bvh_lift::CommittedField;
+            match f {
+                CommittedField::ConstZero => {}
+                CommittedField::Status => {
+                    if from_post {
+                        post_need_status = true;
+                    }
+                }
+                CommittedField::RayT => {
+                    need_ray_t = true;
+                    post_need_ray_t |= from_post;
+                }
+                CommittedField::Barycentric(0) => {
+                    need_bary_u = true;
+                    post_need_bary_u |= from_post;
+                }
+                CommittedField::Barycentric(_) => {
+                    need_bary_v = true;
+                    post_need_bary_v |= from_post;
+                }
+                CommittedField::FrontFaceByte => {
+                    need_ff_byte = true;
+                    post_need_ff_byte |= from_post;
+                }
+                CommittedField::FrontFaceBool => {
+                    need_ff_bool = true;
+                    post_need_ff_bool |= from_post;
+                }
+                CommittedField::InstanceIndex => {
+                    need_inst_idx = true;
+                    post_need_inst_idx |= from_post;
+                }
+                CommittedField::InstanceId => {
+                    need_inst_id = true;
+                    post_need_inst_id |= from_post;
+                }
+                CommittedField::GeometryIndex | CommittedField::GeometryIndexShifted8 => {
+                    need_geom_idx = true;
+                    post_need_geom_idx |= from_post;
+                }
+                CommittedField::PrimitiveIndex => {
+                    need_prim_idx = true;
+                    post_need_prim_idx |= from_post;
+                }
+                CommittedField::InstanceContribution => {
+                    need_contrib = true;
+                    post_need_contrib |= from_post;
+                }
+                CommittedField::ObjectToWorld { row, col } => {
+                    need_o2w[(row as usize).min(2)][(col as usize).min(3)] = true;
+                    if from_post {
+                        post_need_o2w[(row as usize).min(2)][(col as usize).min(3)] = true;
+                    }
+                }
+                CommittedField::WorldToObject { row, col } => {
+                    need_w2o[(row as usize).min(2)][(col as usize).min(3)] = true;
+                    if from_post {
+                        post_need_w2o[(row as usize).min(2)][(col as usize).min(3)] = true;
+                    }
+                }
+                CommittedField::TriangleVertex { .. } => {
+                    need_inst_idx = true;
+                    need_geom_idx = true;
+                    need_prim_idx = true;
+                    post_need_tri_verts |= from_post;
+                }
+            }
+        };
+        for &f in region.live_outs.values() {
+            mark_field(f, false);
+        }
+        for rw in plan_ref.post_hit_rewrites.values() {
+            let touches = rw.region_idx == region_idx
+                || rw
+                    .pred_regions
+                    .iter()
+                    .any(|&(_, r)| r == Some(region_idx));
+            if touches {
+                for &f in &rw.fields {
+                    mark_field(f, true);
+                }
+            }
+        }
+
+        // Opt-in `VICTORY_RT_SKIP_FAR=1`: immediately return `COMMITTED_NOTHING` for secondary
+        // cascaded Far-TLAS regions in multi-region shaders (0 `TraceRayInline`, 0 `Proceed`,
+        // 0 `Committed*` getters, 0 `t252` vertex fetches).
+        if crate::bvh_lift::rt_skip_far() && region.is_secondary_far_cascade {
+            let t_max_i = if need_ray_t {
+                self.i32_of(region.ray.t_max)
+                    .map_err(|w| unsupported(offset, w))?
+            } else {
+                zero
+            };
+            let mut id_mat = [[zero; 4]; 3];
+            for r in 0..3 {
+                id_mat[r][r] = one_f_bits;
+            }
+            let miss_hit = LiftedHit {
+                status: zero,
+                ray_t: t_max_i,
+                bary_u: zero,
+                bary_v: zero,
+                front_face_byte: k_ff,
+                front_face_bool: zero,
+                inst_idx: zero,
+                inst_id: zero,
+                geom_idx: zero,
+                prim_idx: zero,
+                contrib: zero,
+                o2w: id_mat,
+                w2o: id_mat,
+                tri_verts: None,
+            };
+            self.finish_lifted_region(
+                region_idx,
+                &region,
+                pre_blk,
+                zero,
+                miss_hit,
+                post_need_status,
+                post_need_ray_t,
+                post_need_bary_u,
+                post_need_bary_v,
+                post_need_ff_byte,
+                post_need_ff_bool,
+                post_need_inst_idx,
+                post_need_inst_id,
+                post_need_geom_idx,
+                post_need_prim_idx,
+                post_need_contrib,
+                post_need_o2w,
+                post_need_w2o,
+                post_need_tri_verts,
+            );
+            return Ok(());
+        }
 
         // Resolve TLAS `HostHeap` slot (cache only `StaticTable` since it emits in `entry`;
         // `DynamicHeap` emits in `self.cur` so sibling regions stay strictly SSA-dominated).
@@ -14460,7 +14652,6 @@ impl<'a> Lower<'a> {
         };
 
         // Resolve world-space ray parameters (all defined before `region.header`).
-        let zero = self.s.m.i32(0);
         let t_max_i = self.i32_of(region.ray.t_max).map_err(|w| unsupported(offset, w))?;
         let ox_i = self.i32_of(region.ray.origin[0]).map_err(|w| unsupported(offset, w))?;
         let oy_i = self.i32_of(region.ray.origin[1]).map_err(|w| unsupported(offset, w))?;
@@ -14506,7 +14697,7 @@ impl<'a> Lower<'a> {
             }
         };
 
-        let rq = self.lifted_rqs[region_idx];
+        let rq = self.lifted_rqs[region_idx].expect("RayQuery allocated for active region");
         // Sanitize TLAS slot and ray parameters before `TraceRayInline(179)`:
         // DXR 1.1 defines NaN/Inf ray origin/dir/tMin/tMax, zero direction, tMin < 0,
         // tMax <= tMin, or null/OOB RTAS handle as UB (AMD RDNA2 GPURT can TDR / hang).
@@ -14538,9 +14729,6 @@ impl<'a> Lower<'a> {
         should_trace = self.s.m.bin(pre_blk, Bin::And, should_trace, range_ok);
 
         let trace_blk = self.s.m.new_block();
-        let proceed_blk = self.s.m.new_block();
-        let step_blk = self.s.m.new_block();
-        let abort_blk = self.s.m.new_block();
         let done_blk = self.s.m.new_block();
         let merge_blk = self.s.m.new_block();
 
@@ -14548,7 +14736,11 @@ impl<'a> Lower<'a> {
             .m
             .terminate(pre_blk, Term::CondBr(should_trace, trace_blk, merge_blk));
 
-        // trace_blk: bindless RTAS handle + TraceRayInline(179)
+        // trace_blk: bindless RTAS handle + TraceRayInline(179) + Proceed(180).
+        // When `const_ray_flags` statically sets `FORCE_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES`
+        // (`0x201` or `0x205`) and `!commit_non_opaque`, DXR 1.1 guarantees `Proceed(180)`
+        // completes all traversal in one call and returns `false` — matching DXC with a single
+        // straight-line `Proceed(180)` (no synthetic loop, iter PHI, or duplicate `Proceed`).
         let tlas_h = self.s.rtas_heap_handle(trace_blk, tlas_slot, nonuniform);
         self.s.ray_query_trace_ray_inline(
             trace_blk,
@@ -14561,118 +14753,63 @@ impl<'a> Lower<'a> {
             dir_f,
             t_max_trace_f,
         );
-        self.s.m.terminate(trace_blk, Term::Br(proceed_blk));
-
-        // proceed_blk: bounded `while (Proceed(180))` (cap at 256 iterations with `Abort(181)`
-        // so pathological non-opaque / procedural candidate loops can never hang RX 6800).
-        const MAX_RAY_QUERY_PROCEED_ITERS: u32 = 256;
-        let i32t = self.s.t.i32;
-        let iter_phi = self.s.m.phi(proceed_blk, i32t);
-        let more = self.s.ray_query_proceed(proceed_blk, rq);
-        self.s
-            .m
-            .terminate(proceed_blk, Term::CondBr(more, step_blk, done_blk));
-
-        let k1 = self.s.m.i32(1);
-        let k_cap = self.s.m.i32(MAX_RAY_QUERY_PROCEED_ITERS);
-        let next_iter = self.s.m.bin(step_blk, Bin::Add, iter_phi, k1);
-        let at_cap = self.s.m.cmp(step_blk, pred::IUGE, next_iter, k_cap);
-        if region.commit_non_opaque {
-            let cand_blk = self.s.m.new_block();
-            let commit_blk = self.s.m.new_block();
-            let cand_cont = self.s.m.new_block();
-            self.s
-                .m
-                .terminate(step_blk, Term::CondBr(at_cap, abort_blk, cand_blk));
-            let ctype = self.s.ray_query_candidate_type(cand_blk, rq);
-            let tri_kind = self
-                .s
-                .m
-                .i32(super::shader::ray_query_status::CANDIDATE_NON_OPAQUE_TRIANGLE);
-            let is_tri = self.s.m.cmp(cand_blk, pred::EQ, ctype, tri_kind);
-            self.s
-                .m
-                .terminate(cand_blk, Term::CondBr(is_tri, commit_blk, cand_cont));
-            self.s.ray_query_commit_non_opaque_triangle_hit(commit_blk, rq);
-            self.s.m.terminate(commit_blk, Term::Br(cand_cont));
-            self.s.m.terminate(cand_cont, Term::Br(proceed_blk));
-            self.s
-                .m
-                .set_phi(iter_phi, vec![(zero, trace_blk), (next_iter, cand_cont)]);
+        let opaque_no_proc = super::shader::ray_flags::FORCE_OPAQUE
+            | super::shader::ray_flags::SKIP_PROCEDURAL_PRIMITIVES;
+        if !region.commit_non_opaque
+            && (region.ray.const_ray_flags & opaque_no_proc) == opaque_no_proc
+        {
+            let _ = self.s.ray_query_proceed(trace_blk, rq);
+            self.s.m.terminate(trace_blk, Term::Br(done_blk));
         } else {
-            self.s
-                .m
-                .terminate(step_blk, Term::CondBr(at_cap, abort_blk, proceed_blk));
-            self.s
-                .m
-                .set_phi(iter_phi, vec![(zero, trace_blk), (next_iter, step_blk)]);
-        }
-        // Per DXR 1.1 spec, after `Abort(181)` call `Proceed(180)` once more (guaranteed to return
-        // `false`) so the `RayQuery` enters the committed state before `CommittedStatus(184)`.
-        self.s.ray_query_abort(abort_blk, rq);
-        let _ = self.s.ray_query_proceed(abort_blk, rq);
-        self.s.m.terminate(abort_blk, Term::Br(done_blk));
+            let proceed_blk = self.s.m.new_block();
+            let step_blk = self.s.m.new_block();
+            let abort_blk = self.s.m.new_block();
+            self.s.m.terminate(trace_blk, Term::Br(proceed_blk));
 
-        // done_blk: query only the committed fields actually referenced by this region's
-        // live-outs, post-hit rewrites, or `SLOT_RT_GEOM_TABLE` vertex fetch (keeps DXIL lean
-        // on 72-loop shaders so optimization & `dxil.dll` validation stay fast).
-        self.cur = done_blk;
-        let plan_ref = self.bvh_lift.expect("bvh_lift plan");
-        let mut need_ray_t = false;
-        let mut need_bary_u = false;
-        let mut need_bary_v = false;
-        let mut need_ff_byte = false;
-        let mut need_ff_bool = false;
-        let mut need_inst_idx = region.needs_geom_table;
-        let mut need_inst_id = false;
-        let mut need_geom_idx = region.needs_geom_table;
-        let mut need_prim_idx = region.needs_geom_table;
-        let mut need_contrib = false;
-        let mut need_o2w = [[false; 4]; 3];
-        let mut need_w2o = [[false; 4]; 3];
-        let mut mark_field = |f: crate::bvh_lift::CommittedField| {
-            use crate::bvh_lift::CommittedField;
-            match f {
-                CommittedField::Status | CommittedField::ConstZero => {}
-                CommittedField::RayT => need_ray_t = true,
-                CommittedField::Barycentric(0) => need_bary_u = true,
-                CommittedField::Barycentric(_) => need_bary_v = true,
-                CommittedField::FrontFaceByte => need_ff_byte = true,
-                CommittedField::FrontFaceBool => need_ff_bool = true,
-                CommittedField::InstanceIndex => need_inst_idx = true,
-                CommittedField::InstanceId => need_inst_id = true,
-                CommittedField::GeometryIndex | CommittedField::GeometryIndexShifted8 => {
-                    need_geom_idx = true
-                }
-                CommittedField::PrimitiveIndex => need_prim_idx = true,
-                CommittedField::InstanceContribution => need_contrib = true,
-                CommittedField::ObjectToWorld { row, col } => {
-                    need_o2w[(row as usize).min(2)][(col as usize).min(3)] = true;
-                }
-                CommittedField::WorldToObject { row, col } => {
-                    need_w2o[(row as usize).min(2)][(col as usize).min(3)] = true;
-                }
-                CommittedField::TriangleVertex { .. } => {
-                    need_inst_idx = true;
-                    need_geom_idx = true;
-                    need_prim_idx = true;
-                }
+            const MAX_RAY_QUERY_PROCEED_ITERS: u32 = 256;
+            let iter_phi = self.s.m.phi(proceed_blk, i32t);
+            let more = self.s.ray_query_proceed(proceed_blk, rq);
+            self.s
+                .m
+                .terminate(proceed_blk, Term::CondBr(more, step_blk, done_blk));
+
+            let k1 = self.s.m.i32(1);
+            let k_cap = self.s.m.i32(MAX_RAY_QUERY_PROCEED_ITERS);
+            let next_iter = self.s.m.bin(step_blk, Bin::Add, iter_phi, k1);
+            let at_cap = self.s.m.cmp(step_blk, pred::IUGE, next_iter, k_cap);
+            if region.commit_non_opaque {
+                let cand_blk = self.s.m.new_block();
+                let commit_blk = self.s.m.new_block();
+                let cand_cont = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(step_blk, Term::CondBr(at_cap, abort_blk, cand_blk));
+                let ctype = self.s.ray_query_candidate_type(cand_blk, rq);
+                let tri_kind = self
+                    .s
+                    .m
+                    .i32(super::shader::ray_query_status::CANDIDATE_NON_OPAQUE_TRIANGLE);
+                let is_tri = self.s.m.cmp(cand_blk, pred::EQ, ctype, tri_kind);
+                self.s
+                    .m
+                    .terminate(cand_blk, Term::CondBr(is_tri, commit_blk, cand_cont));
+                self.s.ray_query_commit_non_opaque_triangle_hit(commit_blk, rq);
+                self.s.m.terminate(commit_blk, Term::Br(cand_cont));
+                self.s.m.terminate(cand_cont, Term::Br(proceed_blk));
+                self.s
+                    .m
+                    .set_phi(iter_phi, vec![(zero, trace_blk), (next_iter, cand_cont)]);
+            } else {
+                self.s
+                    .m
+                    .terminate(step_blk, Term::CondBr(at_cap, abort_blk, proceed_blk));
+                self.s
+                    .m
+                    .set_phi(iter_phi, vec![(zero, trace_blk), (next_iter, step_blk)]);
             }
-        };
-        for &f in region.live_outs.values() {
-            mark_field(f);
-        }
-        for rw in plan_ref.post_hit_rewrites.values() {
-            let touches = rw.region_idx == region_idx
-                || rw
-                    .pred_regions
-                    .iter()
-                    .any(|&(_, r)| r == Some(region_idx));
-            if touches {
-                for &f in &rw.fields {
-                    mark_field(f);
-                }
-            }
+            self.s.ray_query_abort(abort_blk, rq);
+            let _ = self.s.ray_query_proceed(abort_blk, rq);
+            self.s.m.terminate(abort_blk, Term::Br(done_blk));
         }
 
         // done_blk: check CommittedStatus(184) FIRST and guard ALL hit-only Committed* getters
@@ -14680,14 +14817,8 @@ impl<'a> Lower<'a> {
         // DXR 1.1 defines calling hit-only getters on miss as UB, and AMD RDNA2 GPURT faults
         // (`DXGI_ERROR_DEVICE_HUNG`) if CommittedObjectToWorld/Instance* dereference a null hit!
         // For visibility-only regions (zero hit-only getters needed), branch directly to `merge_blk`.
+        self.cur = done_blk;
         let status = self.s.ray_query_committed_status(done_blk, rq);
-        let k_hit = self
-            .s
-            .m
-            .i32(super::shader::ray_query_status::COMMITTED_TRIANGLE_HIT);
-        let k_fe = self.s.m.i32(0xFE);
-        let k_ff = self.s.m.i32(0xFF);
-        let one_f_bits = self.s.m.i32(1.0f32.to_bits());
         let any_hit_field_needed = need_ray_t
             || need_bary_u
             || need_bary_v
@@ -14890,6 +15021,63 @@ impl<'a> Lower<'a> {
             tri_verts: m_tri_verts,
         };
 
+        self.finish_lifted_region(
+            region_idx,
+            &region,
+            merge_blk,
+            status_phi,
+            hit,
+            post_need_status,
+            post_need_ray_t,
+            post_need_bary_u,
+            post_need_bary_v,
+            post_need_ff_byte,
+            post_need_ff_bool,
+            post_need_inst_idx,
+            post_need_inst_id,
+            post_need_geom_idx,
+            post_need_prim_idx,
+            post_need_contrib,
+            post_need_o2w,
+            post_need_w2o,
+            post_need_tri_verts,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_lifted_region(
+        &mut self,
+        region_idx: usize,
+        region: &crate::bvh_lift::TraceRegion,
+        merge_blk: usize,
+        status_phi: V,
+        hit: LiftedHit,
+        post_need_status: bool,
+        post_need_ray_t: bool,
+        post_need_bary_u: bool,
+        post_need_bary_v: bool,
+        post_need_ff_byte: bool,
+        post_need_ff_bool: bool,
+        post_need_inst_idx: bool,
+        post_need_inst_id: bool,
+        post_need_geom_idx: bool,
+        post_need_prim_idx: bool,
+        post_need_contrib: bool,
+        post_need_o2w: [[bool; 4]; 3],
+        post_need_w2o: [[bool; 4]; 3],
+        post_need_tri_verts: bool,
+    ) {
+        let zero = self.s.m.i32(0);
+        let i32t = self.s.t.i32;
+        let k_hit = self
+            .s
+            .m
+            .i32(super::shader::ray_query_status::COMMITTED_TRIANGLE_HIT);
+        let k_ff = self.s.m.i32(0xFF);
+        let one_f_bits = self.s.m.i32(1.0f32.to_bits());
+        self.cur = merge_blk;
+
         // Bind live-out and pass-through SSA values from the replaced traversal loop.
         for (&ir_val, &field) in &region.live_outs {
             let v = self.read_lifted_field(&hit, field);
@@ -14913,8 +15101,9 @@ impl<'a> Lower<'a> {
         }
         // When `exit_block` is also reached by pre-header skip edges (empty-root guard),
         // `merge_blk` does not strictly dominate `exit_block` or post-hit blocks behind it.
-        // Wrap the needed `LiftedHit` fields in deferred PHIs at `exit_block` (populated in
-        // `fill_phis`) so every post-hit rewrite dominated by `exit_block` obeys DXIL SSA dominance.
+        // Wrap ONLY the fields actually referenced by `post_hit_rewrites` in deferred PHIs at
+        // `exit_block` (populated in `fill_phis`) so post-hit rewrites obey DXIL SSA dominance
+        // without creating dead exit PHIs for live-out-only fields.
         let hit_for_post = if let crate::bvh_lift::RegionExit::Single {
             exit_block,
             exit_pred,
@@ -14936,39 +15125,43 @@ impl<'a> Lower<'a> {
             for r in 0..3 {
                 for col in 0..4 {
                     let id_default = if r == col { one_f_bits } else { zero };
-                    ex_o2w[r][col] = if need_o2w[r][col] {
+                    ex_o2w[r][col] = if post_need_o2w[r][col] {
                         lift_exit_phi(hit.o2w[r][col], id_default)
                     } else {
                         id_default
                     };
-                    ex_w2o[r][col] = if need_w2o[r][col] {
+                    ex_w2o[r][col] = if post_need_w2o[r][col] {
                         lift_exit_phi(hit.w2o[r][col], id_default)
                     } else {
                         id_default
                     };
                 }
             }
-            let ex_tri_verts = hit.tri_verts.map(|tv| {
-                let mut out = [[zero; 3]; 3];
-                for v in 0..3 {
-                    for comp in 0..3 {
-                        out[v][comp] = lift_exit_phi(tv[v][comp], zero);
+            let ex_tri_verts = if post_need_tri_verts {
+                hit.tri_verts.map(|tv| {
+                    let mut out = [[zero; 3]; 3];
+                    for v in 0..3 {
+                        for comp in 0..3 {
+                            out[v][comp] = lift_exit_phi(tv[v][comp], zero);
+                        }
                     }
-                }
-                out
-            });
+                    out
+                })
+            } else {
+                None
+            };
             LiftedHit {
-                status: lift_exit_phi(hit.status, zero),
-                ray_t: if need_ray_t { lift_exit_phi(hit.ray_t, zero) } else { zero },
-                bary_u: if need_bary_u { lift_exit_phi(hit.bary_u, zero) } else { zero },
-                bary_v: if need_bary_v { lift_exit_phi(hit.bary_v, zero) } else { zero },
-                front_face_byte: if need_ff_byte { lift_exit_phi(hit.front_face_byte, k_ff) } else { k_ff },
-                front_face_bool: if need_ff_bool { lift_exit_phi(hit.front_face_bool, zero) } else { zero },
-                inst_idx: if need_inst_idx { lift_exit_phi(hit.inst_idx, zero) } else { zero },
-                inst_id: if need_inst_id { lift_exit_phi(hit.inst_id, zero) } else { zero },
-                geom_idx: if need_geom_idx { lift_exit_phi(hit.geom_idx, zero) } else { zero },
-                prim_idx: if need_prim_idx { lift_exit_phi(hit.prim_idx, zero) } else { zero },
-                contrib: if need_contrib { lift_exit_phi(hit.contrib, zero) } else { zero },
+                status: if post_need_status { lift_exit_phi(hit.status, zero) } else { zero },
+                ray_t: if post_need_ray_t { lift_exit_phi(hit.ray_t, zero) } else { zero },
+                bary_u: if post_need_bary_u { lift_exit_phi(hit.bary_u, zero) } else { zero },
+                bary_v: if post_need_bary_v { lift_exit_phi(hit.bary_v, zero) } else { zero },
+                front_face_byte: if post_need_ff_byte { lift_exit_phi(hit.front_face_byte, k_ff) } else { k_ff },
+                front_face_bool: if post_need_ff_bool { lift_exit_phi(hit.front_face_bool, zero) } else { zero },
+                inst_idx: if post_need_inst_idx { lift_exit_phi(hit.inst_idx, zero) } else { zero },
+                inst_id: if post_need_inst_id { lift_exit_phi(hit.inst_id, zero) } else { zero },
+                geom_idx: if post_need_geom_idx { lift_exit_phi(hit.geom_idx, zero) } else { zero },
+                prim_idx: if post_need_prim_idx { lift_exit_phi(hit.prim_idx, zero) } else { zero },
+                contrib: if post_need_contrib { lift_exit_phi(hit.contrib, zero) } else { zero },
                 o2w: ex_o2w,
                 w2o: ex_w2o,
                 tri_verts: ex_tri_verts,
@@ -15024,7 +15217,6 @@ impl<'a> Lower<'a> {
                 self.s.m.terminate(merge_blk, Term::Ret);
             }
         }
-        Ok(())
     }
 
     /// Resident title VB/IB post-hit triangle vertex fetch via `SLOT_RT_GEOM_TABLE` (`t252`)

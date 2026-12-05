@@ -2003,6 +2003,12 @@ impl TextureQueue {
     }
 }
 
+/// Whether `view` is a DXR acceleration structure SRV (`ViewDimension == 11`).
+#[inline(always)]
+pub(crate) fn is_rtas_view(view: &View) -> bool {
+    matches!(view, View::Shader(_, Some(d)) if d[1] == RTAS_VIEW_DIM)
+}
+
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
@@ -4329,6 +4335,7 @@ impl HostHeap {
         index: u32,
         epoch: u64,
         tested_depth: usize,
+        compute: bool,
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
         keep_in_heap: bool,
@@ -4540,6 +4547,8 @@ impl HostHeap {
                 let listed = Listed {
                     kind: Some(victory_shader::native::ResourceType::Cbv),
                     texture: false,
+                    rtas: false,
+                    ready_compute: false,
                     cbv_direct: direct_kind,
                     cbv_size: size,
                     ready: (0, 0, false),
@@ -4690,6 +4699,8 @@ impl HostHeap {
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
+                    rtas: is_rtas_view(&view),
+                    ready_compute: false,
                     cbv_direct: 0,
                     cbv_size: 0,
                     ready: (0, 0, false),
@@ -4778,7 +4789,8 @@ impl HostHeap {
                 && effective_kind.is_some_and(|k| {
                     !(k == victory_shader::native::ResourceType::Srv
                         && made.listed.ready.0 == epoch
-                        && made.listed.ready.1 == tested_depth)
+                        && made.listed.ready.1 == tested_depth
+                        && made.listed.ready_compute == compute)
                 });
             let read_target = if need_read {
                 // Zero-clone fast path for buffer SRVs: refresh/pin `&shadow` directly
@@ -4788,10 +4800,12 @@ impl HostHeap {
                         ReadTarget::Buffer { ref shadow, address, len } => {
                             shadow.refresh(list, address, len);
                             made.listed.ready = (epoch, tested_depth, false);
+                            made.listed.ready_compute = compute;
                             None
                         }
                         ReadTarget::None => {
                             made.listed.ready = (epoch, tested_depth, false);
+                            made.listed.ready_compute = compute;
                             None
                         }
                         _ => Some(made.read_target.clone()),
@@ -5062,7 +5076,7 @@ impl HostHeap {
             let want_native_bit = if native_256 { CBV_KIND_NATIVE_256 } else { 0 };
             let set = ListViews::cbv_set(key);
             let base = set * CBV_MRU_WAYS;
-            let hit_way = if let Some(way) = plru4_find(&session.views.cbv_keys[set], key) {
+            let hit_way = if let Some(way) = plru8_find(&session.views.cbv_keys[set], key) {
                 let m = &session.views.cbv_mru[base + way];
                 if m.kind != CBV_KIND_EMPTY && (m.kind & CBV_KIND_NATIVE_256) == want_native_bit {
                     Some(way)
@@ -5113,7 +5127,7 @@ impl HostHeap {
                             batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
                             batch.push_twin_set(self, index);
                         }
-                        session.views.cbv_lru[set] = plru4_touch(session.views.cbv_lru[set], hit_way);
+                        session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
                         session.views.bump_eph(0);
                         if shadows.is_enabled() {
                             if let Some(ref primary) = session.views.primary_in_place {
@@ -5173,7 +5187,7 @@ impl HostHeap {
                                 batch.push_amd_twin_qwords(self, self.raw + index, tq0, tq1);
                                 batch.push_twin_set(self, index);
                             }
-                            session.views.cbv_lru[set] = plru4_touch(session.views.cbv_lru[set], hit_way);
+                            session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
                             session.views.bump_eph(0);
                             return if native_256 {
                                 EphemeralDirect::CbvNative256(cbv_size)
@@ -5234,7 +5248,7 @@ impl HostHeap {
                                 && mru.ready_epoch == write_epoch_u32
                                 && mru.ready_wgen == wgen_u32
                             {
-                                session.views.cbv_lru[set] = plru4_touch(session.views.cbv_lru[set], hit_way);
+                                session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
                                 session.views.bump_eph(0);
                                 return EphemeralDirect::CbvShadowReady(cbv_size);
                             }
@@ -5243,7 +5257,7 @@ impl HostHeap {
                             mru.ready_wgen = wgen_u32;
                             let addr = mru.address;
                             let cloned = shadow.clone();
-                            session.views.cbv_lru[set] = plru4_touch(session.views.cbv_lru[set], hit_way);
+                            session.views.cbv_lru[set] = plru8_touch(session.views.cbv_lru[set], hit_way);
                             session.views.bump_eph(0);
                             return EphemeralDirect::CbvShadow(cloned, addr, cbv_size);
                         }
@@ -5271,14 +5285,12 @@ impl HostHeap {
                 return EphemeralDirect::NullCbv;
             }
             enum ShadowSource {
-                Primary,
-                Recent(u8),
+                Fast(FastShadowHit),
                 Found(std::sync::Arc<crate::shadow::Shadow>),
             }
             let cur_b_gen = crate::shadow::buffers_changed();
             let source = match session.views.lookup_recent_shadow(address, u64::from(size), cur_b_gen, cur_sg) {
-                Some(FastShadowHit::Primary) => ShadowSource::Primary,
-                Some(FastShadowHit::Recent(i)) => ShadowSource::Recent(i),
+                Some(hit) => ShadowSource::Fast(hit),
                 None => {
                     let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
                         return EphemeralDirect::Fallback;
@@ -5287,8 +5299,7 @@ impl HostHeap {
                 }
             };
             let shadow_ref: &crate::shadow::Shadow = match &source {
-                ShadowSource::Primary => session.views.primary_in_place.as_deref().unwrap(),
-                ShadowSource::Recent(i) => session.views.recent_shadows[*i as usize].shadow.as_deref().unwrap(),
+                ShadowSource::Fast(hit) => session.views.fast_shadow_ref(*hit),
                 ShadowSource::Found(s) => s,
             };
             let in_place = shadow_ref.in_place();
@@ -5339,7 +5350,7 @@ impl HostHeap {
                     self.clear_twin_into(index, batch, true);
                 }
                 let (res, mru_shadow, mru_kind) = match source {
-                    ShadowSource::Primary => {
+                    ShadowSource::Fast(FastShadowHit::Primary) => {
                         if session.views.primary_kept_rec != recording
                             || session.views.primary_kept_epoch != list_epoch
                         {
@@ -5355,13 +5366,8 @@ impl HostHeap {
                             CBV_KIND_NATIVE_256 | CBV_KIND_IN_PLACE | CBV_KIND_IS_PRIMARY,
                         )
                     }
-                    ShadowSource::Recent(i) => {
-                        let shadow = session.views.recent_shadows[i as usize]
-                            .shadow
-                            .as_ref()
-                            .unwrap()
-                            .clone();
-                        list.keep_in_place(&shadow);
+                    ShadowSource::Fast(hit) => {
+                        let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, list_epoch);
                         (
                             EphemeralDirect::CbvNative256(size),
                             Some(shadow),
@@ -5369,7 +5375,7 @@ impl HostHeap {
                         )
                     }
                     ShadowSource::Found(shadow) => {
-                        let is_primary = session.views.note_in_place_shadow(&shadow, cur_sg, recording, list);
+                        let is_primary = session.views.note_in_place_shadow(&shadow, address, cur_sg, recording, list);
                         if is_primary {
                             (
                                 EphemeralDirect::CbvNative256Primary(size),
@@ -5457,7 +5463,7 @@ impl HostHeap {
             );
             batch.push_twin_set(self, index);
             let (res, mru_shadow, mru_kind) = match source {
-                ShadowSource::Primary => {
+                ShadowSource::Fast(FastShadowHit::Primary) => {
                     if session.views.primary_kept_rec != recording
                         || session.views.primary_kept_epoch != list_epoch
                     {
@@ -5473,16 +5479,12 @@ impl HostHeap {
                         CBV_KIND_IN_PLACE | CBV_KIND_IS_PRIMARY,
                     )
                 }
-                ShadowSource::Recent(i) => {
-                    let shadow = session.views.recent_shadows[i as usize]
-                        .shadow
-                        .as_ref()
-                        .unwrap()
-                        .clone();
+                ShadowSource::Fast(hit) => {
                     if in_place {
-                        list.keep_in_place(&shadow);
+                        let shadow = session.views.keep_fast_in_place_and_clone(hit, list, recording, list_epoch);
                         (EphemeralDirect::CbvInPlace(size), Some(shadow), CBV_KIND_IN_PLACE)
                     } else {
+                        let shadow = session.views.fast_shadow_arc(hit).clone();
                         (
                             EphemeralDirect::CbvShadow(shadow.clone(), address, size),
                             Some(shadow),
@@ -5492,7 +5494,7 @@ impl HostHeap {
                 }
                 ShadowSource::Found(shadow) => {
                     if in_place {
-                        let is_primary = session.views.note_in_place_shadow(&shadow, cur_sg, recording, list);
+                        let is_primary = session.views.note_in_place_shadow(&shadow, address, cur_sg, recording, list);
                         if is_primary {
                             (
                                 EphemeralDirect::CbvInPlacePrimary(size),
@@ -5503,7 +5505,7 @@ impl HostHeap {
                             (EphemeralDirect::CbvInPlace(size), Some(shadow), CBV_KIND_IN_PLACE)
                         }
                     } else {
-                        session.views.remember_recent_shadow(&shadow, cur_sg);
+                        session.views.remember_recent_shadow(&shadow, address, cur_sg);
                         (
                             EphemeralDirect::CbvShadow(shadow.clone(), address, size),
                             Some(shadow),
@@ -5552,7 +5554,7 @@ impl HostHeap {
         }
         let set = ListViews::placed_set(key);
         let base = set * PLACED_MRU_WAYS;
-        if let Some(hit_way) = plru4_find(&session.views.placed_keys[set], key) {
+        if let Some(hit_way) = plru8_find(&session.views.placed_keys[set], key) {
             let slot_idx = base + hit_way;
             let (is_primary, in_place) = {
                 let entry = &session.views.placed_mru[slot_idx];
@@ -5638,7 +5640,7 @@ impl HostHeap {
                     self.clear_sec_if_dirty(amd, index);
                 }
                 batch.push_twin_set(self, index);
-                session.views.placed_lru[set] = plru4_touch(session.views.placed_lru[set], hit_way);
+                session.views.placed_lru[set] = plru8_touch(session.views.placed_lru[set], hit_way);
                 session.views.bump_eph(2);
                 if shadows.is_enabled() {
                     if is_primary {
@@ -5667,14 +5669,12 @@ impl HostHeap {
         };
         session.views.bump_eph(3);
         enum PlacedShadowSource {
-            Primary,
-            Recent(u8),
+            Fast(FastShadowHit),
             Found(std::sync::Arc<crate::shadow::Shadow>),
         }
         let cur_b_gen = crate::shadow::buffers_changed();
         let source = match session.views.lookup_recent_shadow(address, meta.buf_len, cur_b_gen, cur_sg) {
-            Some(FastShadowHit::Primary) => PlacedShadowSource::Primary,
-            Some(FastShadowHit::Recent(i)) => PlacedShadowSource::Recent(i),
+            Some(hit) => PlacedShadowSource::Fast(hit),
             None => {
                 let Some(shadow) = crate::shadow::find(address, meta.buf_len) else {
                     return EphemeralDirect::Fallback;
@@ -5683,8 +5683,7 @@ impl HostHeap {
             }
         };
         let shadow_ref: &crate::shadow::Shadow = match &source {
-            PlacedShadowSource::Primary => session.views.primary_in_place.as_deref().unwrap(),
-            PlacedShadowSource::Recent(i) => session.views.recent_shadows[*i as usize].shadow.as_deref().unwrap(),
+            PlacedShadowSource::Fast(hit) => session.views.fast_shadow_ref(*hit),
             PlacedShadowSource::Found(s) => s,
         };
         let Some(start) = address.checked_add(meta.start_off) else {
@@ -5731,7 +5730,7 @@ impl HostHeap {
         }
         batch.push_twin_set(self, index);
         let (is_primary, mru_shadow) = match source {
-            PlacedShadowSource::Primary => {
+            PlacedShadowSource::Fast(FastShadowHit::Primary) => {
                 if session.views.primary_kept_rec != recording
                     || session.views.primary_kept_epoch != list_epoch
                 {
@@ -5750,28 +5749,33 @@ impl HostHeap {
                 }
                 (true, None)
             }
-            PlacedShadowSource::Recent(i) => {
-                let s_ref = session.views.recent_shadows[i as usize].shadow.as_ref().unwrap();
+            PlacedShadowSource::Fast(hit) => {
                 if in_place {
-                    list.keep_in_place(s_ref);
+                    let s_ref = session.views.keep_fast_in_place_ref(hit, list, recording, list_epoch);
+                    if shadows.is_enabled() {
+                        shadows.note(s_ref);
+                    }
+                    let mru = (view_len <= u64::from(PLACED_LEN_MASK)).then(|| s_ref.clone());
+                    (false, mru)
                 } else {
+                    let s_ref = session.views.fast_shadow_arc(hit);
                     s_ref.refresh(list, start, view_len);
+                    if shadows.is_enabled() {
+                        shadows.note(s_ref);
+                    }
+                    let mru = (view_len <= u64::from(PLACED_LEN_MASK)).then(|| s_ref.clone());
+                    (false, mru)
                 }
-                if shadows.is_enabled() {
-                    shadows.note(s_ref);
-                }
-                let mru = (view_len <= u64::from(PLACED_LEN_MASK)).then(|| s_ref.clone());
-                (false, mru)
             }
             PlacedShadowSource::Found(shadow) => {
                 if shadows.is_enabled() {
                     shadows.note(&shadow);
                 }
                 if in_place {
-                    let is_primary = session.views.note_in_place_shadow(&shadow, cur_sg, recording, list);
+                    let is_primary = session.views.note_in_place_shadow(&shadow, address, cur_sg, recording, list);
                     (is_primary, if is_primary { None } else { Some(shadow) })
                 } else {
-                    session.views.remember_recent_shadow(&shadow, cur_sg);
+                    session.views.remember_recent_shadow(&shadow, address, cur_sg);
                     shadow.refresh(list, start, view_len);
                     (false, Some(shadow))
                 }
@@ -10872,6 +10876,10 @@ pub(crate) fn resolve_read_target(view: &View) -> ReadTarget {
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
+    /// True if this descriptor is a DXR RTAS SRV (`ViewDimension == 11`).
+    pub(crate) rtas: bool,
+    /// Stage (`compute == true` vs graphics `false`) that last stamped `ready`.
+    pub(crate) ready_compute: bool,
     /// `0`: not a direct CBV; `1`: in-place CBV; `2`: card-backed shadow CBV
     /// (needs page-coalesced refresh once per epoch/write-gen).
     pub(crate) cbv_direct: u8,
@@ -11061,6 +11069,7 @@ impl ListViewsSession<'_> {
         index: u32,
         epoch: u64,
         tested_depth: usize,
+        compute: bool,
         kind_override: Option<victory_shader::native::ResourceType>,
         is_selected: bool,
         keep_in_heap: bool,
@@ -11075,6 +11084,7 @@ impl ListViewsSession<'_> {
             index,
             epoch,
             tested_depth,
+            compute,
             kind_override,
             is_selected,
             keep_in_heap,
@@ -11136,17 +11146,19 @@ impl ListViewsSession<'_> {
 
 type TexContentKey = (usize, Option<[u32; 10]>, u32, u32, u32);
 
-const PLACED_MRU_WAYS: usize = 4;
+const PLACED_MRU_WAYS: usize = 8;
 const PLACED_MRU_SET_BITS: u32 = 13;
 const PLACED_MRU_SETS: usize = 1 << PLACED_MRU_SET_BITS;
 const PLACED_MRU_SLOTS: usize = PLACED_MRU_SETS * PLACED_MRU_WAYS;
 const PLACED_LEN_IN_PLACE: u32 = 1 << 31;
 const PLACED_LEN_IS_PRIMARY: u32 = 1 << 30;
 const PLACED_LEN_MASK: u32 = 0x3FFF_FFFF;
-const CBV_MRU_WAYS: usize = 4;
+const CBV_MRU_WAYS: usize = 8;
 const CBV_MRU_SET_BITS: u32 = 12;
 const CBV_MRU_SETS: usize = 1 << CBV_MRU_SET_BITS;
 const CBV_MRU_SLOTS: usize = CBV_MRU_SETS * CBV_MRU_WAYS;
+const SLAB_SHADOW_SETS: usize = 128;
+const SLAB_SHADOW_WAYS: usize = 2;
 const RECENT_SHADOWS_CAP: usize = 8;
 const CBV_KIND_EMPTY: u8 = 0;
 const CBV_KIND_IN_PLACE: u8 = 1;
@@ -11154,9 +11166,9 @@ const CBV_KIND_SHADOW: u8 = 2;
 const CBV_KIND_NATIVE_256: u8 = 0x40;
 const CBV_KIND_IS_PRIMARY: u8 = 0x80;
 
-/// Probes a 4-way key directory (`32 B` = half a cache line) for non-zero `key`.
+/// Probes an 8-way key directory (`64 B` = one full x86 cache line) for non-zero `key`.
 #[inline(always)]
-fn plru4_find(keys: &[u64; 4], key: u64) -> Option<usize> {
+fn plru8_find(keys: &[u64; 8], key: u64) -> Option<usize> {
     if keys[0] == key {
         Some(0)
     } else if keys[1] == key {
@@ -11165,26 +11177,38 @@ fn plru4_find(keys: &[u64; 4], key: u64) -> Option<usize> {
         Some(2)
     } else if keys[3] == key {
         Some(3)
+    } else if keys[4] == key {
+        Some(4)
+    } else if keys[5] == key {
+        Some(5)
+    } else if keys[6] == key {
+        Some(6)
+    } else if keys[7] == key {
+        Some(7)
     } else {
         None
     }
 }
 
-/// Updates 3-bit tree-PLRU state (bit 0 = root victim half, bit 1 = left pair
-/// victim, bit 2 = right pair victim) after accessing `way` in `0..4`.
+/// Updates 7-bit tree-PLRU state (bit 0 = root half, bits 1..2 = quarter halves,
+/// bits 3..6 = leaf pairs) after accessing `way` in `0..8`.
 #[inline(always)]
-fn plru4_touch(bits: u8, way: usize) -> u8 {
+fn plru8_touch(bits: u8, way: usize) -> u8 {
     match way {
-        0 => bits | 0b011,
-        1 => (bits & !0b010) | 0b001,
-        2 => (bits & !0b001) | 0b100,
-        _ => bits & !0b101,
+        0 => bits | 0b000_1011,
+        1 => (bits & !0b000_1000) | 0b000_0011,
+        2 => (bits & !0b000_0010) | 0b001_0001,
+        3 => (bits & !0b001_0010) | 0b000_0001,
+        4 => (bits & !0b000_0001) | 0b010_0100,
+        5 => (bits & !0b010_0001) | 0b000_0100,
+        6 => (bits & !0b000_0101) | 0b100_0000,
+        _ => bits & !0b100_0101,
     }
 }
 
-/// Selects the first empty slot (`key == 0`) or the 3-bit tree-PLRU victim way.
+/// Selects the first empty slot (`key == 0`) or the 7-bit tree-PLRU victim way.
 #[inline(always)]
-fn plru4_victim(keys: &[u64; 4], bits: u8) -> usize {
+fn plru8_victim(keys: &[u64; 8], bits: u8) -> usize {
     if keys[0] == 0 {
         0
     } else if keys[1] == 0 {
@@ -11193,10 +11217,24 @@ fn plru4_victim(keys: &[u64; 4], bits: u8) -> usize {
         2
     } else if keys[3] == 0 {
         3
+    } else if keys[4] == 0 {
+        4
+    } else if keys[5] == 0 {
+        5
+    } else if keys[6] == 0 {
+        6
+    } else if keys[7] == 0 {
+        7
     } else if (bits & 1) == 0 {
-        usize::from((bits >> 1) & 1)
+        if (bits & 2) == 0 {
+            usize::from((bits >> 3) & 1)
+        } else {
+            2 + usize::from((bits >> 4) & 1)
+        }
+    } else if (bits & 4) == 0 {
+        4 + usize::from((bits >> 5) & 1)
     } else {
-        2 + usize::from((bits >> 2) & 1)
+        6 + usize::from((bits >> 6) & 1)
     }
 }
 
@@ -11369,6 +11407,8 @@ struct CachedShadowSpan {
     start: u64,
     safe_end: u64,
     b_gen: u64,
+    kept_rec: u64,
+    kept_epoch: u64,
     checked_sg: u32,
     shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
 }
@@ -11379,6 +11419,8 @@ impl CachedShadowSpan {
             start: 0,
             safe_end: 0,
             b_gen: 0,
+            kept_rec: 0,
+            kept_epoch: 0,
             checked_sg: 0,
             shadow: None,
         }
@@ -11389,6 +11431,8 @@ impl CachedShadowSpan {
         self.start = 0;
         self.safe_end = 0;
         self.b_gen = 0;
+        self.kept_rec = 0;
+        self.kept_epoch = 0;
         self.checked_sg = 0;
         self.shadow = None;
     }
@@ -11397,7 +11441,13 @@ impl CachedShadowSpan {
 #[derive(Clone, Copy)]
 enum FastShadowHit {
     Primary,
+    Slab(u8, u8),
     Recent(u8),
+}
+
+#[inline(always)]
+fn slab_shadow_set(address: u64) -> usize {
+    (((address >> 21) ^ (address >> 29)) as usize) & (SLAB_SHADOW_SETS - 1)
 }
 
 struct ListViews {
@@ -11420,13 +11470,13 @@ struct ListViews {
     start: usize,
     /// Startup-verified `(rec_base, sec_base, raw_srv_flags)` for direct AMD descriptor access.
     amd_direct: Option<(usize, usize, u32)>,
-    /// 4-way 32768-slot L2 MRU (`64 B`/entry) with a compact L2-resident 32B/set
-    /// key directory (`placed_keys`, 256 KiB) for Placed buffer SRVs.
+    /// 8-way 65536-slot L2 MRU (`64 B`/entry) with a 64B/set (1 cache line)
+    /// key directory (`placed_keys`, 512 KiB) for Placed buffer SRVs.
     placed_keys: Box<[[u64; PLACED_MRU_WAYS]; PLACED_MRU_SETS]>,
     placed_mru: Box<[PlacedMruEntry; PLACED_MRU_SLOTS]>,
     placed_lru: Box<[u8; PLACED_MRU_SETS]>,
-    /// 4-way 16384-slot L2 MRU (`64 B`/entry) with a compact L2-resident 32B/set
-    /// key directory (`cbv_keys`, 128 KiB) isolated for ephemeral CBVs.
+    /// 8-way 32768-slot L2 MRU (`64 B`/entry) with a 64B/set (1 cache line)
+    /// key directory (`cbv_keys`, 256 KiB) isolated for ephemeral CBVs.
     cbv_keys: Box<[[u64; CBV_MRU_WAYS]; CBV_MRU_SETS]>,
     cbv_mru: Box<[CbvMruEntry; CBV_MRU_SLOTS]>,
     cbv_lru: Box<[u8; CBV_MRU_SETS]>,
@@ -11440,8 +11490,13 @@ struct ListViews {
     primary_checked_sg: u32,
     primary_kept_rec: u64,
     primary_kept_epoch: u64,
-    /// 8-slot recent validated `BUFFERS` shadow cache checked right after
-    /// `primary_in_place` and BEFORE `shadow::find` on CBV/Placed MRU misses.
+    /// 256-slot (128 sets × 2 ways) 2-MiB slab-indexed validated `BUFFERS`
+    /// shadow cache covering hot `gpu_arena` slabs in O(1) without global
+    /// `BUFFERS` `RwLock` acquisitions on CBV/Placed MRU misses.
+    slab_shadows: Box<[[CachedShadowSpan; SLAB_SHADOW_WAYS]; SLAB_SHADOW_SETS]>,
+    slab_lru: [u8; SLAB_SHADOW_SETS],
+    /// 8-slot recent validated `BUFFERS` shadow fallback cache checked after
+    /// `primary_in_place` + `slab_shadows` and BEFORE `shadow::find`.
     recent_shadows: [CachedShadowSpan; RECENT_SHADOWS_CAP],
     recent_len: u8,
     recent_next: u8,
@@ -11549,10 +11604,10 @@ impl ListViews {
 
     #[inline(always)]
     fn store_placed_slot(&mut self, set: usize, entry: PlacedMruEntry) {
-        let victim = plru4_victim(&self.placed_keys[set], self.placed_lru[set]);
+        let victim = plru8_victim(&self.placed_keys[set], self.placed_lru[set]);
         self.placed_keys[set][victim] = entry.key;
         self.placed_mru[set * PLACED_MRU_WAYS + victim] = entry;
-        self.placed_lru[set] = plru4_touch(self.placed_lru[set], victim);
+        self.placed_lru[set] = plru8_touch(self.placed_lru[set], victim);
     }
 
     #[inline(always)]
@@ -11563,13 +11618,65 @@ impl ListViews {
 
     #[inline(always)]
     fn store_cbv_slot(&mut self, set: usize, entry: CbvMruEntry) {
-        let victim = plru4_victim(&self.cbv_keys[set], self.cbv_lru[set]);
+        let victim = plru8_victim(&self.cbv_keys[set], self.cbv_lru[set]);
         self.cbv_keys[set][victim] = entry.key;
         self.cbv_mru[set * CBV_MRU_WAYS + victim] = entry;
-        self.cbv_lru[set] = plru4_touch(self.cbv_lru[set], victim);
+        self.cbv_lru[set] = plru8_touch(self.cbv_lru[set], victim);
     }
 
-    /// Checks `primary_in_place` then occupied `recent_shadows[0..recent_len]` for
+    #[inline(always)]
+    fn fast_shadow_ref(&self, hit: FastShadowHit) -> &crate::shadow::Shadow {
+        match hit {
+            FastShadowHit::Primary => self.primary_in_place.as_deref().unwrap(),
+            FastShadowHit::Slab(s, w) => self.slab_shadows[usize::from(s)][usize::from(w)].shadow.as_deref().unwrap(),
+            FastShadowHit::Recent(i) => self.recent_shadows[usize::from(i)].shadow.as_deref().unwrap(),
+        }
+    }
+
+    #[inline(always)]
+    fn fast_shadow_arc(&self, hit: FastShadowHit) -> &std::sync::Arc<crate::shadow::Shadow> {
+        match hit {
+            FastShadowHit::Primary => self.primary_in_place.as_ref().unwrap(),
+            FastShadowHit::Slab(s, w) => self.slab_shadows[usize::from(s)][usize::from(w)].shadow.as_ref().unwrap(),
+            FastShadowHit::Recent(i) => self.recent_shadows[usize::from(i)].shadow.as_ref().unwrap(),
+        }
+    }
+
+    #[inline]
+    fn keep_fast_in_place_ref(
+        &mut self,
+        hit: FastShadowHit,
+        list: &crate::host::HostList,
+        recording: u64,
+        list_epoch: u64,
+    ) -> &std::sync::Arc<crate::shadow::Shadow> {
+        let slot = match hit {
+            FastShadowHit::Slab(s, w) => &mut self.slab_shadows[usize::from(s)][usize::from(w)],
+            FastShadowHit::Recent(i) => &mut self.recent_shadows[usize::from(i)],
+            FastShadowHit::Primary => return self.primary_in_place.as_ref().unwrap(),
+        };
+        let s_ref = slot.shadow.as_ref().unwrap();
+        if slot.kept_rec != recording || slot.kept_epoch != list_epoch {
+            list.keep_in_place(s_ref);
+            slot.kept_rec = recording;
+            slot.kept_epoch = list_epoch;
+        }
+        slot.shadow.as_ref().unwrap()
+    }
+
+    #[inline]
+    fn keep_fast_in_place_and_clone(
+        &mut self,
+        hit: FastShadowHit,
+        list: &crate::host::HostList,
+        recording: u64,
+        list_epoch: u64,
+    ) -> std::sync::Arc<crate::shadow::Shadow> {
+        self.keep_fast_in_place_ref(hit, list, recording, list_epoch).clone()
+    }
+
+    /// Checks `primary_in_place`, then the 256-slot 2-MiB slab-indexed cache
+    /// (`slab_shadows`), then occupied `recent_shadows[0..recent_len]` for
     /// `[address, address + len)` validated against `cur_b_gen` (`shadow::buffers_changed()`)
     /// and `cur_sg` (`!is_removed()`).
     #[inline]
@@ -11595,6 +11702,26 @@ impl ListViews {
             }
             return Some(FastShadowHit::Primary);
         }
+        let s_set = slab_shadow_set(address);
+        let ways = &mut self.slab_shadows[s_set];
+        for w in 0..SLAB_SHADOW_WAYS {
+            let slot = &mut ways[w];
+            if slot.b_gen == cur_b_gen
+                && address >= slot.start
+                && end <= slot.safe_end
+                && slot.shadow.is_some()
+            {
+                if slot.checked_sg != cur_sg {
+                    if slot.shadow.as_ref().is_some_and(|s| s.is_removed()) {
+                        slot.clear();
+                        continue;
+                    }
+                    slot.checked_sg = cur_sg;
+                }
+                self.slab_lru[s_set] = (w ^ 1) as u8;
+                return Some(FastShadowHit::Slab(s_set as u8, w as u8));
+            }
+        }
         let n = usize::from(self.recent_len);
         for i in 0..n {
             let slot = &mut self.recent_shadows[i];
@@ -11619,11 +11746,47 @@ impl ListViews {
     fn remember_recent_span(
         &mut self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        hit_addr: u64,
         start: u64,
         safe_end: u64,
         b_gen: u64,
         cur_sg: u32,
+        kept: Option<(u64, u64)>,
     ) {
+        let (kept_rec, kept_epoch) = kept.unwrap_or((0, 0));
+        let s_set = slab_shadow_set(hit_addr);
+        let ways = &mut self.slab_shadows[s_set];
+        for w in 0..SLAB_SHADOW_WAYS {
+            if ways[w].shadow.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, shadow)) {
+                ways[w].start = start;
+                ways[w].safe_end = safe_end;
+                ways[w].b_gen = b_gen;
+                ways[w].checked_sg = cur_sg;
+                if let Some((kr, ke)) = kept {
+                    ways[w].kept_rec = kr;
+                    ways[w].kept_epoch = ke;
+                }
+                self.slab_lru[s_set] = (w ^ 1) as u8;
+                return;
+            }
+        }
+        let victim = if ways[0].shadow.is_none() {
+            0
+        } else if ways[1].shadow.is_none() {
+            1
+        } else {
+            usize::from(self.slab_lru[s_set] & 1)
+        };
+        ways[victim] = CachedShadowSpan {
+            start,
+            safe_end,
+            b_gen,
+            kept_rec,
+            kept_epoch,
+            checked_sg: cur_sg,
+            shadow: Some(shadow.clone()),
+        };
+        self.slab_lru[s_set] = (victim ^ 1) as u8;
         let n = usize::from(self.recent_len);
         for slot in &mut self.recent_shadows[..n] {
             if slot.shadow.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, shadow)) {
@@ -11631,6 +11794,10 @@ impl ListViews {
                 slot.safe_end = safe_end;
                 slot.b_gen = b_gen;
                 slot.checked_sg = cur_sg;
+                if let Some((kr, ke)) = kept {
+                    slot.kept_rec = kr;
+                    slot.kept_epoch = ke;
+                }
                 return;
             }
         }
@@ -11641,12 +11808,19 @@ impl ListViews {
             start,
             safe_end,
             b_gen,
+            kept_rec,
+            kept_epoch,
             checked_sg: cur_sg,
             shadow: Some(shadow.clone()),
         };
     }
 
-    fn remember_recent_shadow(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, cur_sg: u32) {
+    fn remember_recent_shadow(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        hit_addr: u64,
+        cur_sg: u32,
+    ) {
         if shadow.is_removed() {
             return;
         }
@@ -11662,16 +11836,17 @@ impl ListViews {
             return;
         }
         if let Some((start, safe_end, b_gen)) = shadow.buffer_safe_span() {
-            self.remember_recent_span(shadow, start, safe_end, b_gen, cur_sg);
+            self.remember_recent_span(shadow, hit_addr, start, safe_end, b_gen, cur_sg, None);
         }
     }
 
-    /// Updates `primary_in_place` / `recent_shadows` for a newly-`find`-resolved
+    /// Updates `primary_in_place` / `slab_shadows` / `recent_shadows` for a newly-`find`-resolved
     /// `in_place` shadow and pins it on `list`. Returns `true` iff `shadow` is
     /// `self.primary_in_place` (so the caller stores `IS_PRIMARY` + `shadow: None`).
     fn note_in_place_shadow(
         &mut self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        hit_addr: u64,
         cur_sg: u32,
         recording: u64,
         list: &crate::host::HostList,
@@ -11693,6 +11868,7 @@ impl ListViews {
             }
             return true;
         }
+        let list_epoch = list.epoch();
         if !shadow.is_removed()
             && let Some((start, safe_end, b_gen)) = shadow.buffer_safe_span()
         {
@@ -11710,14 +11886,66 @@ impl ListViews {
                 self.primary_b_gen = b_gen;
                 self.primary_checked_sg = cur_sg;
                 self.primary_kept_rec = recording;
-                self.primary_kept_epoch = list.epoch();
+                self.primary_kept_epoch = list_epoch;
                 list.keep_in_place(shadow);
                 return true;
             }
-            self.remember_recent_span(shadow, start, safe_end, b_gen, cur_sg);
+            list.keep_in_place(shadow);
+            self.remember_recent_span(
+                shadow,
+                hit_addr,
+                start,
+                safe_end,
+                b_gen,
+                cur_sg,
+                Some((recording, list_epoch)),
+            );
+            return false;
         }
         list.keep_in_place(shadow);
         false
+    }
+
+    /// Drops only non-primary MRU entries (`shadow: Some(...)`), `slab_shadows`,
+    /// and `recent_shadows` on periodic drain clears so idle `Shadow`s release
+    /// their `Arc` refs immediately while `IS_PRIMARY` entries (which hold zero
+    /// `Arc` refs) stay warm whenever `primary_in_place` is still live.
+    fn clear_non_primary_ephemeral_mru(&mut self) {
+        if self.primary_in_place.as_ref().is_some_and(|p| p.is_removed()) {
+            self.clear_ephemeral_mru();
+            return;
+        }
+        for (set, keys) in self.placed_keys.iter_mut().enumerate() {
+            let base = set * PLACED_MRU_WAYS;
+            for (way, k) in keys.iter_mut().enumerate() {
+                if *k != 0 && !self.placed_mru[base + way].is_primary() {
+                    *k = 0;
+                    self.placed_mru[base + way].clear();
+                }
+            }
+        }
+        for (set, keys) in self.cbv_keys.iter_mut().enumerate() {
+            let base = set * CBV_MRU_WAYS;
+            for (way, k) in keys.iter_mut().enumerate() {
+                if *k != 0 && (self.cbv_mru[base + way].kind & CBV_KIND_IS_PRIMARY) == 0 {
+                    *k = 0;
+                    self.cbv_mru[base + way].clear();
+                }
+            }
+        }
+        for ways in self.slab_shadows.iter_mut() {
+            for s in ways.iter_mut() {
+                if s.shadow.is_some() {
+                    s.clear();
+                }
+            }
+        }
+        self.slab_lru.fill(0);
+        for s in &mut self.recent_shadows[..usize::from(self.recent_len)] {
+            s.clear();
+        }
+        self.recent_len = 0;
+        self.recent_next = 0;
     }
 
     fn clear_ephemeral_mru(&mut self) {
@@ -11748,6 +11976,14 @@ impl ListViews {
         self.primary_checked_sg = 0;
         self.primary_kept_rec = 0;
         self.primary_kept_epoch = 0;
+        for ways in self.slab_shadows.iter_mut() {
+            for s in ways.iter_mut() {
+                if s.shadow.is_some() {
+                    s.clear();
+                }
+            }
+        }
+        self.slab_lru.fill(0);
         for s in &mut self.recent_shadows[..usize::from(self.recent_len)] {
             s.clear();
         }
@@ -11842,7 +12078,7 @@ impl ListViews {
         self.shadow_gen = cur_sg;
         self.drain_epoch = cur_drain;
         if sg_changed {
-            self.clear_ephemeral_mru();
+            self.clear_non_primary_ephemeral_mru();
         }
         // Slot 0 holds the permanent pre-made null CBV descriptor.
         self.next_slot = 1;
@@ -11952,6 +12188,14 @@ impl ListViews {
                 primary_checked_sg: 0,
                 primary_kept_rec: 0,
                 primary_kept_epoch: 0,
+                slab_shadows: (0..SLAB_SHADOW_SETS)
+                    .map(|_| [const { CachedShadowSpan::empty() }; SLAB_SHADOW_WAYS])
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+                    .try_into()
+                    .ok()
+                    .unwrap(),
+                slab_lru: [0u8; SLAB_SHADOW_SETS],
                 recent_shadows: [const { CachedShadowSpan::empty() }; RECENT_SHADOWS_CAP],
                 recent_len: 0,
                 recent_next: 0,
@@ -12217,7 +12461,7 @@ pub(crate) fn sync_cached_table_cbvs(
                     return false;
                 }
                 if let Some(views) = guard.as_mut() {
-                    views.note_in_place_shadow(&shadow, cur_sg, recording, list);
+                    views.note_in_place_shadow(&shadow, address, cur_sg, recording, list);
                 } else {
                     list.keep_in_place(&shadow);
                 }
@@ -12234,7 +12478,7 @@ pub(crate) fn sync_cached_table_cbvs(
                 if let Some(views) = guard.as_mut() {
                     let set = ListViews::cbv_set(key);
                     let base = set * CBV_MRU_WAYS;
-                    if let Some(way) = plru4_find(&views.cbv_keys[set], key) {
+                    if let Some(way) = plru8_find(&views.cbv_keys[set], key) {
                         let slot_idx = base + way;
                         if (views.cbv_mru[slot_idx].kind & !CBV_KIND_NATIVE_256) == CBV_KIND_IN_PLACE {
                             let removed = {
@@ -12256,7 +12500,7 @@ pub(crate) fn sync_cached_table_cbvs(
                             }
                             if let Some(ref shadow) = views.cbv_mru[slot_idx].shadow {
                                 list.keep_in_place(shadow);
-                                views.cbv_lru[set] = plru4_touch(views.cbv_lru[set], way);
+                                views.cbv_lru[set] = plru8_touch(views.cbv_lru[set], way);
                                 pinned = true;
                             }
                         }
@@ -12266,13 +12510,40 @@ pub(crate) fn sync_cached_table_cbvs(
                     let Some((address, size)) = super::inline_constant(w) else {
                         return false;
                     };
-                    let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
-                        return false;
-                    };
-                    if !shadow.in_place() || shadow.is_removed() {
-                        return false;
+                    if let Some(views) = guard.as_mut() {
+                        let cur_b_gen = crate::shadow::buffers_changed();
+                        if let Some(hit) = views.lookup_recent_shadow(address, u64::from(size), cur_b_gen, cur_sg) {
+                            let s_ref = views.fast_shadow_ref(hit);
+                            if !s_ref.in_place() || s_ref.is_removed() {
+                                return false;
+                            }
+                            if matches!(hit, FastShadowHit::Primary) {
+                                if views.primary_kept_rec != recording || views.primary_kept_epoch != list_epoch {
+                                    if let Some(ref primary) = views.primary_in_place {
+                                        list.keep_in_place(primary);
+                                    }
+                                    views.primary_kept_rec = recording;
+                                    views.primary_kept_epoch = list_epoch;
+                                }
+                            } else {
+                                let _ = views.keep_fast_in_place_ref(hit, list, recording, list_epoch);
+                            }
+                            pinned = true;
+                        }
                     }
-                    list.keep_in_place(&shadow);
+                    if !pinned {
+                        let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+                            return false;
+                        };
+                        if !shadow.in_place() || shadow.is_removed() {
+                            return false;
+                        }
+                        if let Some(views) = guard.as_mut() {
+                            let _ = views.note_in_place_shadow(&shadow, address, cur_sg, recording, list);
+                        } else {
+                            list.keep_in_place(&shadow);
+                        }
+                    }
                 }
             }
         }
@@ -12287,7 +12558,7 @@ pub(crate) fn sync_cached_table_cbvs(
                 if let Some(views) = guard.as_mut() {
                     let set = ListViews::cbv_set(key);
                     let base = set * CBV_MRU_WAYS;
-                    if let Some(way) = plru4_find(&views.cbv_keys[set], key) {
+                    if let Some(way) = plru8_find(&views.cbv_keys[set], key) {
                         let slot_idx = base + way;
                         if views.cbv_mru[slot_idx].kind == CBV_KIND_SHADOW {
                             let removed = {
@@ -12331,7 +12602,7 @@ pub(crate) fn sync_cached_table_cbvs(
                                     mru.ready_epoch = write_epoch_u32;
                                     mru.ready_wgen = wgen_u32;
                                 }
-                                views.cbv_lru[set] = plru4_touch(views.cbv_lru[set], way);
+                                views.cbv_lru[set] = plru8_touch(views.cbv_lru[set], way);
                                 handled = true;
                             }
                         }
@@ -12435,7 +12706,7 @@ impl CachedReadTargets<'_> {
             let set = ListViews::placed_set(key);
             let base = set * PLACED_MRU_WAYS;
             let mut hit: Option<(usize, bool)> = None;
-            if let Some(way) = plru4_find(&self.views.placed_keys[set], key) {
+            if let Some(way) = plru8_find(&self.views.placed_keys[set], key) {
                 let slot_idx = base + way;
                 let is_primary = self.views.placed_mru[slot_idx].is_primary();
                 if is_primary {
@@ -12447,7 +12718,7 @@ impl CachedReadTargets<'_> {
                         self.views.clear_ephemeral_mru();
                     } else {
                         self.views.primary_checked_sg = cur_sg;
-                        self.views.placed_lru[set] = plru4_touch(self.views.placed_lru[set], way);
+                        self.views.placed_lru[set] = plru8_touch(self.views.placed_lru[set], way);
                         hit = Some((slot_idx, true));
                     }
                 } else {
@@ -12465,7 +12736,7 @@ impl CachedReadTargets<'_> {
                         }
                     };
                     if valid {
-                        self.views.placed_lru[set] = plru4_touch(self.views.placed_lru[set], way);
+                        self.views.placed_lru[set] = plru8_touch(self.views.placed_lru[set], way);
                         hit = Some((slot_idx, false));
                     } else {
                         self.views.clear_placed_slot(set, way);
@@ -13055,11 +13326,18 @@ mod amd_direct_tests {
         assert_eq!(std::mem::align_of::<PlacedMruEntry>(), 64);
         assert_eq!(std::mem::size_of::<CbvMruEntry>(), 64);
         assert_eq!(std::mem::align_of::<CbvMruEntry>(), 64);
-        assert_eq!(std::mem::size_of::<[u64; PLACED_MRU_WAYS]>(), 32);
-        assert_eq!(std::mem::size_of::<[u64; CBV_MRU_WAYS]>(), 32);
-        assert_eq!(PLACED_MRU_SLOTS, 32768);
-        assert_eq!(CBV_MRU_SLOTS, 16384);
+        assert_eq!(std::mem::size_of::<[u64; PLACED_MRU_WAYS]>(), 64);
+        assert_eq!(std::mem::size_of::<[u64; CBV_MRU_WAYS]>(), 64);
+        assert_eq!(PLACED_MRU_SLOTS, 65536);
+        assert_eq!(CBV_MRU_SLOTS, 32768);
+        assert_eq!(SLAB_SHADOW_SETS * SLAB_SHADOW_WAYS, 256);
         assert_eq!(RECENT_SHADOWS_CAP, 8);
+
+        // Verify RTAS SRV detection helper.
+        let rtas_v = View::Shader(0, Some([0, RTAS_VIEW_DIM, 5768, 0, 0x1000, 0, 0, 0, 0, 0]));
+        let tex_v = View::Shader(0x1000, Some([28, 4, 5768, 0, 1, 0, 0, 0, 0, 0]));
+        assert!(is_rtas_view(&rtas_v));
+        assert!(!is_rtas_view(&tex_v));
 
         // Verify compact AMD buffer record expansion and CbvMruEntry inline reconstruction.
         let rec16 = make_amd_buffer_rec16(0x0000_1234_5678_9abc, 512, 0xdead_beef);
@@ -13094,6 +13372,8 @@ mod amd_direct_tests {
         let mut p_high = false;
         let mut c_low = false;
         let mut c_high = false;
+        let mut s_low = false;
+        let mut s_high = false;
         for i in 0..8192u64 {
             let k = i.wrapping_mul(0x517c_c1b7_2722_0a95) ^ 1;
             let ps = ListViews::placed_set(k);
@@ -13102,13 +13382,16 @@ mod amd_direct_tests {
             let cs = ListViews::cbv_set(k);
             assert!(cs < CBV_MRU_SETS);
             if cs < CBV_MRU_SETS / 2 { c_low = true; } else { c_high = true; }
+            let ss = slab_shadow_set(i << 21);
+            assert!(ss < SLAB_SHADOW_SETS);
+            if ss < SLAB_SHADOW_SETS / 2 { s_low = true; } else { s_high = true; }
         }
-        assert!(p_low && p_high && c_low && c_high);
+        assert!(p_low && p_high && c_low && c_high && s_low && s_high);
 
-        // Verify 4-way set-associative tree-PLRU keeps all 4 colliding keys and evicts cold victim.
-        let k1 = 1u64;
-        let target_set = ListViews::placed_set(k1);
-        let mut colliding = [k1, 0, 0, 0, 0];
+        // Verify 8-way set-associative 7-bit tree-PLRU keeps all 8 colliding keys and evicts cold victim.
+        let k0 = 1u64;
+        let target_set = ListViews::placed_set(k0);
+        let mut colliding = [k0, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut next_cand = 2u64;
         for slot in &mut colliding[1..] {
             let found = (next_cand..)
@@ -13117,29 +13400,38 @@ mod amd_direct_tests {
             *slot = found;
             next_cand = found + 1;
         }
-        let [k1, k2, k3, k4, k5] = colliding;
+        let [k0, k1, k2, k3, k4, k5, k6, k7, k8] = colliding;
 
-        let mut ways = [0u64; 4];
+        let mut ways = [0u64; 8];
         let mut lru = 0u8;
-        let insert = |ways: &mut [u64; 4], lru: &mut u8, k: u64| {
-            let v = plru4_victim(ways, *lru);
+        let insert = |ways: &mut [u64; 8], lru: &mut u8, k: u64| {
+            let v = plru8_victim(ways, *lru);
             ways[v] = k;
-            *lru = plru4_touch(*lru, v);
+            *lru = plru8_touch(*lru, v);
         };
-        insert(&mut ways, &mut lru, k1);
-        insert(&mut ways, &mut lru, k2);
-        insert(&mut ways, &mut lru, k3);
-        insert(&mut ways, &mut lru, k4);
-        assert_eq!(ways, [k1, k2, k3, k4], "all 4 ways hold colliding keys without eviction");
-        assert_eq!(plru4_find(&ways, k3), Some(2));
-        assert_eq!(plru4_find(&ways, k5), None);
-        // Touch way 0 (k1) so right half becomes victim -> way 2 (k3, older in right half) is evicted.
-        lru = plru4_touch(lru, 0);
-        assert_eq!(plru4_victim(&ways, lru), 2);
-        insert(&mut ways, &mut lru, k5);
-        assert_eq!(ways, [k1, k2, k5, k4], "tree-PLRU victim (way 2) evicted, MRU way 0 preserved");
-        // Now left half is older and its victim bit points to way 1 (k2).
-        assert_eq!(plru4_victim(&ways, lru), 1);
+        for k in [k0, k1, k2, k3, k4, k5, k6, k7] {
+            insert(&mut ways, &mut lru, k);
+        }
+        assert_eq!(
+            ways,
+            [k0, k1, k2, k3, k4, k5, k6, k7],
+            "all 8 ways hold colliding keys without eviction"
+        );
+        assert_eq!(plru8_find(&ways, k5), Some(5));
+        assert_eq!(plru8_find(&ways, k8), None);
+        // After filling ways 0..8 in order, oldest victim is way 0.
+        assert_eq!(plru8_victim(&ways, lru), 0);
+        // Touch way 0 (k0) so root flips to right half -> oldest right-half victim is way 4 (k4).
+        lru = plru8_touch(lru, 0);
+        assert_eq!(plru8_victim(&ways, lru), 4);
+        insert(&mut ways, &mut lru, k8);
+        assert_eq!(
+            ways,
+            [k0, k1, k2, k3, k8, k5, k6, k7],
+            "tree-PLRU victim (way 4) evicted, MRU way 0 preserved"
+        );
+        // Next victim flips back to left half -> way 2 (k2, since way 0 was just touched).
+        assert_eq!(plru8_victim(&ways, lru), 2);
     }
 
     #[test]

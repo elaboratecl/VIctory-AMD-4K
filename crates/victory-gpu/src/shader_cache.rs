@@ -206,11 +206,25 @@ fn rt_max_dist_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static s
     tags
 }
 
+/// Collects an active `VICTORY_RT_SKIP_FAR` secondary cascaded Far-TLAS skip tag
+/// from `get_var`. Omitted when unset, empty, `"0"`, `"false"`, `"off"`, or `"no"`
+/// so default HWRT and RT-OFF shader cache keys remain 100% byte-identical.
+fn rt_skip_far_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let mut tags = Vec::new();
+    if let Some(raw) = get_var("VICTORY_RT_SKIP_FAR") {
+        if victory_shader::bvh_lift::parse_rt_skip_far(Some(&raw)) {
+            tags.push(("VICTORY_RT_SKIP_FAR", "1".to_owned()));
+        }
+    }
+    tags
+}
+
 /// Collects all RT-only override tags (`VICTORY_RT_LIFT`, `VICTORY_RT_LIFT_SKIP`,
-/// `VICTORY_RT_MAX_DIST`) that only affect BVH ray-tracing shaders.
+/// `VICTORY_RT_MAX_DIST`, `VICTORY_RT_SKIP_FAR`) that only affect BVH ray-tracing shaders.
 fn rt_only_switch_tags(get_var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
     let mut tags = rt_lift_switch_tags(&get_var);
     tags.extend(rt_max_dist_tags(&get_var));
+    tags.extend(rt_skip_far_tags(&get_var));
     tags
 }
 
@@ -391,11 +405,13 @@ fn build() -> [u8; BUILD_LEN] {
 }
 
 /// Current HWRT BVH-shader generation tag, hashed ONLY for BVH containers
-/// (`container_has_bvh == true`) when `VICTORY_RT_MODE=hw` so Wave-32's
-/// visibility-only `ACCEPT_FIRST_HIT` & `hit_blk` elision re-translates only
-/// the 64 BVH shaders cleanly without reusing stale Wave-31 `delta-0000.plib`
-/// entries, while RT-OFF and all 19,067 non-BVH shaders remain 100% byte-identical.
-const HWRT_BVH_CACHE_TAG: &str = "hw_v2";
+/// (`container_has_bvh == true`) when `VICTORY_RT_MODE=hw` so Wave-33's
+/// boolean-`RayT` `ACCEPT_FIRST_HIT` promotion, straight-line opaque `Proceed`,
+/// pooled `RayQuery` handles, dead `Committed*` pruning, and `TraceRayInline`
+/// live-range CSE barrier re-translate only the 64 BVH shaders cleanly without
+/// reusing stale Wave-32 `hw_v2` entries, while RT-OFF and all 19,067 non-BVH
+/// shaders remain 100% byte-identical.
+const HWRT_BVH_CACHE_TAG: &str = "hw_v3";
 
 /// Thresholds matching `victory_shader::emit::lower::{PATHOLOGICAL_CFG_BLOCKS, PATHOLOGICAL_CFG_PREDS}`
 /// guarding `amdxc64.dll` against legacy `VSH2`/`VSH3` cache entries for pathological huge-CFG
@@ -2070,5 +2086,48 @@ mod tests {
                 fresh.dxil.len(),
             );
         }
+    }
+
+    #[test]
+    fn rt_skip_far_and_hw_v3_isolate_bvh_only_and_preserve_rt_off() {
+        // 1. Default / falsy `VICTORY_RT_SKIP_FAR` values omit the cache tag completely.
+        for raw in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("NO")] {
+            let tags = rt_skip_far_tags(|k| (k == "VICTORY_RT_SKIP_FAR").then(|| raw.map(str::to_owned)).flatten());
+            assert!(tags.is_empty(), "VICTORY_RT_SKIP_FAR={raw:?} must emit no tag");
+        }
+        // Truthy values normalize to `"1"`.
+        for raw in ["1", "true", "ON", "yes"] {
+            let tags = rt_skip_far_tags(|k| (k == "VICTORY_RT_SKIP_FAR").then(|| raw.to_owned()));
+            assert_eq!(tags, vec![("VICTORY_RT_SKIP_FAR", "1".to_owned())]);
+        }
+
+        // 2. Non-RT (`w28_switch_tags`) NEVER includes `VICTORY_RT_SKIP_FAR`, while
+        //    `rt_only_switch_tags` DOES — preserving 100% byte-identical RT-OFF / non-BVH keys.
+        let env_skip_far = |k: &str| (k == "VICTORY_RT_SKIP_FAR").then(|| "1".to_owned());
+        assert!(w28_switch_tags(env_skip_far).is_empty());
+        assert_eq!(
+            rt_only_switch_tags(env_skip_far),
+            vec![("VICTORY_RT_SKIP_FAR", "1".to_owned())]
+        );
+
+        // 3. `hw_v3` isolates BVH entries from stale `hw_v2` and RT-OFF; `VICTORY_RT_SKIP_FAR=1`
+        //    isolates BVH entries from default `hw_v3`.
+        assert_eq!(HWRT_BVH_CACHE_TAG, "hw_v3");
+        let base = b"version 5\x02\x00\x00\x00";
+        let host = [64u32, 1, 0x3f_ffff, 0x40_0000];
+        let fp_off = fingerprint_bytes(base, None, &[], &host);
+        let fp_hw_v2 = fingerprint_bytes(base, Some("hw"), &[("VICTORY_RT_BVH_GEN", "hw_v2")], &host);
+        let fp_hw_v3 =
+            fingerprint_bytes(base, Some("hw"), &[("VICTORY_RT_BVH_GEN", HWRT_BVH_CACHE_TAG)], &host);
+        let fp_hw_v3_skip_far = fingerprint_bytes(
+            base,
+            Some("hw"),
+            &[("VICTORY_RT_SKIP_FAR", "1"), ("VICTORY_RT_BVH_GEN", HWRT_BVH_CACHE_TAG)],
+            &host,
+        );
+        assert_ne!(fp_hw_v3, fp_off);
+        assert_ne!(fp_hw_v3, fp_hw_v2);
+        assert_ne!(fp_hw_v3_skip_far, fp_hw_v3);
+        assert_ne!(fp_hw_v3_skip_far, fp_off);
     }
 }

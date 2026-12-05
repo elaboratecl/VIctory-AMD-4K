@@ -1,8 +1,8 @@
 {
-  "wave": 32,
+  "wave": 33,
   "channel": "main",
   "date": "2026-12-05",
   "runtime_exe": "victory.exe",
   "launcher_exe": "VIctory Launcher.cmd",
-  "notes": "Wave 32: Async Compute Q[3] HWRT BLAS/compaction overlap (async_q3_submits=1.0/f, 0 D3D12 errors); non-BVH shader RT-OFF cache reuse killing 486-PSO HWRT compile storm (MADE=0 in steady HWRT, amdxc64 16% -> 4.5%, HWRT real FPS +22-31% to 18.7-19.9 fps, p99 346 -> 91.5 ms, s100 47 -> 3); pre-cache 39f0e9aeb156a61c CFG fan-in guard; visibility-only ACCEPT_FIRST_HIT_AND_END_SEARCH (0x205) + opt-in VICTORY_RT_MAX_DIST; 4-way PLRU compact key-dir MRUs (placed_mru 70.7% -> 75.2%, VICTORY_THIN 155.7 ms) + VICTORY_IDLE_FLUSH=1 + watch.rs minimal JOURNAL locks; anti-thrash OP2_HOT_SLABS LRU (96 cap, 30s/15s, shared_mb 1.82-2.18 GiB); opt-in VICTORY_POOL2_ALIAS=1 live-verified (80 aliased textures, 3688 aliasing barriers, 0 errors)"
+  "notes": "Wave 33: HWRT shader codegen leap (hw_v3: ACCEPT_FIRST_HIT 6.5x to 39/397 regions across 26/64 shaders & 9/14 live shaders, straight-line opaque Proceed -50% call sites, pooled RayQuery handles 56->21, HWRT CSE live-range barrier -16..-36% live_across_trace VGPRs, opt-in VICTORY_RT_SKIP_FAR=1 skipping 91/397 Far cascades); HWRT VRAM -875 MB (11.68 -> 10.80 GiB) & shared_mb 1.73-1.82 GiB; meshlet resolve_geom 4096->1 shadow::find lock + per-blas_gen cached GPU hash table + staggered secondary TLAS; 8-way cache-line PLRU MRUs (cbv_mru 87.2%, placed_mru 76.6%) + 256-slot slab_shadows + stage-aware FreshTable SRV fast path + LPT 512-word thin scheduling; VICTORY_PREFIX_STREAM=1 + SubmitScratch reuse + lock-free watch.rs fast-skip + single-pass land.rs (GPU busy 76-79%, card idle 6.0 ms, WORLD_ALL 57.47 ms)"
 }

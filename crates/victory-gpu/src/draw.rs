@@ -888,7 +888,8 @@ struct DirectSrvEntry {
 }
 
 /// Direct-mapped cache entry for an SRV record `words` already marked readable
-/// at `epoch` for `tested_depth` in this list (shared across pipelines/tables).
+/// at `epoch` for `(tested_depth, compute)` in this list (stage-isolated across
+/// graphics vs compute pipelines/tables).
 #[derive(Clone, Copy, Default)]
 struct SrvReadableEntry {
     words: [u32; 3],
@@ -897,6 +898,7 @@ struct SrvReadableEntry {
     epoch: u64,
     forget_gen: u64,
     depth_hit: bool,
+    compute: bool,
 }
 
 pub(crate) const STAGE_DIRTY_CS: u8 = 1 << 0;
@@ -2484,6 +2486,7 @@ impl State {
         self.update_topology(topology);
     }
 
+    #[inline]
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
@@ -2613,6 +2616,7 @@ impl State {
         }
     }
 
+    #[inline(always)]
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -2621,14 +2625,17 @@ impl State {
         }
     }
 
+    #[inline]
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
+    #[inline]
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
         set(self.roots(compute), slot, Root::View(address));
     }
 
+    #[inline]
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let roots = self.roots(compute);
         let s = slot as usize;
@@ -2644,6 +2651,7 @@ impl State {
         }
     }
 
+    #[inline]
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         for (i, &v) in views.iter().enumerate() {
             let idx = start as usize + i;
@@ -2656,6 +2664,7 @@ impl State {
         }
     }
 
+    #[inline]
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let empty = VertexView::default();
         for i in 0..count as usize {
@@ -2669,6 +2678,7 @@ impl State {
         }
     }
 
+    #[inline]
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let next = view.copied().unwrap_or_default();
         if self.index != next {
@@ -5703,6 +5713,7 @@ impl State {
         }
     }
 
+    #[inline(always)]
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -5718,8 +5729,9 @@ impl State {
         tested_depth: usize,
         epoch: u64,
         cur_fg: u64,
+        compute: bool,
     ) -> Option<bool> {
-        srv_readable_hit_in(&self.srv_readable, words, self.cur_reset_gen(), tested_depth, epoch, cur_fg)
+        srv_readable_hit_in(&self.srv_readable, words, self.cur_reset_gen(), tested_depth, epoch, cur_fg, compute)
     }
 
     #[inline]
@@ -5729,10 +5741,20 @@ impl State {
         tested_depth: usize,
         epoch: u64,
         cur_fg: u64,
+        compute: bool,
         depth_hit: bool,
     ) {
         let reset_gen = self.cur_reset_gen();
-        note_srv_readable_in(&mut self.srv_readable, words, reset_gen, tested_depth, epoch, cur_fg, depth_hit);
+        note_srv_readable_in(
+            &mut self.srv_readable,
+            words,
+            reset_gen,
+            tested_depth,
+            epoch,
+            cur_fg,
+            compute,
+            depth_hit,
+        );
     }
 
     fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
@@ -5772,7 +5794,7 @@ impl State {
                 }
                 let cur_fg = crate::descriptor::forget_gen();
                 if let Some(view) = host.mirror(index, handle, true) {
-                    let depth = if let Some(hit) = self.srv_readable_hit(words, tested.0, epoch, cur_fg) {
+                    let depth = if let Some(hit) = self.srv_readable_hit(words, tested.0, epoch, cur_fg, compute) {
                         if hit {
                             TESTED_DEPTH.set((tested.0, true));
                         }
@@ -5782,7 +5804,7 @@ impl State {
                         readable(list, u.kind, &view);
                         let depth = TESTED_DEPTH.get().1;
                         TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                        self.note_srv_readable(words, tested.0, list.write_epoch(), cur_fg, depth);
+                        self.note_srv_readable(words, tested.0, list.write_epoch(), cur_fg, compute, depth);
                         depth
                     };
                     // Up to date by this draw: not the texture pass's to make.
@@ -5941,7 +5963,7 @@ impl State {
         let stores_on = STORES.get();
         let tested_depth = TESTED_DEPTH.get().0;
         let ready_once_on = ready_once();
-        let w32_srv_skip = ready_once_on && w32_srv_skip_on();
+        let stage_srv_fast = ready_once_on && w33_stage_srv_fast_on();
         let list_views = crate::descriptor::host::list_views();
         let port_cbv_on = crate::port_cbv::on();
         let native_cbv_256 = !port_cbv_on && crate::port_cbv::native_256_on();
@@ -6304,8 +6326,9 @@ impl State {
                             }
                             // This reader had it brought up to date, and no writes/state-changes
                             // happened in the list since: nothing to do again.
+                            // Note: `sync_cached_table_cbvs` has ALREADY executed above (never skipped!).
                             let once = ready_once_on && selected.is_empty() && !group.has_uav;
-                            let srv_skip_ok = w32_srv_skip && once && group.srv_only_fast;
+                            let srv_skip_ok = stage_srv_fast && once && group.srv_only_fast && !known.has_rtas;
                             let start_we = list.write_epoch();
                             let start_list_epoch = list.epoch();
                             if srv_skip_ok {
@@ -6314,9 +6337,13 @@ impl State {
                                     hit_done = true;
                                     break;
                                 }
-                                if let Some(depth) =
-                                    known.srv_ready_fast(start_we, tested_depth, group.srv_only_mask)
-                                {
+                                if let Some(depth) = known.srv_ready_fast(
+                                    start_list_epoch,
+                                    start_we,
+                                    tested_depth,
+                                    compute,
+                                    group.srv_only_mask,
+                                ) {
                                     if depth {
                                         TESTED_DEPTH.set((tested_depth, true));
                                     }
@@ -6338,12 +6365,13 @@ impl State {
                             }
                             let mut we = start_we;
                             let skip_srv_mask = if srv_skip_ok {
-                                known.srv_skip_mask(start_we, tested_depth)
+                                known.srv_skip_mask(start_list_epoch, start_we, tested_depth, compute)
                             } else {
                                 0
                             };
-                            let skipped_depth = if skip_srv_mask != 0
-                                && (group.srv_only_mask & skip_srv_mask & known.srv_ready_depth_mask) != 0
+                            let skipped_depth = if !compute
+                                && skip_srv_mask != 0
+                                && (group.srv_only_mask & skip_srv_mask & known.srv_ready_gfx_depth_mask) != 0
                             {
                                 TESTED_DEPTH.set((tested_depth, true));
                                 true
@@ -6360,6 +6388,7 @@ impl State {
                                     &cached_at,
                                     reset_gen,
                                     tested_depth,
+                                    compute,
                                     skip_srv_mask,
                                     &mut we,
                                 )
@@ -6368,16 +6397,24 @@ impl State {
                             };
                             let depth = skipped_depth || synced_depth;
                             if once {
+                                let end_list_epoch = list.epoch();
                                 if srv_skip_ok
                                     && group.srv_only_mask != 0
-                                    && list.epoch() == start_list_epoch
+                                    && end_list_epoch == start_list_epoch
                                 {
                                     let newly_ready = if we == start_we {
                                         group.srv_only_mask
                                     } else {
                                         group.srv_only_mask & !skip_srv_mask
                                     };
-                                    known.note_srv_ready(we, tested_depth, newly_ready, synced_depth_mask);
+                                    known.note_srv_ready(
+                                        end_list_epoch,
+                                        we,
+                                        tested_depth,
+                                        compute,
+                                        newly_ready,
+                                        synced_depth_mask,
+                                    );
                                 }
                                 // (The write epoch as it is now: what this changed itself it
                                 // need not do again.)
@@ -6518,8 +6555,8 @@ impl State {
                         hit
                     });
                     if tls_hit.is_none() && !cur_low_free {
-                        let mut sh_sg_evicted = false;
-                        tls_hit = shared_frame_table_lookup(
+                        let cur_lv_any_clear = crate::descriptor::host::list_views_any_clear_gen();
+                        tls_hit = shared_hit_mirror_lookup(
                             &ft_key,
                             &cached_words,
                             cached_len,
@@ -6528,20 +6565,54 @@ impl State {
                             cur_host_id,
                             cur_heap_slab_gen,
                             (cur_lv_epochs.0, cur_lv_epochs.1),
-                            crate::descriptor::host::list_views_any_clear_gen(),
+                            cur_lv_any_clear,
                             cur_fg,
                             cur_sg,
-                            cur_low_free,
                             crate::descriptor::host::texture_view_epoch,
-                            crate::descriptor::is_view_live,
-                            &mut sh_sg_evicted,
                         );
-                        if sh_sg_evicted {
-                            note_frame_table_cache(6);
-                        }
                         if tls_hit.is_some() {
                             hit_from_shared = true;
+                        } else {
+                            let mut sh_sg_evicted = false;
+                            tls_hit = shared_frame_table_lookup(
+                                &ft_key,
+                                &cached_words,
+                                cached_len,
+                                sparse_mask,
+                                cur_frame,
+                                cur_host_id,
+                                cur_heap_slab_gen,
+                                (cur_lv_epochs.0, cur_lv_epochs.1),
+                                cur_lv_any_clear,
+                                cur_fg,
+                                cur_sg,
+                                cur_low_free,
+                                crate::descriptor::host::texture_view_epoch,
+                                crate::descriptor::is_view_live,
+                                &mut sh_sg_evicted,
+                            );
+                            if sh_sg_evicted {
+                                note_frame_table_cache(6);
+                            }
+                            if let Some((ref entry, ref slab)) = tls_hit {
+                                hit_from_shared = true;
+                                shared_hit_mirror_store(
+                                    ft_key,
+                                    *entry,
+                                    slab,
+                                    &cached_words,
+                                    cached_len,
+                                    sparse_mask,
+                                    cur_frame,
+                                    cur_host_id,
+                                    cur_heap_slab_gen,
+                                    (cur_lv_epochs.0, cur_lv_epochs.1),
+                                    cur_lv_any_clear,
+                                );
+                            }
                         }
+                    } else if cur_low_free {
+                        clear_shared_hit_mirror();
                     }
                     if let Some((entry, slab)) = tls_hit {
                         let cur_list_epoch = list.epoch();
@@ -6609,7 +6680,8 @@ impl State {
                                     }
                                 }
                             }
-                            let mut we = list.write_epoch();
+                            let start_we = list.write_epoch();
+                            let mut we = start_we;
                             let (depth, depth_mask) = if group.has_non_cbv || !selected.is_empty() {
                                 sync_hit_readers(
                                     &mut self.srv_readable,
@@ -6620,6 +6692,7 @@ impl State {
                                     &cached_at,
                                     reset_gen,
                                     tested_depth,
+                                    compute,
                                     0,
                                     &mut we,
                                 )
@@ -6638,12 +6711,29 @@ impl State {
                             } else {
                                 (0, 0u8, FreshReader::default())
                             };
-                            let (srv_ready_epoch, srv_ready_tested_depth, srv_ready_mask, srv_ready_depth_mask) =
-                                if w32_srv_skip && once && group.srv_only_fast && group.srv_only_mask != 0 {
-                                    (we, tested_depth, group.srv_only_mask, depth_mask)
+                            let (
+                                srv_ready_list_epoch,
+                                srv_ready_write_epoch,
+                                srv_ready_tested_depth,
+                                srv_ready_gfx_mask,
+                                srv_ready_gfx_depth_mask,
+                                srv_ready_cs_mask,
+                            ) = if stage_srv_fast
+                                && once
+                                && group.srv_only_fast
+                                && !entry.has_rtas
+                                && group.srv_only_mask != 0
+                                && we == start_we
+                            {
+                                let le = list.epoch();
+                                if compute {
+                                    (le, we, tested_depth, 0, 0, group.srv_only_mask)
                                 } else {
-                                    (0, 0, 0, 0)
-                                };
+                                    (le, we, tested_depth, group.srv_only_mask, depth_mask, 0)
+                                }
+                            } else {
+                                (0, 0, 0, 0, 0, 0)
+                            };
                             self.fresh_tables.insert(
                                 key,
                                 FreshTable {
@@ -6651,6 +6741,7 @@ impl State {
                                     words_off,
                                     words_len,
                                     has_deferred_cbv: false,
+                                    has_rtas: entry.has_rtas,
                                     uses_primary_in_place: entry.uses_primary_in_place,
                                     primary_cbv_slot: entry.primary_cbv_slot,
                                     in_place_cbv_mask: entry.in_place_cbv_mask,
@@ -6663,10 +6754,12 @@ impl State {
                                     table_va: table,
                                     epoch: initial_epoch,
                                     ready0: initial_ready0,
-                                    srv_ready_epoch,
+                                    srv_ready_list_epoch,
+                                    srv_ready_write_epoch,
                                     srv_ready_tested_depth,
-                                    srv_ready_mask,
-                                    srv_ready_depth_mask,
+                                    srv_ready_gfx_mask,
+                                    srv_ready_gfx_depth_mask,
+                                    srv_ready_cs_mask,
                                 },
                             );
                             if let Some(idx) = su_idx {
@@ -6680,6 +6773,7 @@ impl State {
                             hit_done = true;
                             break;
                         } else if hit_from_shared {
+                            shared_hit_mirror_remove(&ft_key);
                             shared_frame_table_remove(&ft_key);
                         } else {
                             FRAME_TABLE_CACHE.with(|cell| {
@@ -6728,6 +6822,7 @@ impl State {
                             words_off: off,
                             words_len: len,
                             has_deferred_cbv: false,
+                            has_rtas: shared.has_rtas,
                             uses_primary_in_place: false,
                             primary_cbv_slot: u8::MAX,
                             in_place_cbv_mask: 0,
@@ -6740,10 +6835,12 @@ impl State {
                             table_va: table,
                             epoch: 0,
                             ready0: FreshReader::default(),
-                            srv_ready_epoch: 0,
+                            srv_ready_list_epoch: 0,
+                            srv_ready_write_epoch: 0,
                             srv_ready_tested_depth: 0,
-                            srv_ready_mask: 0,
-                            srv_ready_depth_mask: 0,
+                            srv_ready_gfx_mask: 0,
+                            srv_ready_gfx_depth_mask: 0,
+                            srv_ready_cs_mask: 0,
                         },
                     );
                     self.shared_held.push(shared);
@@ -6838,6 +6935,7 @@ impl State {
             let mut copy_batch = crate::descriptor::host::CopyBatch::new();
             let mut shareable = share;
             let mut has_deferred_cbv = false;
+            let mut has_rtas = false;
             let mut uses_primary_in_place = false;
             let mut primary_cbv_slot = u8::MAX;
             let mut primary_cbv_ptr = 0usize;
@@ -6848,6 +6946,7 @@ impl State {
             let mut table_shadows = crate::descriptor::host::TableShadowCollector::new(tls_alloc.is_some());
             let once_new = ready_once_on && selected.is_empty() && !group.has_uav;
             let list_epoch_before_new = list.epoch();
+            let write_epoch_before_new = list.write_epoch();
             let mut built_srv_ready_mask = 0u64;
             let mut built_srv_depth_mask = 0u64;
             let depth_before_new = TESTED_DEPTH.get();
@@ -7100,6 +7199,7 @@ impl State {
                             index,
                             write_epoch,
                             tested_depth,
+                            compute,
                             used_kind,
                             is_selected,
                             share,
@@ -7110,6 +7210,9 @@ impl State {
                     }
                 {
                     uses_list_views = true;
+                    if listed.rtas {
+                        has_rtas = true;
+                    }
                     if table_shadows.is_enabled() && !listed.texture {
                         let any_shadow = session.collect_entry_shadows(made_idx, &mut table_shadows);
                         if !any_shadow && (listed.cbv_direct != 0 || listed.kind.is_some()) {
@@ -7151,16 +7254,20 @@ impl State {
                         crate::phase2_prof::inc(crate::phase2_prof::c::CBV_SEEN_LISTED_COPY);
                     }
                     let kind = used_kind.or_else(|| is_selected.then_some(()).and(listed.kind));
-                    let was = (listed.ready, listed.tabled);
+                    let was = (listed.ready, listed.ready_compute, listed.tabled);
                     if let Some(kind) = kind {
-                        if kind == ResourceType::Srv && listed.ready.0 == write_epoch && listed.ready.1 == tested_depth {
+                        if kind == ResourceType::Srv
+                            && listed.ready.0 == write_epoch
+                            && listed.ready.1 == tested_depth
+                            && listed.ready_compute == compute
+                        {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested_depth, true));
                                 if k < 64 {
                                     built_srv_depth_mask |= 1u64 << k;
                                 }
                             }
-                            if k < 64 {
+                            if k < 64 && !listed.rtas {
                                 built_srv_ready_mask |= 1u64 << k;
                             }
                         } else if let Some(ref target) = read_target_opt {
@@ -7173,7 +7280,8 @@ impl State {
                             wgen = GPU_WRITE_GEN.get();
                             if kind == ResourceType::Srv {
                                 listed.ready = (write_epoch, tested_depth, depth);
-                                if k < 64 {
+                                listed.ready_compute = compute;
+                                if k < 64 && !listed.rtas {
                                     built_srv_ready_mask |= 1u64 << k;
                                     if depth {
                                         built_srv_depth_mask |= 1u64 << k;
@@ -7196,7 +7304,7 @@ impl State {
                     if listed.texture && k < 64 {
                         share_tex_mask |= 1u64 << k;
                     }
-                    if was != (listed.ready, listed.tabled) {
+                    if was != (listed.ready, listed.ready_compute, listed.tabled) {
                         session.note_listed_at(made_idx, listed);
                     }
                     return;
@@ -7300,6 +7408,10 @@ impl State {
                     }
                     Some(view) => {
                         shareable = false;
+                        let is_rtas = crate::descriptor::host::is_rtas_view(&view);
+                        if is_rtas {
+                            has_rtas = true;
+                        }
                         {
                             let _p2_mk = crate::phase2_prof::span(crate::phase2_prof::t::TBL_MAKE_AT);
                             host.make_at(index, &view);
@@ -7314,9 +7426,11 @@ impl State {
                                 readable(list, kind, &view);
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested_depth, tested.1 || depth));
-                                built_srv_ready_mask |= 1u64 << k;
-                                if depth {
-                                    built_srv_depth_mask |= 1u64 << k;
+                                if !is_rtas {
+                                    built_srv_ready_mask |= 1u64 << k;
+                                    if depth {
+                                        built_srv_depth_mask |= 1u64 << k;
+                                    }
                                 }
                             } else {
                                 readable(list, kind, &view);
@@ -7421,12 +7535,37 @@ impl State {
             } else {
                 (0, 0)
             };
-            let (srv_ready_epoch, srv_ready_tested_depth, srv_ready_mask, srv_ready_depth_mask) =
-                if w32_srv_skip && once_new && list.epoch() == list_epoch_before_new && built_srv_ready_mask != 0 {
-                    (initial_epoch, tested_depth, built_srv_ready_mask, built_srv_depth_mask)
+            let end_list_epoch_new = list.epoch();
+            let (
+                srv_ready_list_epoch,
+                srv_ready_write_epoch,
+                srv_ready_tested_depth,
+                srv_ready_gfx_mask,
+                srv_ready_gfx_depth_mask,
+                srv_ready_cs_mask,
+            ) = if stage_srv_fast
+                && once_new
+                && group.srv_only_fast
+                && !has_rtas
+                && end_list_epoch_new == list_epoch_before_new
+                && initial_epoch == write_epoch_before_new
+                && built_srv_ready_mask != 0
+            {
+                if compute {
+                    (end_list_epoch_new, initial_epoch, tested_depth, 0, 0, built_srv_ready_mask)
                 } else {
-                    (0, 0, 0, 0)
-                };
+                    (
+                        end_list_epoch_new,
+                        initial_epoch,
+                        tested_depth,
+                        built_srv_ready_mask,
+                        built_srv_depth_mask,
+                        0,
+                    )
+                }
+            } else {
+                (0, 0, 0, 0, 0, 0)
+            };
             self.fresh_tables.insert(
                 key,
                 FreshTable {
@@ -7434,22 +7573,25 @@ impl State {
                     words_off,
                     words_len,
                     has_deferred_cbv,
+                    has_rtas,
                     uses_primary_in_place,
                     primary_cbv_slot,
                     in_place_cbv_mask,
                     shadow_cbv_mask,
                     tex_mask: share_tex_mask,
-                    cbv_epoch: list.epoch(),
+                    cbv_epoch: end_list_epoch_new,
                     shadow_cbv_wgen: GPU_WRITE_GEN.get(),
                     ready_len: initial_ready_len,
                     ready_overflow_head: u32::MAX,
                     table_va: table,
                     epoch: initial_epoch,
                     ready0: initial_ready0,
-                    srv_ready_epoch,
+                    srv_ready_list_epoch,
+                    srv_ready_write_epoch,
                     srv_ready_tested_depth,
-                    srv_ready_mask,
-                    srv_ready_depth_mask,
+                    srv_ready_gfx_mask,
+                    srv_ready_gfx_depth_mask,
+                    srv_ready_cs_mask,
                 },
             );
             if bypass_on && !cache_bypassed && (has_deferred_cbv || (tbl_flags & TBL_FLAG_HAS_RING_CBV) != 0) {
@@ -7494,6 +7636,7 @@ impl State {
                     has_non_inline_view: (tbl_flags & TBL_FLAG_HAS_NON_INLINE) != 0,
                     strict_sg: table_shadows.is_strict(),
                     uses_list_views,
+                    has_rtas,
                 };
                 if !cur_low_free {
                     shared_frame_table_insert(
@@ -7558,6 +7701,7 @@ impl State {
                         shadow_gen: share_gens.1,
                         tex_epoch: share_gens.2,
                         tex_mask: share_tex_mask,
+                        has_rtas,
                         words: shared_words,
                     });
                     let cache_key = (host.heap.as_raw() as usize, (key.1, key.3));
@@ -8676,8 +8820,8 @@ impl FlatTables {
 const SRV_READABLE_SLOTS: usize = 1024;
 
 #[inline(always)]
-fn srv_readable_slot(words: [u32; 3]) -> usize {
-    let k = u64::from(words[1]) | (u64::from(words[2]) << 32);
+fn srv_readable_slot(words: [u32; 3], compute: bool) -> usize {
+    let k = (u64::from(words[1]) | (u64::from(words[2]) << 32)) ^ u64::from(compute);
     ((k ^ (k >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 10)) as usize
 }
 
@@ -8689,15 +8833,17 @@ fn srv_readable_hit_in(
     tested_depth: usize,
     epoch: u64,
     cur_fg: u64,
+    compute: bool,
 ) -> Option<bool> {
     let cache = srv_readable.as_ref()?;
-    let slot = srv_readable_slot(words);
+    let slot = srv_readable_slot(words, compute);
     let e = &cache[slot];
     if e.words == words
         && e.reset_gen == reset_gen
         && e.tested_depth == tested_depth
         && e.epoch == epoch
         && e.forget_gen == cur_fg
+        && e.compute == compute
     {
         Some(e.depth_hit)
     } else {
@@ -8705,6 +8851,7 @@ fn srv_readable_hit_in(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn note_srv_readable_in(
     srv_readable: &mut Option<Box<[SrvReadableEntry; SRV_READABLE_SLOTS]>>,
@@ -8713,10 +8860,11 @@ fn note_srv_readable_in(
     tested_depth: usize,
     epoch: u64,
     cur_fg: u64,
+    compute: bool,
     depth_hit: bool,
 ) {
     let cache = srv_readable.get_or_insert_with(|| Box::new([SrvReadableEntry::default(); SRV_READABLE_SLOTS]));
-    let slot = srv_readable_slot(words);
+    let slot = srv_readable_slot(words, compute);
     cache[slot] = SrvReadableEntry {
         words,
         reset_gen,
@@ -8724,6 +8872,7 @@ fn note_srv_readable_in(
         epoch,
         forget_gen: cur_fg,
         depth_hit,
+        compute,
     };
 }
 
@@ -8793,6 +8942,7 @@ fn sync_hit_readers(
     cached_at: impl Fn(u32) -> [u32; 3],
     reset_gen: u32,
     tested_depth: usize,
+    compute: bool,
     skip_srv_mask: u64,
     we: &mut u64,
 ) -> (bool, u64) {
@@ -8818,7 +8968,7 @@ fn sync_hit_readers(
                 unsafe { ((table + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() }
             };
             if w[0] == crate::descriptor::VIEW_TAG
-                && let Some(hit) = srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg)
+                && let Some(hit) = srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
             {
                 depth_hit_any |= hit;
                 if hit && aligned && k < 64 {
@@ -8838,7 +8988,7 @@ fn sync_hit_readers(
             }
             let w = cached_at(k);
             if w[0] == crate::descriptor::VIEW_TAG
-                && let Some(hit) = srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg)
+                && let Some(hit) = srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
             {
                 depth_hit_any |= hit;
                 continue;
@@ -8867,7 +9017,7 @@ fn sync_hit_readers(
                     };
                     if u.kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                         if let Some(hit) =
-                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg)
+                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
                         {
                             depth_hit_any |= hit;
                             if hit && aligned && k < 64 {
@@ -8884,7 +9034,7 @@ fn sync_hit_readers(
                             if hit && aligned && k < 64 {
                                 depth_hit_mask |= 1u64 << k;
                             }
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, hit);
+                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
                         } else if let Some(view) = crate::descriptor::view_words(w) {
                             readable(list, u.kind, &view);
                             *we = list.write_epoch();
@@ -8893,7 +9043,7 @@ fn sync_hit_readers(
                             if hit && aligned && k < 64 {
                                 depth_hit_mask |= 1u64 << k;
                             }
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, hit);
+                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
                         }
                         continue;
                     }
@@ -8932,7 +9082,7 @@ fn sync_hit_readers(
                 let w = cached_at(k);
                 if w[0] == crate::descriptor::VIEW_TAG
                     && let Some(hit) =
-                        srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg)
+                        srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
                 {
                     depth_hit_any |= hit;
                     continue;
@@ -8946,7 +9096,7 @@ fn sync_hit_readers(
                     let hit = TESTED_DEPTH.get().1;
                     depth_hit_any |= hit;
                     if kind == ResourceType::Srv {
-                        note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, hit);
+                        note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
                     }
                     continue;
                 }
@@ -8959,7 +9109,7 @@ fn sync_hit_readers(
                     let hit = TESTED_DEPTH.get().1;
                     depth_hit_any |= hit;
                     if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
-                        note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, hit);
+                        note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
                     }
                 }
             }
@@ -9001,17 +9151,26 @@ fn slice4_union_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLICE4_UNION").is_none_or(|v| v != "0"))
 }
 
-/// Env toggle (`VICTORY_W32_SRV_SKIP=0|1`, default `0` / opt-in `=1`) for cross-stage/cross-pipeline
-/// `FreshTable::srv_ready_mask` skip of redundant `sync_hit_readers` calls.
+/// Env toggle (`VICTORY_W33_STAGE_SRV_FAST=0|1`, default `1`) for stage-aware
+/// `FreshTable` SRV-ready fast path (always runs `sync_cached_table_cbvs` first,
+/// isolates graphics vs compute masks, excludes RTAS tables, and gates on exact
+/// `(list.epoch(), list.write_epoch(), tested_depth)`).
 #[inline]
-fn parse_w32_srv_skip(val: Option<&std::ffi::OsStr>) -> bool {
-    val.is_some_and(|v| v == "1")
+fn parse_w33_stage_srv_fast(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
 }
 
 #[inline]
-fn w32_srv_skip_on() -> bool {
+fn w33_stage_srv_fast_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_w32_srv_skip(std::env::var_os("VICTORY_W32_SRV_SKIP").as_deref()))
+    *ON.get_or_init(|| parse_w33_stage_srv_fast(std::env::var_os("VICTORY_W33_STAGE_SRV_FAST").as_deref()))
+}
+
+/// Legacy W32 env toggle (`VICTORY_W32_SRV_SKIP=0|1`, default `0` / opt-in `=1`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+fn parse_w32_srv_skip(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
 }
 
 /// Stage-union descriptor table specification accumulated across multiple
@@ -9165,6 +9324,9 @@ struct FreshTable {
     /// True if any slot used a per-list deferred scratch CBV (`list.defer_constants`);
     /// blocks content dedup across distinct title `table_va`s and excludes TLS caching.
     has_deferred_cbv: bool,
+    /// True if any slot holds a DXR RTAS SRV (`ViewDimension == 11`); disables
+    /// stage-aware SRV-ready fast skipping for this table.
+    has_rtas: bool,
     /// True if any slot used `ListViews::primary_in_place` (requires O(1) per-list pin).
     uses_primary_in_place: bool,
     /// First slot index (`0..64`) using `primary_in_place`, or `u8::MAX` if unset.
@@ -9193,47 +9355,94 @@ struct FreshTable {
     epoch: u64,
     /// First inline ready entry (valid when `ready_len > 0`).
     ready0: FreshReader,
-    /// Cross-stage/cross-pipeline SRV-only readiness at `(srv_ready_epoch, srv_ready_tested_depth)`:
-    /// bit `k` in `srv_ready_mask` means aligned SRV slot `k < 64` has already had `readable` run
-    /// at that exact `(write_epoch, tested_depth)`, with `srv_ready_depth_mask` recording depth hits.
-    srv_ready_epoch: u64,
+    /// Stage-aware SRV-only readiness at exact `(srv_ready_list_epoch,
+    /// srv_ready_write_epoch, srv_ready_tested_depth)` with SEPARATE graphics
+    /// (`srv_ready_gfx_mask` / `srv_ready_gfx_depth_mask`) and compute
+    /// (`srv_ready_cs_mask`) bitmasks so graphics readiness never skips compute
+    /// SRV transitions and list cuts / write_epoch bumps invalidate immediately.
+    srv_ready_list_epoch: u64,
+    srv_ready_write_epoch: u64,
     srv_ready_tested_depth: usize,
-    srv_ready_mask: u64,
-    srv_ready_depth_mask: u64,
+    srv_ready_gfx_mask: u64,
+    srv_ready_gfx_depth_mask: u64,
+    srv_ready_cs_mask: u64,
 }
 
 impl FreshTable {
     #[inline]
-    fn srv_ready_fast(&self, write_epoch: u64, tested_depth: usize, want_mask: u64) -> Option<bool> {
-        if self.srv_ready_epoch == write_epoch
-            && self.srv_ready_tested_depth == tested_depth
-            && (want_mask & !self.srv_ready_mask) == 0
+    fn srv_ready_fast(
+        &self,
+        list_epoch: u64,
+        write_epoch: u64,
+        tested_depth: usize,
+        compute: bool,
+        want_mask: u64,
+    ) -> Option<bool> {
+        if self.has_rtas
+            || self.srv_ready_list_epoch != list_epoch
+            || self.srv_ready_write_epoch != write_epoch
+            || self.srv_ready_tested_depth != tested_depth
         {
-            Some((want_mask & self.srv_ready_depth_mask) != 0)
+            return None;
+        }
+        let stage_mask = if compute {
+            self.srv_ready_cs_mask
+        } else {
+            self.srv_ready_gfx_mask
+        };
+        if (want_mask & !stage_mask) == 0 {
+            let depth_hit = !compute && (want_mask & self.srv_ready_gfx_depth_mask) != 0;
+            Some(depth_hit)
         } else {
             None
         }
     }
 
     #[inline]
-    fn srv_skip_mask(&self, write_epoch: u64, tested_depth: usize) -> u64 {
-        if self.srv_ready_epoch == write_epoch && self.srv_ready_tested_depth == tested_depth {
-            self.srv_ready_mask
+    fn srv_skip_mask(&self, list_epoch: u64, write_epoch: u64, tested_depth: usize, compute: bool) -> u64 {
+        if self.has_rtas
+            || self.srv_ready_list_epoch != list_epoch
+            || self.srv_ready_write_epoch != write_epoch
+            || self.srv_ready_tested_depth != tested_depth
+        {
+            return 0;
+        }
+        if compute {
+            self.srv_ready_cs_mask
         } else {
-            0
+            self.srv_ready_gfx_mask
         }
     }
 
     #[inline]
-    fn note_srv_ready(&mut self, write_epoch: u64, tested_depth: usize, synced_mask: u64, depth_mask: u64) {
-        if self.srv_ready_epoch == write_epoch && self.srv_ready_tested_depth == tested_depth {
-            self.srv_ready_mask |= synced_mask;
-            self.srv_ready_depth_mask |= depth_mask;
-        } else {
-            self.srv_ready_epoch = write_epoch;
+    fn note_srv_ready(
+        &mut self,
+        list_epoch: u64,
+        write_epoch: u64,
+        tested_depth: usize,
+        compute: bool,
+        synced_mask: u64,
+        depth_mask: u64,
+    ) {
+        if self.has_rtas {
+            return;
+        }
+        if self.srv_ready_list_epoch != list_epoch
+            || self.srv_ready_write_epoch != write_epoch
+            || self.srv_ready_tested_depth != tested_depth
+        {
+            self.srv_ready_list_epoch = list_epoch;
+            self.srv_ready_write_epoch = write_epoch;
             self.srv_ready_tested_depth = tested_depth;
-            self.srv_ready_mask = synced_mask;
-            self.srv_ready_depth_mask = depth_mask;
+            self.srv_ready_gfx_mask = 0;
+            self.srv_ready_gfx_depth_mask = 0;
+            self.srv_ready_cs_mask = 0;
+        }
+        if compute {
+            self.srv_ready_cs_mask |= synced_mask;
+        } else {
+            self.srv_ready_gfx_mask |= synced_mask;
+            self.srv_ready_gfx_depth_mask |= depth_mask;
         }
     }
     #[inline]
@@ -9361,6 +9570,8 @@ struct FrameTableEntry {
     /// True if any slot was populated via `ListViews::make_listed_into` (so cross-worker
     /// shared lookups invalidate when `list_views_any_clear_gen()` advances).
     uses_list_views: bool,
+    /// True if any slot holds a DXR RTAS SRV (`ViewDimension == 11`).
+    has_rtas: bool,
 }
 
 /// Validates a byte offset into a view descriptor heap for a static
@@ -10623,13 +10834,254 @@ fn shared_frame_table_remove(key: &FrameTableKey) {
     shard.entries.remove(key);
 }
 
+const SHARED_HIT_MIRROR_SLOTS: usize = 256;
+
+struct SharedHitMirrorSlot {
+    key: FrameTableKey,
+    entry: FrameTableEntry,
+    slab: std::sync::Arc<crate::descriptor::host::Zone2Slab>,
+    words: Vec<[u32; 3]>,
+    frame: u64,
+    host_id: u64,
+    heap_slab_gen: u64,
+    drain_epochs: (u64, u64),
+    lv_clear_gen: u64,
+}
+
+struct SharedHitMirror {
+    frame: u64,
+    host_id: u64,
+    heap_slab_gen: u64,
+    drain_epochs: (u64, u64),
+    slots: Box<[Option<SharedHitMirrorSlot>; SHARED_HIT_MIRROR_SLOTS]>,
+}
+
+impl SharedHitMirror {
+    fn new() -> Self {
+        Self {
+            frame: 0,
+            host_id: 0,
+            heap_slab_gen: 0,
+            drain_epochs: (0, 0),
+            slots: (0..SHARED_HIT_MIRROR_SLOTS)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .unwrap(),
+        }
+    }
+
+    #[inline]
+    fn slot_idx(key: &FrameTableKey) -> usize {
+        (key.words_hash as usize) & (SHARED_HIT_MIRROR_SLOTS - 1)
+    }
+
+    fn clear(&mut self) {
+        for s in self.slots.iter_mut() {
+            *s = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup(
+        &mut self,
+        key: &FrameTableKey,
+        cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+        cached_len: usize,
+        sparse_mask: u64,
+        cur_frame: u64,
+        host_id: u64,
+        heap_slab_gen: u64,
+        drain_epochs: (u64, u64),
+        cur_lv_any_clear: u64,
+        cur_fg: u64,
+        cur_sg: u64,
+        tex_epoch_now: impl FnOnce() -> u64,
+    ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+        if self.frame != cur_frame
+            || self.host_id != host_id
+            || self.heap_slab_gen != heap_slab_gen
+            || self.drain_epochs != drain_epochs
+        {
+            self.clear();
+            self.frame = cur_frame;
+            self.host_id = host_id;
+            self.heap_slab_gen = heap_slab_gen;
+            self.drain_epochs = drain_epochs;
+            return None;
+        }
+        let idx = Self::slot_idx(key);
+        let slot = self.slots[idx].as_ref()?;
+        if slot.key != *key {
+            return None;
+        }
+        if slot.frame != cur_frame
+            || slot.host_id != host_id
+            || slot.heap_slab_gen != heap_slab_gen
+            || slot.drain_epochs != drain_epochs
+            || slot.entry.checked_sg != cur_sg
+            || (slot.entry.has_non_inline_view && slot.entry.checked_fg != cur_fg)
+            || slot.slab.is_retired()
+            || slot.slab.slab_gen() != slot.entry.slab_gen
+            || slot.slab.host_id() != key.host_id
+            || (slot.entry.uses_list_views && slot.lv_clear_gen != cur_lv_any_clear)
+            || (slot.entry.tex_mask != 0 && slot.entry.tex_epoch != tex_epoch_now())
+        {
+            self.slots[idx] = None;
+            return None;
+        }
+        if !words_match_slice(&slot.words, cached_words, cached_len, sparse_mask) {
+            return None;
+        }
+        Some((slot.entry, slot.slab.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        &mut self,
+        key: FrameTableKey,
+        entry: FrameTableEntry,
+        slab: &std::sync::Arc<crate::descriptor::host::Zone2Slab>,
+        cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+        cached_len: usize,
+        sparse_mask: u64,
+        cur_frame: u64,
+        host_id: u64,
+        heap_slab_gen: u64,
+        drain_epochs: (u64, u64),
+        lv_clear_gen: u64,
+    ) {
+        if self.frame != cur_frame
+            || self.host_id != host_id
+            || self.heap_slab_gen != heap_slab_gen
+            || self.drain_epochs != drain_epochs
+        {
+            self.clear();
+            self.frame = cur_frame;
+            self.host_id = host_id;
+            self.heap_slab_gen = heap_slab_gen;
+            self.drain_epochs = drain_epochs;
+        }
+        let mut words = Vec::new();
+        let _ = push_active_words_into(&mut words, cached_words, cached_len, sparse_mask);
+        let idx = Self::slot_idx(&key);
+        self.slots[idx] = Some(SharedHitMirrorSlot {
+            key,
+            entry,
+            slab: slab.clone(),
+            words,
+            frame: cur_frame,
+            host_id,
+            heap_slab_gen,
+            drain_epochs,
+            lv_clear_gen,
+        });
+    }
+
+    fn remove(&mut self, key: &FrameTableKey) {
+        let idx = Self::slot_idx(key);
+        if self.slots[idx].as_ref().is_some_and(|s| s.key == *key) {
+            self.slots[idx] = None;
+        }
+    }
+}
+
 thread_local! {
     static FRAME_TABLE_CACHE: std::cell::RefCell<FrameTableCache> =
         std::cell::RefCell::new(FrameTableCache::new());
+    static SHARED_FT_TLS_MIRROR: std::cell::RefCell<SharedHitMirror> =
+        std::cell::RefCell::new(SharedHitMirror::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn shared_hit_mirror_lookup(
+    key: &FrameTableKey,
+    cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+    cached_len: usize,
+    sparse_mask: u64,
+    cur_frame: u64,
+    host_id: u64,
+    heap_slab_gen: u64,
+    drain_epochs: (u64, u64),
+    cur_lv_any_clear: u64,
+    cur_fg: u64,
+    cur_sg: u64,
+    tex_epoch_now: impl FnOnce() -> u64,
+) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+    SHARED_FT_TLS_MIRROR.with(|cell| {
+        cell.borrow_mut().lookup(
+            key,
+            cached_words,
+            cached_len,
+            sparse_mask,
+            cur_frame,
+            host_id,
+            heap_slab_gen,
+            drain_epochs,
+            cur_lv_any_clear,
+            cur_fg,
+            cur_sg,
+            tex_epoch_now,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn shared_hit_mirror_store(
+    key: FrameTableKey,
+    entry: FrameTableEntry,
+    slab: &std::sync::Arc<crate::descriptor::host::Zone2Slab>,
+    cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+    cached_len: usize,
+    sparse_mask: u64,
+    cur_frame: u64,
+    host_id: u64,
+    heap_slab_gen: u64,
+    drain_epochs: (u64, u64),
+    lv_clear_gen: u64,
+) {
+    SHARED_FT_TLS_MIRROR.with(|cell| {
+        cell.borrow_mut().store(
+            key,
+            entry,
+            slab,
+            cached_words,
+            cached_len,
+            sparse_mask,
+            cur_frame,
+            host_id,
+            heap_slab_gen,
+            drain_epochs,
+            lv_clear_gen,
+        );
+    });
+}
+
+#[inline]
+fn shared_hit_mirror_remove(key: &FrameTableKey) {
+    SHARED_FT_TLS_MIRROR.with(|cell| {
+        if let Ok(mut m) = cell.try_borrow_mut() {
+            m.remove(key);
+        }
+    });
+}
+
+#[inline]
+fn clear_shared_hit_mirror() {
+    SHARED_FT_TLS_MIRROR.with(|cell| {
+        if let Ok(mut m) = cell.try_borrow_mut() {
+            m.clear();
+        }
+    });
 }
 
 /// Flushes this worker thread's TLS [`FrameTableCache`] unconditionally.
 pub(crate) fn flush_frame_table_cache_tls() {
+    clear_shared_hit_mirror();
     let fence = crate::host::submissions().0;
     let retired = FRAME_TABLE_CACHE.with(|cell| {
         if let Ok(mut cache) = cell.try_borrow_mut() {
@@ -10650,6 +11102,7 @@ pub(crate) fn flush_frame_table_cache_tls() {
 /// otherwise retires ONLY slabs whose age exceeded the active frame window,
 /// keeping warm slabs alive across non-conflicting steals.
 pub(crate) fn flush_frame_table_cache_tls_if_needed(force: bool) {
+    clear_shared_hit_mirror();
     if force {
         flush_frame_table_cache_tls();
         return;
@@ -10865,6 +11318,7 @@ struct SharedTable {
     shadow_gen: u64,
     tex_epoch: u64,
     tex_mask: u64,
+    has_rtas: bool,
     words: Box<[[u32; 3]]>,
 }
 
@@ -11940,6 +12394,7 @@ mod tests {
                             has_non_inline_view: false,
                             strict_sg: false,
                             uses_list_views: false,
+            has_rtas: false,
                         },
                         &cw,
                         6,
@@ -12055,6 +12510,7 @@ mod tests {
                                         has_non_inline_view: false,
                                         strict_sg: false,
                                         uses_list_views: false,
+            has_rtas: false,
                                     },
                                     &cw,
                                     4,
@@ -12158,6 +12614,7 @@ mod tests {
                 has_non_inline_view: false,
                 strict_sg: false,
                 uses_list_views: false,
+            has_rtas: false,
             },
             &cw_cbv,
             2,
@@ -12185,6 +12642,7 @@ mod tests {
                 has_non_inline_view: false,
                 strict_sg: false,
                 uses_list_views: true,
+                has_rtas: false,
             },
             &cw_tex,
             2,
@@ -12248,6 +12706,7 @@ mod tests {
                 has_non_inline_view: false,
                 strict_sg: false,
                 uses_list_views: true,
+                has_rtas: false,
             },
             &cw_dead,
             2,
@@ -12290,6 +12749,7 @@ mod tests {
                 has_non_inline_view: false,
                 strict_sg: false,
                 uses_list_views: true,
+                has_rtas: false,
             },
             &cw_tex,
             2,
@@ -12349,6 +12809,7 @@ mod tests {
                     has_non_inline_view: false,
                     strict_sg: false,
                     uses_list_views: false,
+            has_rtas: false,
                 },
                 &cw_cbv,
                 2,
@@ -12519,6 +12980,7 @@ mod tests {
                     has_non_inline_view: false,
                     strict_sg: false,
                     uses_list_views: false,
+            has_rtas: false,
                 },
                 &cw,
                 2,
@@ -12589,6 +13051,7 @@ mod tests {
                 has_non_inline_view: false,
                 strict_sg: false,
                 uses_list_views: false,
+            has_rtas: false,
             },
             &cw_hot,
             1,
@@ -12620,6 +13083,7 @@ mod tests {
                 has_non_inline_view: false,
                 strict_sg: false,
                 uses_list_views: false,
+            has_rtas: false,
             },
             &cw_cold,
             1,
@@ -12685,6 +13149,7 @@ mod tests {
                     has_non_inline_view: false,
                     strict_sg: false,
                     uses_list_views: false,
+            has_rtas: false,
                 },
                 &cw,
                 1,
@@ -12756,6 +13221,7 @@ mod tests {
             has_non_inline_view: false,
             strict_sg: false,
             uses_list_views: uses_lv,
+            has_rtas: false,
         };
 
         assert!(shard.insert(key_direct, mk_entry(800_000, false), &slab, &cw_direct, 1, 0, &[], 10, host_id, 1, (0, 0), 10));
@@ -12892,6 +13358,7 @@ mod tests {
                 has_non_inline_view: false,
                 strict_sg: false,
                 uses_list_views: false,
+            has_rtas: false,
             };
             assert!(shard.insert(key, entry, &slab, &cw, 8, 0, &weak_buf, frame, host_id, 1, (0, 0), 1));
             last_key = key;
@@ -12950,6 +13417,7 @@ mod tests {
                     has_non_inline_view: false,
                     strict_sg: false,
                     uses_list_views: false,
+            has_rtas: false,
                 },
                 &cw,
                 64,
@@ -13227,10 +13695,11 @@ mod tests {
             words_off: 0,
             words_len: 4,
             has_deferred_cbv: false,
-            uses_primary_in_place: false,
-            primary_cbv_slot: u8::MAX,
+            has_rtas: false,
+            uses_primary_in_place: true,
+            primary_cbv_slot: 0,
             in_place_cbv_mask: 0,
-            shadow_cbv_mask: 0,
+            shadow_cbv_mask: 1u64 << 0,
             tex_mask: 0,
             cbv_epoch: 1,
             shadow_cbv_wgen: 1,
@@ -13239,28 +13708,62 @@ mod tests {
             table_va: 0x1000,
             epoch: 0,
             ready0: FreshReader::default(),
-            srv_ready_epoch: 0,
+            srv_ready_list_epoch: 0,
+            srv_ready_write_epoch: 0,
             srv_ready_tested_depth: 0,
-            srv_ready_mask: 0,
-            srv_ready_depth_mask: 0,
+            srv_ready_gfx_mask: 0,
+            srv_ready_gfx_depth_mask: 0,
+            srv_ready_cs_mask: 0,
         };
-        // Stage 0 readies slots {1, 3} at write_epoch=5, tested_depth=0x9000, with slot 3 hitting depth.
-        ft.note_srv_ready(5, 0x9000, (1 << 1) | (1 << 3), 1 << 3);
-        // Any pipeline reading subset {1} skips sync and reports depth_hit=false.
-        assert_eq!(ft.srv_ready_fast(5, 0x9000, 1 << 1), Some(false));
-        // Any pipeline reading {1, 3} skips sync and propagates depth_hit=true.
-        assert_eq!(ft.srv_ready_fast(5, 0x9000, (1 << 1) | (1 << 3)), Some(true));
-        // Stage 1 reading {1, 4} misses full skip, but gets skip_mask={1, 3} and merges {4}.
-        assert_eq!(ft.srv_ready_fast(5, 0x9000, (1 << 1) | (1 << 4)), None);
-        assert_eq!(ft.srv_skip_mask(5, 0x9000), (1 << 1) | (1 << 3));
-        ft.note_srv_ready(5, 0x9000, 1 << 4, 0);
-        assert_eq!(ft.srv_ready_fast(5, 0x9000, (1 << 1) | (1 << 4)), Some(false));
-        // Epoch or tested_depth change invalidates immediately.
-        assert_eq!(ft.srv_ready_fast(6, 0x9000, 1 << 1), None);
-        assert_eq!(ft.srv_ready_fast(5, 0xA000, 1 << 1), None);
-        assert_eq!(ft.srv_skip_mask(6, 0x9000), 0);
+        // (a) CBV sync guard: list cut (`cbv_epoch != cur_list_epoch`) or `GPU_WRITE_GEN`
+        // change always triggers CBV sync BEFORE any SRV fast-path check; even with SRV
+        // slots ready, a list cut invalidates SRV readiness too.
+        ft.note_srv_ready(10, 5, 0x9000, false, (1 << 1) | (1 << 3), 1 << 3);
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, false, 1 << 1), Some(false));
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, false, (1 << 1) | (1 << 3)), Some(true));
+        // CBV sync still needed when `cbv_epoch != 10` or `shadow_cbv_wgen != cur_wgen`.
+        assert_ne!(ft.cbv_epoch, 10);
+        assert!(ft.uses_primary_in_place && ft.shadow_cbv_mask != 0);
 
-        // `VICTORY_W32_SRV_SKIP` defaults OFF and enables only on explicit `"1"`.
+        // (b) Stage isolation: graphics-stage readiness (`compute = false`) MUST NOT skip
+        // compute-stage (`compute = true`) SRV transition!
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, true, 1 << 1), None);
+        assert_eq!(ft.srv_skip_mask(10, 5, 0x9000, true), 0);
+        // Compute stage records its own readiness independently without clobbering graphics.
+        ft.note_srv_ready(10, 5, 0x9000, true, 1 << 1, 0);
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, true, 1 << 1), Some(false));
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, true, (1 << 1) | (1 << 3)), None);
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, false, (1 << 1) | (1 << 3)), Some(true));
+
+        // Graphics Stage 1 reading {1, 4} misses full skip, gets gfx skip_mask={1, 3}, merges {4}.
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, false, (1 << 1) | (1 << 4)), None);
+        assert_eq!(ft.srv_skip_mask(10, 5, 0x9000, false), (1 << 1) | (1 << 3));
+        ft.note_srv_ready(10, 5, 0x9000, false, 1 << 4, 0);
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, false, (1 << 1) | (1 << 4)), Some(false));
+        // Compute stage still only has {1} (does NOT see graphics {4}).
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, true, 1 << 4), None);
+
+        // (c) List cut (`list_epoch`), `write_epoch`, or `tested_depth` invalidates immediately.
+        assert_eq!(ft.srv_ready_fast(11, 5, 0x9000, false, 1 << 1), None);
+        assert_eq!(ft.srv_ready_fast(11, 5, 0x9000, true, 1 << 1), None);
+        assert_eq!(ft.srv_ready_fast(10, 6, 0x9000, false, 1 << 1), None);
+        assert_eq!(ft.srv_ready_fast(10, 5, 0xA000, false, 1 << 1), None);
+        assert_eq!(ft.srv_skip_mask(11, 5, 0x9000, false), 0);
+        assert_eq!(ft.srv_skip_mask(10, 6, 0x9000, true), 0);
+
+        // (d) RTAS tables (`has_rtas == true`) NEVER fast-skip or record SRV readiness.
+        ft.has_rtas = true;
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, false, 1 << 1), None);
+        assert_eq!(ft.srv_ready_fast(10, 5, 0x9000, true, 1 << 1), None);
+        assert_eq!(ft.srv_skip_mask(10, 5, 0x9000, false), 0);
+        ft.note_srv_ready(12, 7, 0, true, 1 << 2, 0);
+        assert_eq!(ft.srv_ready_fast(12, 7, 0, true, 1 << 2), None);
+
+        // `VICTORY_W33_STAGE_SRV_FAST` defaults ON (`1`) with explicit `"0"` rollback.
+        assert!(super::parse_w33_stage_srv_fast(None));
+        assert!(super::parse_w33_stage_srv_fast(Some(std::ffi::OsStr::new("1"))));
+        assert!(!super::parse_w33_stage_srv_fast(Some(std::ffi::OsStr::new("0"))));
+        // Legacy `VICTORY_W32_SRV_SKIP` remains default OFF (`0`).
         assert!(!super::parse_w32_srv_skip(None));
         assert!(super::parse_w32_srv_skip(Some(std::ffi::OsStr::new("1"))));
         assert!(!super::parse_w32_srv_skip(Some(std::ffi::OsStr::new("0"))));
@@ -13274,12 +13777,19 @@ mod tests {
         let mut cache = None;
         let w1 = [crate::descriptor::VIEW_TAG, 0x1000, 1];
         let w2 = [crate::descriptor::VIEW_TAG, 0x2000, 2];
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3), None);
-        note_srv_readable_in(&mut cache, w1, 1, 0x5000, 7, 3, true);
-        note_srv_readable_in(&mut cache, w2, 1, 0x5000, 7, 3, false);
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3), Some(true));
-        assert_eq!(srv_readable_hit_in(&cache, w2, 1, 0x5000, 7, 3), Some(false));
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 8, 3), None);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, false), None);
+        note_srv_readable_in(&mut cache, w1, 1, 0x5000, 7, 3, false, true);
+        note_srv_readable_in(&mut cache, w2, 1, 0x5000, 7, 3, false, false);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, false), Some(true));
+        assert_eq!(srv_readable_hit_in(&cache, w2, 1, 0x5000, 7, 3, false), Some(false));
+        // Stage isolation: graphics entry MUST NOT hit compute stage!
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, true), None);
+        note_srv_readable_in(&mut cache, w1, 1, 0, 7, 3, true, false);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0, 7, 3, true), Some(false));
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, false), Some(true));
+        // Epoch bump invalidates both stages immediately.
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 8, 3, false), None);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0, 8, 3, true), None);
 
         // Progressive cooldown: 32 -> 128 -> 256 on consecutive ring-CBV miss streaks.
         let mut tracker = TableCacheabilityTracker::new();
@@ -13336,6 +13846,7 @@ mod tests {
             has_non_inline_view: false,
             strict_sg: false,
             uses_list_views: false,
+            has_rtas: false,
         };
         assert!(shard.insert(key, entry, &slab, &words, 1, 0, &[], 10, 9, 1, (0, 0), 0));
 
@@ -13354,6 +13865,26 @@ mod tests {
             shard.lookup_read_only(&key, &words, 1, 0, 11, 9, 1, (0, 0), 0, 5, 7, false, || 0),
             SharedReadOutcome::NeedWrite
         ));
+
+        // Verify per-worker TLS `SharedHitMirror` serves repeat same-frame hits lock-free
+        // and invalidates immediately on shadow_gen, frame advance, slab retirement, or clear().
+        let mut mirror = super::SharedHitMirror::new();
+        assert!(mirror.lookup(&key, &words, 1, 0, 10, 9, 1, (0, 0), 0, 5, 7, || 0).is_none());
+        mirror.store(key, entry, &slab, &words, 1, 0, 10, 9, 1, (0, 0), 0);
+        assert!(
+            mirror
+                .lookup(&key, &words, 1, 0, 10, 9, 1, (0, 0), 0, 5, 7, || 0)
+                .is_some_and(|(e, _)| e.first == 1000)
+        );
+        // shadow_gen mismatch invalidates slot.
+        assert!(mirror.lookup(&key, &words, 1, 0, 10, 9, 1, (0, 0), 0, 5, 8, || 0).is_none());
+        // Re-store then advance frame -> clears mirror.
+        mirror.store(key, entry, &slab, &words, 1, 0, 10, 9, 1, (0, 0), 0);
+        assert!(mirror.lookup(&key, &words, 1, 0, 11, 9, 1, (0, 0), 0, 5, 7, || 0).is_none());
+        // Re-store then retire slab -> invalidates immediately.
+        mirror.store(key, entry, &slab, &words, 1, 0, 11, 9, 1, (0, 0), 0);
+        slab.mark_retired(1);
+        assert!(mirror.lookup(&key, &words, 1, 0, 11, 9, 1, (0, 0), 0, 5, 7, || 0).is_none());
         assert!(matches!(
             shard.lookup_read_only(&key, &words, 1, 0, 10, 9, 1, (0, 0), 0, 5, 8, false, || 0),
             SharedReadOutcome::NeedWrite

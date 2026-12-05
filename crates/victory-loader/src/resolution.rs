@@ -452,7 +452,22 @@ pub fn csm_cascades_code(cascades: u8) -> Vec<u8> {
     c
 }
 
-/// 4-tier RT Quality Preset Table in `game_scarlett_master.exe` 1.0.2.1 (`.data`, 4 x `0x100` B).
+/// 4-tier RT Quality Preset Table in `game_scarlett_master.exe` 1.0.2.1 (`.data`, 4 x `0x100` B,
+/// file offset `0x06b4c360`; sole direct `.text` reference is `+0x05451e25` inside [`RT_PRESET_GETTER`],
+/// which has 9 `call` xrefs: `0x22c90a`, `0xa52dc5`, `0xcd3b69`, `0x1ee7ff9`, `0x1eeaa4a`,
+/// `0x358f06e`, `0x3594df4`, `0x359901d`, `0x35990f0`).
+///
+/// Measured table fields confirming Tier 0 (`0x06b4d760`) is strictly the lowest-cost native preset:
+/// - `+0x00` (`u32`, `0x1ee7ff9`): RTGI tile divisor — Tier 0/1/2 = `32` (`0x20`), Tier 3 = `8` (`0x08`)
+/// - `+0x04` (`u32`, `0x1ee7ff9`): RTGI spp — Tier 0 = `2`, Tier 1/2 = `4`, Tier 3 = `1` (at 16x tile density)
+/// - `+0x10` (`u8`, `0x1ee80c4`): RTGI extra flag — Tier 0 = `0` (`0x00000100`), Tier 1/2/3 = `1` (`0x00000101`)
+/// - `+0x20/+0x24/+0x28` (`u32`, `0x1eeaa4a`): SR downscale shifts — Tier 0/1/2 = `1, 1, 1` (half-res), Tier 3 = `0, 0, 0`
+/// - `+0x40` (`u32`): SR ray budget — Tier 0 = `12` (`0x0c`), Tier 1/2 = `24` (`0x18`), Tier 3 = `32` (`0x20`)
+/// - `+0x50..+0x5c` (`f32[4]`): roughness cutoffs — Tier 0 = `[0.2, 0.3, 0.2, 0.2]`, Tier 1/2/3 = `[0.3, 0.4, 0.3, 0.3]`
+/// - `+0xbc..+0xec` (`u8`/`u32`/`f32`, `0x358f06e`/`0x3594df4`/`0xa52dc5`/`0x359901d`/`0x22c90a`/`0x35990f0`):
+///   secondary reflection/glass/extra RT pass flags — Tier 0 = all `0` (OFF); Tier 1 = `+0xbc..+0xc1` on, `+0xc2 = 0`;
+///   Tier 2/3 = `+0xbc..+0xc2` all on (with `50.0` ranges at `+0xdc..+0xe4`)
+/// - `+0xf0`/`+0xf8` (`u32`, `0xcd3b69`): indirect probe grid / cascades — Tier 0 = `16` / `3`, Tier 1/2 = `16` / `5`, Tier 3 = `32` / `5`.
 pub const RT_PRESET_TABLE: usize = 0x06b4d760;
 
 /// Clamped RT quality preset getter (`+0x05451e10`, `game_scarlett_master.exe` 1.0.2.1):

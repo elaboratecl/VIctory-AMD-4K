@@ -228,6 +228,40 @@ pub fn with_rt_max_dist<R>(cap: Option<f32>, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Pure parser for `VICTORY_RT_SKIP_FAR` (`0|1`, default `false`).
+/// Enabled on `"1"`, `"true"`, `"yes"`, `"on"` (case-insensitive, trimmed).
+pub fn parse_rt_skip_far(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RT_SKIP_FAR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether opt-in `VICTORY_RT_SKIP_FAR=1` skips secondary cascaded Far-TLAS `TraceRayInline`
+/// regions in multi-region shaders (default `false`).
+pub fn rt_skip_far() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_RT_SKIP_FAR.get() {
+        return ov;
+    }
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| parse_rt_skip_far(std::env::var("VICTORY_RT_SKIP_FAR").ok().as_deref()))
+}
+
+/// Runs `f` on this thread with `VICTORY_RT_SKIP_FAR` explicitly overridden.
+#[cfg(test)]
+pub fn with_rt_skip_far<R>(skip: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_RT_SKIP_FAR.replace(Some(skip));
+    let out = f();
+    TEST_RT_SKIP_FAR.set(prev);
+    out
+}
+
 /// Returns `true` if `VICTORY_RT_LIFT=0` or `VICTORY_RT_LIFT_SKIP` suppresses HWRT lifting for
 /// this RT shader (falling back cleanly to the SW BVH path).
 pub fn should_skip_lift(native: &NativeProgram) -> bool {
@@ -274,6 +308,30 @@ impl TlasSource {
 
     pub fn is_dynamic(self) -> bool {
         matches!(self, TlasSource::DynamicHeap { .. })
+    }
+
+    /// Whether two TLAS sources refer to the same descriptor slot/resource
+    /// (treating duplicate static table loads of the same `(slot, dword)` as identical).
+    pub fn same_resource(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                TlasSource::StaticTable {
+                    slot: s1,
+                    dword: d1,
+                    ..
+                },
+                TlasSource::StaticTable {
+                    slot: s2,
+                    dword: d2,
+                    ..
+                },
+            ) => s1 == s2 && d1 == d2,
+            (
+                TlasSource::DynamicHeap { load_site: a },
+                TlasSource::DynamicHeap { load_site: b },
+            ) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -426,10 +484,14 @@ pub struct TraceRegion {
     /// Whether `Proceed()` loop should commit non-opaque triangle hits (`CandidateType == 0`).
     pub commit_non_opaque: bool,
     /// Proven visibility/shadow-only region: consumes ONLY binary hit/miss (`CommittedStatus`)
-    /// with zero closest-hit attributes (`t_hit`, barycentrics, front-face, instance/geometry/
-    /// primitive IDs, transforms, or `t252` vertex fetches), enabling RDNA2
-    /// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x04`).
+    /// or pure boolean comparison on `CommittedRayT` (no world-pos reconstruction, float
+    /// arithmetic, barycentrics, front-face, instance/geometry/primitive IDs, transforms, or
+    /// `t252` vertex fetches), enabling RDNA2 `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x04`).
     pub visibility_only: bool,
+    /// Secondary cascaded Far-TLAS region in a multi-region shader (strictly dominated by an
+    /// earlier region tracing a distinct TLAS, e.g. `_WithFar` Near -> Far cascade).
+    /// Skipped immediately as `COMMITTED_NOTHING` only when `VICTORY_RT_SKIP_FAR=1` is set.
+    pub is_secondary_far_cascade: bool,
 }
 
 /// Complete lifting plan produced by [`analyze`] for one compute program.
@@ -477,11 +539,16 @@ struct Analyzer<'a> {
     candidate_tlas: HashMap<Site, TlasSource>,
     /// Forward SSA taint from candidate TLAS descriptor loads -> originating `load_site`.
     tlas_taint: HashMap<Value, Site>,
-    /// Blocks whose non-PHI instructions read each SSA value.
+    /// Blocks whose non-PHI instructions read each SSA value (including lane-guard old values).
     inst_read_blocks: HashMap<Value, Vec<usize>>,
+    /// Non-PHI instruction sites reading each SSA value as a true source operand
+    /// (via `ir::operand_reads`, excluding lane-guard destination overwrites).
+    op_inst_uses: HashMap<Value, Vec<Site>>,
     /// `(pred_block, phi_block)` edges where a PHI in `phi_block` reads each SSA value.
     phi_read_edges: HashMap<Value, Vec<(usize, usize)>>,
-    /// Blocks whose `_f32`/`_f16` instructions read each SSA value.
+    /// `(phi_block, phi_idx)` sites reading each SSA value.
+    phi_uses: HashMap<Value, Vec<(usize, usize)>>,
+    /// Blocks whose `_f32`/`_f16` instructions read each SSA value as a true source operand.
     float_read_blocks: HashMap<Value, Vec<usize>>,
     /// Blocks where a `v_cmp_*_u32` compares each SSA value against `0xFE` (front-face).
     front_face_cmp_blocks: HashMap<Value, Vec<usize>>,
@@ -502,7 +569,9 @@ impl<'a> Analyzer<'a> {
             res.scalar.iter().copied().collect();
         let mut defs = HashMap::new();
         let mut inst_read_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut op_inst_uses: HashMap<Value, Vec<Site>> = HashMap::new();
         let mut phi_read_edges: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
         let mut float_read_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
         let mut front_face_cmp_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
         let mut vbuf_magic_blocks: HashSet<usize> = HashSet::new();
@@ -515,6 +584,7 @@ impl<'a> Analyzer<'a> {
                 defs.insert(phi.value, Def::Phi(b, i));
                 for (&pred, &arg) in blk.preds.iter().zip(&phi.args) {
                     phi_read_edges.entry(arg).or_default().push((pred, b));
+                    phi_uses.entry(arg).or_default().push((b, i));
                 }
             }
             for (i, inst) in blk.insts.iter().enumerate() {
@@ -528,21 +598,28 @@ impl<'a> Analyzer<'a> {
                         &inst.fields,
                         Fields::Valu(vf) if vf.src.iter().any(|op| inline_or_literal_u32(op) == Some(0xFE))
                     );
-                for &(_, v) in &inst.reads {
+                let op_regs = ir::operand_reads(p, inst);
+                for &(r, v) in &inst.reads {
                     let rb = inst_read_blocks.entry(v).or_default();
                     if rb.last() != Some(&b) {
                         rb.push(b);
                     }
-                    if is_float {
-                        let fb = float_read_blocks.entry(v).or_default();
-                        if fb.last() != Some(&b) {
-                            fb.push(b);
+                    if op_regs.contains(&r) {
+                        let ou = op_inst_uses.entry(v).or_default();
+                        if ou.last() != Some(&(b, i)) {
+                            ou.push((b, i));
                         }
-                    }
-                    if is_ff_cmp {
-                        let cb = front_face_cmp_blocks.entry(v).or_default();
-                        if cb.last() != Some(&b) {
-                            cb.push(b);
+                        if is_float {
+                            let fb = float_read_blocks.entry(v).or_default();
+                            if fb.last() != Some(&b) {
+                                fb.push(b);
+                            }
+                        }
+                        if is_ff_cmp {
+                            let cb = front_face_cmp_blocks.entry(v).or_default();
+                            if cb.last() != Some(&b) {
+                                cb.push(b);
+                            }
                         }
                     }
                 }
@@ -723,7 +800,9 @@ impl<'a> Analyzer<'a> {
             candidate_tlas,
             tlas_taint,
             inst_read_blocks,
+            op_inst_uses,
             phi_read_edges,
+            phi_uses,
             float_read_blocks,
             front_face_cmp_blocks,
             vbuf_magic_blocks,
@@ -1114,11 +1193,11 @@ impl<'a> Analyzer<'a> {
         // while eliminating 256-iteration shader-side `Proceed()` candidate loops (which caused
         // 2.0s TDRs on `6d7fe7745ab9c6d8`'s 6 non-opaque regions on RX 6800).
         let _ = has_alpha_test_load;
-        let mut dyn_flags = ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES;
+        let mut const_flags = ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES;
         if sets_state_zero_on_hit {
-            dyn_flags |= ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+            const_flags |= ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
         }
-        (0, dyn_flags, instance_mask, false)
+        (const_flags, const_flags, instance_mask, false)
     }
 
     /// Extracts world-space ray inputs from the outer `image_bvh*` instruction of a region.
@@ -1351,9 +1430,21 @@ impl<'a> Analyzer<'a> {
         }
 
         // Classify each live-out value.
+        let loop_already_afh = (ray.dynamic_ray_flags
+            & crate::emit::shader::ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH)
+            != 0;
         for &v in &used_outside {
             if let Some(pre) = self.is_loop_passthrough(v, loop_blocks) {
                 passthroughs.insert(v, pre);
+                continue;
+            }
+            // Any live-out that only feeds dead PHIs (zero transitive instruction reads outside
+            // `loop_blocks`) can be bound to constant 0 with zero `Committed*` getter pressure.
+            if self.is_dead_outside(v, loop_blocks) {
+                live_outs.insert(v, CommittedField::ConstZero);
+                if is_scc_val.contains(&v) {
+                    scc_live_outs.insert(v);
+                }
                 continue;
             }
             let is_front_face = self
@@ -1361,7 +1452,11 @@ impl<'a> Analyzer<'a> {
                 .get(&v)
                 .is_some_and(|bs| bs.iter().any(|b| !loop_blocks.contains(b)));
             let field = if extent_vals.contains(&v) {
-                CommittedField::RayT
+                if loop_already_afh && !self.has_true_operand_read_outside(v, loop_blocks) {
+                    CommittedField::ConstZero
+                } else {
+                    CommittedField::RayT
+                }
             } else if bary_u_vals.contains(&v) {
                 CommittedField::Barycentric(0)
             } else if bary_v_vals.contains(&v) {
@@ -1392,7 +1487,12 @@ impl<'a> Analyzer<'a> {
                     .any(|(&pred, &arg)| !loop_blocks.contains(&pred) && arg == ray.t_max);
                 if has_tmax_outside {
                     for (&pred, &arg) in self.p.blocks[exit_block].preds.iter().zip(&phi.args) {
-                        if loop_blocks.contains(&pred) && used_outside.contains(&arg) {
+                        if loop_blocks.contains(&pred)
+                            && used_outside.contains(&arg)
+                            && !self.is_dead_outside(arg, loop_blocks)
+                            && !(loop_already_afh
+                                && !self.has_true_operand_read_outside(arg, loop_blocks))
+                        {
                             passthroughs.remove(&arg);
                             live_outs.insert(arg, CommittedField::RayT);
                         }
@@ -1481,6 +1581,135 @@ impl<'a> Analyzer<'a> {
         self.float_read_blocks
             .get(&v)
             .is_some_and(|bs| bs.iter().any(|b| !loop_blocks.contains(b)))
+    }
+
+    /// Returns `true` iff `v` has ZERO transitive instruction reads (even lane-guard reads)
+    /// outside `loop_blocks` (i.e. only feeds dead PHIs).
+    fn is_dead_outside(&self, start: Value, loop_blocks: &HashSet<usize>) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(bs) = self.inst_read_blocks.get(&v) {
+                if bs.iter().any(|b| !loop_blocks.contains(b)) {
+                    return false;
+                }
+            }
+            if let Some(pus) = self.phi_uses.get(&v) {
+                for &(pb, pi) in pus {
+                    if !loop_blocks.contains(&pb) {
+                        work.push(self.p.blocks[pb].phis[pi].value);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff `v` reaches at least one true source-operand read (`ir::operand_reads`)
+    /// outside `loop_blocks` through PHIs and pure register moves.
+    fn has_true_operand_read_outside(&self, start: Value, loop_blocks: &HashSet<usize>) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(ius) = self.op_inst_uses.get(&v) {
+                if ius.iter().any(|&(b, _)| !loop_blocks.contains(&b)) {
+                    return true;
+                }
+            }
+            if let Some(pus) = self.phi_uses.get(&v) {
+                for &(pb, pi) in pus {
+                    if !loop_blocks.contains(&pb) {
+                        work.push(self.p.blocks[pb].phis[pi].value);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff every transitive true source-operand read of `start` outside
+    /// `loop_blocks` (through PHIs and pure register moves `v_mov_b32`/`s_mov_b32`/
+    /// `v_readfirstlane_b32`) is strictly a comparison instruction (`v_cmp_*`, `s_cmp_*`,
+    /// `v_cmpx_*`) — proving `RayT` is used ONLY as a boolean hit/visibility predicate
+    /// (never for float arithmetic, world-position reconstruction, or memory/buffer stores).
+    fn ray_t_is_boolean_cmp_only(&self, start: Value, loop_blocks: &HashSet<usize>) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(pus) = self.phi_uses.get(&v) {
+                for &(pb, pi) in pus {
+                    if !loop_blocks.contains(&pb) {
+                        work.push(self.p.blocks[pb].phis[pi].value);
+                    }
+                }
+            }
+            if let Some(ius) = self.op_inst_uses.get(&v) {
+                for &(ib, ii) in ius {
+                    if loop_blocks.contains(&ib) {
+                        continue;
+                    }
+                    let inst = &self.p.blocks[ib].insts[ii];
+                    let nm = inst.name();
+                    if matches!(nm, "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32") {
+                        for &(wr, wv) in &inst.writes {
+                            if !matches!(wr, Reg::Scc | Reg::S(106..=127)) {
+                                work.push(wv);
+                            }
+                        }
+                        continue;
+                    }
+                    if !(nm.starts_with("v_cmp") || nm.starts_with("s_cmp")) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff `plan.regions[region_idx]` consumes ONLY binary hit/miss visibility
+    /// (`CommittedField::Status` / `CommittedField::ConstZero`) OR `CommittedField::RayT` values
+    /// proven by [`Self::ray_t_is_boolean_cmp_only`] to feed only boolean comparisons (zero
+    /// closest-hit attributes, zero `t252` vertex fetches, zero float arithmetic/world-pos uses).
+    fn is_boolean_ray_t_visibility_region(&self, plan: &LiftPlan, region_idx: usize) -> bool {
+        let region = &plan.regions[region_idx];
+        if region.needs_geom_table {
+            return false;
+        }
+        let is_vis_field = |f: CommittedField| {
+            matches!(f, CommittedField::Status | CommittedField::ConstZero)
+        };
+        for rw in plan.post_hit_rewrites.values() {
+            let touches = rw.region_idx == region_idx
+                || rw
+                    .pred_regions
+                    .iter()
+                    .any(|&(_, r)| r == Some(region_idx));
+            if touches && !rw.fields.iter().copied().all(is_vis_field) {
+                return false;
+            }
+        }
+        for (&v, &f) in &region.live_outs {
+            match f {
+                CommittedField::Status | CommittedField::ConstZero => {}
+                CommittedField::RayT => {
+                    if !self.ray_t_is_boolean_cmp_only(v, &region.loop_blocks) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Classifies a post-hit `MEMORY` load by its constant byte offset (`+0/+16/+32/+48/+52/+56/+60/+64/+80/+96`).
@@ -1983,6 +2212,7 @@ pub fn analyze(
             needs_geom_table: false,
             commit_non_opaque,
             visibility_only: false,
+            is_secondary_far_cascade: false,
         });
     }
 
@@ -2212,7 +2442,26 @@ pub fn analyze(
                     continue;
                 }
                 let inst = &blk.insts[i];
-                if let Some(fields) = az.classify_post_hit_memory_load(b, i, inst) {
+                if let Some(mut fields) = az.classify_post_hit_memory_load(b, i, inst) {
+                    // Demand-driven pruning: drop any destination dword with zero transitive reads
+                    // so `emit_lifted_region` never emits unused `Committed*` getters.
+                    let dst_vals: Vec<Option<Value>> = match &inst.fields {
+                        Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } => (0..fields.len())
+                            .map(|k| inst.write(Reg::V(*reg + k as u8)))
+                            .collect(),
+                        Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } => (0..fields.len())
+                            .map(|k| inst.write(Reg::S(*code + k as u8)))
+                            .collect(),
+                        _ => vec![None; fields.len()],
+                    };
+                    let empty_loop = HashSet::new();
+                    for (k, field) in fields.iter_mut().enumerate() {
+                        if !matches!(*field, CommittedField::ConstZero)
+                            && dst_vals[k].is_some_and(|dv| az.is_dead_outside(dv, &empty_loop))
+                        {
+                            *field = CommittedField::ConstZero;
+                        }
+                    }
                     plan.post_hit_rewrites.insert(
                         site,
                         PostHitRewrite {
@@ -2234,11 +2483,12 @@ pub fn analyze(
     // Phase D: RDNA2 visibility / shadow-only fast path (`RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`).
     // Now that all live-outs, cross-region `post_hit_rewrites`, and `needs_geom_table` flags are
     // finalized, any region proven to consume ONLY binary hit/miss visibility (`CommittedStatus` /
-    // `ConstZero`) sets `ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x04`) in both `dynamic_ray_flags`
-    // and `const_ray_flags` (`0x201 | 0x04 = 0x205`).
+    // `ConstZero`) OR boolean-comparison-only `CommittedRayT` sets `ACCEPT_FIRST_HIT_AND_END_SEARCH`
+    // (`0x04`) in both `dynamic_ray_flags` and `const_ray_flags` (`0x201 | 0x04 = 0x205`).
     let num_regions = plan.regions.len();
     for ri in 0..num_regions {
-        if is_visibility_only_region(&plan, ri) {
+        if is_visibility_only_region(&plan, ri) || az.is_boolean_ray_t_visibility_region(&plan, ri)
+        {
             let r = &mut plan.regions[ri];
             r.visibility_only = true;
             r.ray.dynamic_ray_flags |= crate::emit::shader::ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
@@ -2246,6 +2496,26 @@ pub fn analyze(
                 | crate::emit::shader::ray_flags::SKIP_PROCEDURAL_PRIMITIVES
                 | crate::emit::shader::ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
         }
+    }
+
+    // Phase E: Identify secondary cascaded Far-TLAS regions in multi-region shaders (e.g., `_WithFar`
+    // Near -> Far cascades) for opt-in `VICTORY_RT_SKIP_FAR=1`: a region `ri` is a secondary Far
+    // cascade iff an earlier region `prev < ri` targeting a distinct TLAS resource dominates `ri`'s
+    // header (directly or via its exit block).
+    for ri in 1..num_regions {
+        let cur_header = plan.regions[ri].header;
+        let cur_tlas = plan.regions[ri].tlas;
+        let is_far = (0..ri).any(|prev| {
+            let pr = &plan.regions[prev];
+            !pr.tlas.same_resource(cur_tlas)
+                && (az.dominates(pr.header, cur_header)
+                    || pr
+                        .exit
+                        .exit_blocks()
+                        .iter()
+                        .any(|&ex| az.dominates(ex, cur_header)))
+        });
+        plan.regions[ri].is_secondary_far_cascade = is_far;
     }
 
     // Fail-closed check: every `BvhNodes::Memory` site must be covered by a lifted region.
@@ -4545,8 +4815,12 @@ mod tests {
         let mut shaders_all_vis = 0usize;
         let mut total_regions = 0usize;
         let mut vis_regions = 0usize;
+        let mut vis_zero_attr = 0usize;
+        let mut vis_bool_ray_t = 0usize;
         let mut newly_vis_regions = 0usize;
         let mut already_afh_regions = 0usize;
+        let mut far_cascade_regions = 0usize;
+        let mut far_cascade_shaders = 0usize;
         let mut reason_geom = 0usize;
         let mut reason_post_hit = 0usize;
         let mut reason_ray_t_only = 0usize;
@@ -4600,9 +4874,14 @@ mod tests {
             let az = Analyzer::new(&p, &st, &res, &nat);
             total_shaders += 1;
             let mut shader_vis_count = 0usize;
+            let mut shader_far_count = 0usize;
             let mut has_dyn_tlas = false;
             for (ri, r) in plan.regions.iter().enumerate() {
                 total_regions += 1;
+                if r.is_secondary_far_cascade {
+                    far_cascade_regions += 1;
+                    shader_far_count += 1;
+                }
                 if r.tlas.is_dynamic() {
                     has_dyn_tlas = true;
                     dynamic_tlas_regions += 1;
@@ -4612,11 +4891,18 @@ mod tests {
                 if had_afh {
                     already_afh_regions += 1;
                 }
-                let proven_vis = is_visibility_only_region(&plan, ri);
+                let zero_attr_vis = is_visibility_only_region(&plan, ri);
+                let bool_ray_t_vis = !zero_attr_vis && az.is_boolean_ray_t_visibility_region(&plan, ri);
+                let proven_vis = zero_attr_vis || bool_ray_t_vis;
                 assert_eq!(r.visibility_only, proven_vis, "shader {hash_hex} r{ri}");
                 if r.visibility_only {
                     shader_vis_count += 1;
                     vis_regions += 1;
+                    if zero_attr_vis {
+                        vis_zero_attr += 1;
+                    } else {
+                        vis_bool_ray_t += 1;
+                    }
                     if r.tlas.is_dynamic() {
                         dynamic_tlas_vis += 1;
                     }
@@ -4652,13 +4938,288 @@ mod tests {
             if shader_vis_count > 0 {
                 shaders_with_vis += 1;
             }
+            if shader_far_count > 0 {
+                far_cascade_shaders += 1;
+            }
             if shader_vis_count == plan.regions.len() && !plan.regions.is_empty() {
                 shaders_all_vis += 1;
             }
         }
         eprintln!(
-            "GTA VI visibility-only audit: shaders={total_shaders}, shaders_with_vis={shaders_with_vis}, shaders_all_vis={shaders_all_vis}, regions={total_regions}, vis_regions={vis_regions}, newly_promoted_vis={newly_vis_regions}, already_afh={already_afh_regions}, non_vis(geom={reason_geom}, post_hit={reason_post_hit}, bary_ff={reason_bary_or_ff}, ray_t_only={reason_ray_t_only}), dyn_tlas(shaders={dynamic_tlas_shaders}, regions={dynamic_tlas_regions}, vis={dynamic_tlas_vis})"
+            "GTA VI visibility-only audit: shaders={total_shaders}, shaders_with_vis={shaders_with_vis}, shaders_all_vis={shaders_all_vis}, regions={total_regions}, vis_regions={vis_regions} (zero_attr={vis_zero_attr}, bool_ray_t={vis_bool_ray_t}), newly_promoted_vis={newly_vis_regions}, already_afh={already_afh_regions}, far_cascade(shaders={far_cascade_shaders}, regions={far_cascade_regions}), non_vis(geom={reason_geom}, post_hit={reason_post_hit}, bary_ff={reason_bary_or_ff}, ray_t_only={reason_ray_t_only}), dyn_tlas(shaders={dynamic_tlas_shaders}, regions={dynamic_tlas_regions}, vis={dynamic_tlas_vis})"
         );
         assert!(total_shaders >= 64, "expected >=64 GTA VI RT shaders, got {total_shaders}");
+        assert!(
+            vis_regions >= 35,
+            "expected boolean-RayT promotion to expand visibility-only ACCEPT_FIRST_HIT to >=35 regions, got {vis_regions}"
+        );
+    }
+
+    #[test]
+    fn bvh_lift_boolean_ray_t_promotion_live14_audit_and_rt_skip_far() {
+        // 1. Verify `VICTORY_RT_SKIP_FAR` parser (default OFF = false).
+        for raw in [None, Some(""), Some("   "), Some("0"), Some("false"), Some("off"), Some("NO")] {
+            assert!(!parse_rt_skip_far(raw), "parse_rt_skip_far({raw:?}) must be false");
+        }
+        for raw in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("on"), Some("yes")] {
+            assert!(parse_rt_skip_far(raw), "parse_rt_skip_far({raw:?}) must be true");
+        }
+
+        // 2. Synthetic boolean-`RayT` shadow test: `v3` (`RayT`) is ONLY compared with `t_max`
+        //    (`v_cmp_lt_f32`) to build a boolean 0/1 mask, never used in float arithmetic or
+        //    stored directly -> MUST promote to `visibility_only == true` and `0x205`.
+        let mut bool_rt = synthetic_rt_program(true, false);
+        let mut words: Vec<u32> = bool_rt
+            .code
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // Replace trailing epilogue (`v_mov_b32 v20, v3` at len-5) with `v_cmp_lt_f32 vcc_lo, v3, 100.0; v_cndmask_b32 v20, 0, 1, vcc_lo`.
+        let epi = words.len() - 6;
+        assert_eq!(words[epi], 0x7E26_030A); // v_mov_b32 v19, v10
+        assert_eq!(words[epi + 1], 0x7E28_0303); // v_mov_b32 v20, v3
+        words.splice(
+            epi + 1..epi + 2,
+            [
+                0x7C02_06FF,
+                0x42C8_0000, // v_cmp_lt_f32 vcc_lo, 100.0f, v3 (true iff v3 > 100.0f)
+                0xD501_0014,
+                0x01A9_0380, // v_cndmask_b32 v20, 0, 1, vcc_lo
+            ],
+        );
+        bool_rt.code = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+
+        let p_bool = ir::build(&bool_rt.code, bool_rt.wave64, bool_rt.vgprs).unwrap();
+        let st_bool = structure::structure(&p_bool).unwrap();
+        let res_bool = resource::track(&p_bool, &bool_rt.layout, bool_rt.stage, Some(&st_bool)).unwrap();
+        let plan_bool = analyze(&p_bool, &st_bool, &res_bool, &bool_rt).unwrap();
+        assert_eq!(plan_bool.regions.len(), 1);
+        assert!(
+            plan_bool.regions[0].visibility_only,
+            "synthetic boolean-RayT comparison region must promote to visibility_only"
+        );
+        assert_eq!(
+            plan_bool.regions[0].ray.const_ray_flags,
+            ray_flags::FORCE_OPAQUE
+                | ray_flags::SKIP_PROCEDURAL_PRIMITIVES
+                | ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH
+        );
+        // Contrast: raw `synthetic_rt_program(true, false)` stores `v3` directly -> MUST NOT promote!
+        let raw_rt = synthetic_rt_program(true, false);
+        let p_raw = ir::build(&raw_rt.code, raw_rt.wave64, raw_rt.vgprs).unwrap();
+        let st_raw = structure::structure(&p_raw).unwrap();
+        let res_raw = resource::track(&p_raw, &raw_rt.layout, raw_rt.stage, Some(&st_raw)).unwrap();
+        let plan_raw = analyze(&p_raw, &st_raw, &res_raw, &raw_rt).unwrap();
+        assert!(!plan_raw.regions[0].visibility_only);
+        assert_eq!(
+            plan_raw.regions[0].ray.const_ray_flags,
+            ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES
+        );
+
+        let mut bool_hw = with_hwrt_shaders(true, || lower_synthetic(&bool_rt));
+        assert!(!bool_hw.root_srvs.contains(&SLOT_MEMORY) && !bool_hw.root_uavs.contains(&SLOT_FAULTS));
+        #[cfg(windows)]
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut bool_hw.dxil)
+                .expect("synthetic boolean-RayT promoted DXIL must pass dxil.dll");
+        }
+
+        // 3. Audit all 14 live open-world GTA VI HWRT shaders (metrics + dxil.dll validation)
+        //    AND validate `VICTORY_RT_SKIP_FAR=1` across all 64 real GTA VI RT shaders.
+        let path = std::path::Path::new(
+            r"C:\Users\Admin\Desktop\AI m2\hydrogen1\VIctory-Launcher\cache\pipelines\known-shaders.bin",
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let live14: HashSet<&str> = [
+            "32ed072b9f845048",
+            "f607780aa8e502d0",
+            "36f04a4ed0ad1d9b",
+            "559d9f0184e15fe3",
+            "0873f80dd84a3c5c",
+            "caf96a3229145fa6",
+            "3592426e3e9142d8",
+            "b58eb3ca6ee46427",
+            "17829ac71aab4e8d",
+            "a1b20bc47e3c9597",
+            "e8c962358d862e3f",
+            "afeea48bbb9913ad",
+            "6d7fe7745ab9c6d8",
+            "f22a76fcb967ee59",
+        ]
+        .into_iter()
+        .collect();
+
+        #[cfg(windows)]
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+
+        let mut pos = 0usize;
+        let mut live14_seen = 0usize;
+        let mut skip_far_validated = 0usize;
+        let mut skip_far_changed_shaders = 0usize;
+        while pos + 37 <= data.len() {
+            let stage = data[pos];
+            let hash_hex: String = data[pos + 1..pos + 9]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let blob = &data[pos..pos + len];
+            pos += len;
+            if stage != 5 {
+                continue;
+            }
+            let Ok(c) = Container::parse(blob) else { continue };
+            let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+                continue;
+            };
+            let Ok(progs) = crate::native_programs(dxil.data) else {
+                continue;
+            };
+            let Some(nat) = progs.into_iter().find(|p| p.stage == HwStage::Cs) else {
+                continue;
+            };
+            let maybe_bvh = nat.code.chunks_exact(4).any(|b| {
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (w >> 26) == 0x3C && matches!(((w >> 18) & 0x7F) | ((w & 1) << 7), 0xE6 | 0xE7)
+            });
+            if !maybe_bvh {
+                continue;
+            }
+            let p = crate::spill::build(&nat).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &nat.layout, nat.stage, Some(&st)).unwrap();
+            if res.bvh.is_empty() {
+                continue;
+            }
+            let plan = analyze(&p, &st, &res, &nat).unwrap();
+            let far_cnt = plan.regions.iter().filter(|r| r.is_secondary_far_cascade).count();
+
+            if live14.contains(hash_hex.as_str()) {
+                live14_seen += 1;
+                let vis_cnt = plan.regions.iter().filter(|r| r.visibility_only).count();
+                let t252_cnt = plan.regions.iter().filter(|r| r.needs_geom_table).count();
+                let post_cnt = plan
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|&(ri, r)| {
+                        !r.visibility_only
+                            && !r.needs_geom_table
+                            && plan.post_hit_rewrites.values().any(|rw| {
+                                (rw.region_idx == ri
+                                    || rw.pred_regions.iter().any(|&(_, x)| x == Some(ri)))
+                                    && rw
+                                        .fields
+                                        .iter()
+                                        .any(|f| !matches!(f, CommittedField::Status | CommittedField::ConstZero))
+                            })
+                    })
+                    .count();
+                let ray_t_cnt = plan.regions.len() - vis_cnt - t252_cnt - post_cnt;
+
+                let mut hw = with_hwrt_shaders(true, || {
+                    with_rt_skip_far(false, || crate::emit::translate(blob).unwrap())
+                });
+                let m = crate::emit::bitcode::opt::take_last_hwrt_metrics()
+                    .expect("HWRT metrics recorded");
+                assert!(
+                    !hw.root_srvs.contains(&SLOT_MEMORY) && !hw.root_uavs.contains(&SLOT_FAULTS),
+                    "{hash_hex}: HWRT must have 0 SLOT_MEMORY/SLOT_FAULTS"
+                );
+                assert!(
+                    m.alloc_rqs <= 2,
+                    "{hash_hex}: pooled allocateRayQuery should be <=2, got {}",
+                    m.alloc_rqs
+                );
+                assert_eq!(
+                    m.proceed_calls, m.trace_calls,
+                    "{hash_hex}: straight-line opaque Proceed should equal TraceRayInline count"
+                );
+                #[cfg(windows)]
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut hw.dxil)
+                        .unwrap_or_else(|e| panic!("{hash_hex} default HWRT dxil.dll failed: {e}"));
+                }
+
+                let mut far_note = String::from("no-far");
+                if far_cnt > 0 {
+                    let mut hw_sf = with_hwrt_shaders(true, || {
+                        with_rt_skip_far(true, || crate::emit::translate(blob).unwrap())
+                    });
+                    let msf = crate::emit::bitcode::opt::take_last_hwrt_metrics()
+                        .expect("HWRT skip-far metrics recorded");
+                    assert_eq!(
+                        msf.trace_calls,
+                        m.trace_calls - far_cnt,
+                        "{hash_hex}: VICTORY_RT_SKIP_FAR=1 must skip {far_cnt} Far traces"
+                    );
+                    assert!(
+                        !hw_sf.root_srvs.contains(&SLOT_MEMORY)
+                            && !hw_sf.root_uavs.contains(&SLOT_FAULTS),
+                        "{hash_hex}: skip-far must have 0 SLOT_MEMORY/SLOT_FAULTS"
+                    );
+                    #[cfg(windows)]
+                    if let Some(v) = validator.as_mut() {
+                        v.validate(&mut hw_sf.dxil)
+                            .unwrap_or_else(|e| panic!("{hash_hex} skip-far dxil.dll failed: {e}"));
+                    }
+                    far_note = format!(
+                        "skip_far(dxil={}B insts={} tr={} comm={} live_tr={}/{})",
+                        hw_sf.dxil.len(),
+                        msf.total_insts,
+                        msf.trace_calls,
+                        msf.committed_calls,
+                        msf.max_live_across_trace,
+                        msf.avg_live_across_trace,
+                    );
+                }
+                eprintln!(
+                    "W33 LIVE14 {hash_hex}: regs={} (vis={vis_cnt}, ray_t={ray_t_cnt}, post={post_cnt}, t252={t252_cnt}, far={far_cnt}) | dxil={}B insts={} phis={} rq={} tr={} proc={} comm={} live_tr(max={},avg={}) | {far_note}",
+                    plan.regions.len(),
+                    hw.dxil.len(),
+                    m.total_insts,
+                    m.total_phis,
+                    m.alloc_rqs,
+                    m.trace_calls,
+                    m.proceed_calls,
+                    m.committed_calls,
+                    m.max_live_across_trace,
+                    m.avg_live_across_trace,
+                );
+            }
+
+            // Validate `VICTORY_RT_SKIP_FAR=1` across all 64 real GTA VI RT shaders.
+            let mut hw_sf = with_hwrt_shaders(true, || {
+                with_rt_skip_far(true, || crate::emit::translate(blob).unwrap())
+            });
+            assert!(
+                !hw_sf.root_srvs.contains(&SLOT_MEMORY) && !hw_sf.root_uavs.contains(&SLOT_FAULTS),
+                "{hash_hex}: skip-far must have 0 SLOT_MEMORY/SLOT_FAULTS"
+            );
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut hw_sf.dxil)
+                    .unwrap_or_else(|e| panic!("{hash_hex} VICTORY_RT_SKIP_FAR=1 dxil.dll failed: {e}"));
+            }
+            skip_far_validated += 1;
+            if far_cnt > 0 {
+                skip_far_changed_shaders += 1;
+            }
+        }
+        assert_eq!(live14_seen, 14, "expected all 14 live open-world GTA VI HWRT shaders");
+        assert!(
+            skip_far_validated >= 64,
+            "expected >=64 shaders validated under VICTORY_RT_SKIP_FAR=1, got {skip_far_validated}"
+        );
+        assert!(
+            skip_far_changed_shaders >= 25,
+            "expected >=25 multi-cascade shaders with Far traces skipped, got {skip_far_changed_shaders}"
+        );
     }
 }

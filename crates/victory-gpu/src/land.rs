@@ -547,13 +547,17 @@ fn anytime() -> bool {
 /// contend on global atomic counters once per piece.
 #[derive(Default)]
 pub(crate) struct Notes {
-    /// Pages of 4 KiB, by number.
+    /// Pages of 4 KiB, by number (written beside the guards).
     pages: Vec<usize>,
     /// Per piece, from the first such page to the last: address, bytes.
     spans: Vec<(usize, usize)>,
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Pages of 4 KiB and spans written directly to unguarded title memory,
+    /// flushed in one batch per job via `watch::landed_direct_batch`.
+    direct_pages: Vec<usize>,
+    direct_spans: Vec<(usize, usize)>,
     pieces: u64,
     beside: u64,
     direct: u64,
@@ -641,31 +645,39 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
-    /// At the end of a job: what it wrote beside the guards is noted.
+    /// At the end of a job: what it wrote beside the guards or directly to
+    /// unguarded title memory is noted in one batch.
     pub(crate) fn flush(&mut self) {
         self.flush_stats();
-        if self.pages.is_empty() {
+        if self.pages.is_empty() && self.direct_pages.is_empty() && self.direct_spans.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
-        TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+        if !self.pages.is_empty() {
+            let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+            TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+            if taken() {
+                for (block, before) in blocks {
+                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                    let Some(copy) = through.next() else {
+                        continue;
+                    };
+                    if !copy.is_null() && through.all(|other| other == copy) {
+                        // SAFETY: the job holds its copies until this is done.
+                        let copy = unsafe { &*copy };
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    }
                 }
             }
+            self.pages.clear();
+            self.spans.clear();
+            self.landed.clear();
         }
-        self.pages.clear();
-        self.spans.clear();
-        self.landed.clear();
+        if !self.direct_pages.is_empty() || !self.direct_spans.is_empty() {
+            crate::watch::landed_direct_batch(&self.direct_pages, &self.direct_spans);
+            self.direct_pages.clear();
+            self.direct_spans.clear();
+        }
         spent(stat::NOTES, noting);
     }
 }
@@ -721,28 +733,35 @@ unsafe fn piece_at(
     } else {
         notes.direct += 1;
     }
-    // The pages that differ, before any is written: none, and the guard
-    // stays; else it is opened once for the piece.
+    // The pages that differ, before any is written: for guarded direct blocks,
+    // check first so unchanged blocks keep their guard; for unguarded direct
+    // memory, merge in a single pass and batch post-merge `LANDED`/`remapped`
+    // notes into `notes` (flushed once per job).
     let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
+    let mut direct_deferred_note = false;
     if beside.is_none() {
         drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
-            }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| notes.stat_pages += 1);
-            return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
-        spent(stat::NOTES, opening);
+        if crate::watch::needs_open_before_write(title, end) {
+            differing.fill(false);
+            for_pages(title, parts, |from, n| {
+                // SAFETY: the caller's.
+                if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                    differing[(title + from) / PAGE - base] = true;
+                }
+            });
+            let Some(first) = differing.iter().position(|&d| d) else {
+                for_pages(title, parts, |_, _| notes.stat_pages += 1);
+                return 0;
+            };
+            let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+            let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+            let opening = std::time::Instant::now();
+            crate::watch::landing(from, to - from);
+            spent(stat::NOTES, opening);
+        } else {
+            direct_deferred_note = true;
+        }
     }
     let into = beside.unwrap_or(title);
     let since = if beside.is_none() { crate::watch::changes() } else { 0 };
@@ -788,15 +807,33 @@ unsafe fn piece_at(
                 }
                 let s = span.get_or_insert((title + from, title + from + n));
                 s.1 = title + from + n;
+            } else if direct_deferred_note {
+                let page = (title + from) / PAGE;
+                if notes.direct_pages.last() != Some(&page) {
+                    notes.direct_pages.push(page);
+                }
+                let s = span.get_or_insert((title + from, title + from + n));
+                s.1 = title + from + n;
             }
         }
     });
     if let Some((from, to)) = span {
-        notes.spans.push((from, to - from));
-        // Not through a copy that is not to be noted, if that is asked: the
-        // block then has two.
-        let through = if missing == 0 { copy } else { std::ptr::null() };
-        notes.landed.push((title / BLOCK, through));
+        if beside.is_some() {
+            notes.spans.push((from, to - from));
+            // Not through a copy that is not to be noted, if that is asked: the
+            // block then has two.
+            let through = if missing == 0 { copy } else { std::ptr::null() };
+            let block = title / BLOCK;
+            if let Some(last) = notes.landed.last_mut().filter(|l| l.0 == block) {
+                if last.1 != through {
+                    last.1 = std::ptr::null();
+                }
+            } else {
+                notes.landed.push((block, through));
+            }
+        } else if direct_deferred_note {
+            notes.direct_spans.push((from, to - from));
+        }
     }
     notes.new_pieces += u64::from(new_pages > 0);
     notes.stat_pages += pages;
@@ -824,3 +861,78 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod w33_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn direct_unguarded_piece_at_merges_single_pass_and_batches_notes() {
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let len = 2 * PAGE;
+        // SAFETY: fresh 8 KiB page-aligned title memory buffer owned by this test.
+        let title = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                len,
+                windows_sys::Win32::System::Memory::MEM_RESERVE
+                    | windows_sys::Win32::System::Memory::MEM_COMMIT
+                    | MEM_WRITE_WATCH,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(title, 0);
+        crate::watch::title_memory_freed(title, len);
+        assert!(
+            !crate::watch::needs_open_before_write(title, len),
+            "fresh unguarded buffer should take the single-pass direct merge path"
+        );
+
+        let mut held = vec![0x11u8; len];
+        let mut now = vec![0x11u8; len];
+        // Change one dword on page 0 only; page 1 stays identical.
+        now[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        // SAFETY: `title` is readable/writable for `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(held.as_ptr(), title as *mut u8, len) };
+
+        let mut notes = Notes::default();
+        // SAFETY: valid title, now, held pointers for `len` bytes.
+        let put = unsafe {
+            piece_at(
+                title,
+                now.as_ptr(),
+                held.as_mut_ptr(),
+                &[(0, len)],
+                false,
+                &mut notes,
+                false,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(put, 4, "only the single differing dword should be merged");
+        assert_eq!(notes.direct_pages, vec![title / PAGE], "only changed page 0 should be noted");
+        assert_eq!(notes.direct_spans.len(), 1);
+        // SAFETY: reading back the merged dword from our title buffer.
+        let got = unsafe { std::ptr::read(title as *const u32) };
+        assert_eq!(got, 0xDEAD_BEEF);
+        assert_eq!(&held[0..4], &0xDEAD_BEEFu32.to_le_bytes());
+
+        notes.flush();
+        assert!(notes.direct_pages.is_empty());
+        assert!(notes.direct_spans.is_empty());
+        assert!(
+            crate::watch::landed_lately(title, PAGE, 10),
+            "Notes::flush must stamp direct_pages into watch::LANDED"
+        );
+
+        crate::watch::title_memory_freed(title, len);
+        // SAFETY: our allocation.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                title as *mut _,
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            );
+        }
+    }
+}

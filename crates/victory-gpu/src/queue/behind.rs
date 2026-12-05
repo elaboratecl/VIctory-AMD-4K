@@ -98,6 +98,24 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Number of contiguous leading sub-items ready to be peeled from a
+    /// partially complete folded entry (`0` if none or if all are ready).
+    fn ready_prefix_len(&self) -> usize {
+        0
+    }
+    /// Whether prefix peeling of partially complete folded entries should run
+    /// when no queue head is completely ready (e.g. GPU idle or low in-flight).
+    fn allow_prefix_peel() -> bool {
+        false
+    }
+    /// Peels the first `count` ready sub-items out of a folded entry, returning
+    /// the ready prefix items followed by the remaining folded suffix.
+    fn peel_prefix(self, _count: usize) -> Vec<Self>
+    where
+        Self: Sized,
+    {
+        vec![self]
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self, _scratch: &mut Self::JoinScratch) -> Result<bool, Self>
@@ -504,7 +522,14 @@ impl<W: Work> Lane<W> {
     fn look_with(&self, limit: u64, allow_cross_queue: bool) {
         let mut heads = Vec::new();
         let mut join_scratch = W::JoinScratch::default();
-        while self.step_inner(limit, &mut heads, &mut join_scratch, allow_cross_queue) {}
+        while self.step_inner(limit, &mut heads, &mut join_scratch, allow_cross_queue, W::allow_prefix_peel()) {}
+    }
+
+    #[cfg(test)]
+    fn look_with_peel(&self, limit: u64, allow_cross_queue: bool, allow_prefix_peel: bool) {
+        let mut heads = Vec::new();
+        let mut join_scratch = W::JoinScratch::default();
+        while self.step_inner(limit, &mut heads, &mut join_scratch, allow_cross_queue, allow_prefix_peel) {}
     }
 
     fn insert_parts(
@@ -536,7 +561,7 @@ impl<W: Work> Lane<W> {
         heads: &mut Vec<(u64, usize, Option<W::Ask>, bool, Option<bool>)>,
         join_scratch: &mut W::JoinScratch,
     ) -> bool {
-        self.step_inner(limit, heads, join_scratch, cross_queue_join())
+        self.step_inner(limit, heads, join_scratch, cross_queue_join(), W::allow_prefix_peel())
     }
 
     fn step_inner(
@@ -545,6 +570,7 @@ impl<W: Work> Lane<W> {
         heads: &mut Vec<(u64, usize, Option<W::Ask>, bool, Option<bool>)>,
         join_scratch: &mut W::JoinScratch,
         allow_cross_queue: bool,
+        allow_prefix_peel: bool,
     ) -> bool {
         heads.clear();
         let mut folded = false;
@@ -603,6 +629,51 @@ impl<W: Work> Lane<W> {
             let (number, forced) = match ready {
                 Some(head) => (head.0, false),
                 None => {
+                    // Prefix streaming: when no queue head is completely ready and the GPU
+                    // is idle/low-in-flight (`allow_prefix_peel`), peel contiguous ready
+                    // leading lists from the oldest partially-translated folded head so
+                    // GPU execution overlaps with remaining thin-worker translation.
+                    if folded && allow_prefix_peel {
+                        let peeled = {
+                            let mut state = self.lock();
+                            let mut found = None;
+                            for &(head_num, ..) in heads.iter() {
+                                if let Some(at) = state.items.iter().position(|e| e.number == head_num) {
+                                    let count = if state.items[at].what.folded() {
+                                        state.items[at].what.ready_prefix_len()
+                                    } else {
+                                        0
+                                    };
+                                    if count > 0 {
+                                        if let Some(entry) = state.items.remove(at) {
+                                            state.add_running(entry.queue);
+                                            found = Some((entry, count));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            found
+                        };
+                        if let Some((entry, count)) = peeled {
+                            let (number, queue, old_runs, mark) =
+                                (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+                            let parts = entry.what.peel_prefix(count);
+                            let new_runs = parts.iter().filter(|p| p.runs()).count();
+                            let notify = {
+                                let mut state = self.lock();
+                                state.clear_running();
+                                state.runs = state.runs - old_runs + new_runs;
+                                let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+                                Self::insert_parts(&mut state.items, at, number, queue, mark, parts);
+                                state.waiters > 0
+                            };
+                            if notify {
+                                self.moved.notify_all();
+                            }
+                            return true;
+                        }
+                    }
                     if folded || !forces || !has_present {
                         return false;
                     }
@@ -901,6 +972,24 @@ fn job_join_caps() -> (usize, usize) {
     effective_join_caps(most, most_lists, in_flight, true, idle_parts, idle_lists)
 }
 
+/// Whether prefix streaming of partially-translated `Job::Lists` batches is
+/// enabled (`VICTORY_PREFIX_STREAM`, default ON unless `"0"`): when no queue
+/// head is completely ready and the GPU has `<= 1` flight in the air, peels
+/// contiguous already-translated leading lists and dispatches them immediately
+/// instead of letting the card sit idle behind remaining thin-worker lists.
+fn prefix_stream_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PREFIX_STREAM").is_none_or(|v| v != "0"))
+}
+
+/// Pure prefix-streaming policy: peels only when enabled, the GPU is idle or
+/// low-in-flight (`in_flight <= 1`), and strictly a non-empty proper prefix of
+/// the batch (`0 < ready_prefix < total`) has finished translating.
+#[inline]
+fn prefix_stream_should_peel(ready_prefix: usize, total: usize, in_flight: u64, enabled: bool) -> bool {
+    enabled && in_flight <= 1 && ready_prefix > 0 && ready_prefix < total
+}
+
 /// Whether cross-queue `take_along` joining is enabled (`VICTORY_CROSS_QUEUE_JOIN=1`,
 /// default OFF; also disabled when `VICTORY_MEGA_FLIGHT=0`).
 fn cross_queue_join() -> bool {
@@ -921,8 +1010,9 @@ enum Job {
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
-    /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    /// the remaining suffix starts at `offset` (`0` initially; advanced in
+    /// place without reallocating when prefix streaming peels ready heads).
+    Lists(usize, Recordings, usize),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -944,7 +1034,7 @@ unsafe impl Send for Job {}
 enum Ask {
     Wait(usize, u64),
     Value(crate::list::ValueWait),
-    Lists(Recordings),
+    Lists(Recordings, usize),
 }
 
 impl Work for Job {
@@ -956,14 +1046,14 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, offset) => Some(Ask::Lists(lists.clone(), *offset)),
             _ => None,
         }
     }
 
     fn collect_steal_targets(&self, out: &mut Vec<std::sync::Arc<crate::list::thin::Recording>>) {
-        if let Job::Lists(_, recordings) = self {
-            for r in recordings.iter() {
+        if let Job::Lists(_, recordings, offset) = self {
+            for r in &recordings[*offset..] {
                 if !r.done() {
                     out.push(r.clone());
                 }
@@ -984,10 +1074,10 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, offset) = self else {
             return vec![self];
         };
-        let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        let lists: Vec<This> = recordings[offset..].iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
@@ -998,9 +1088,50 @@ impl Work for Job {
     }
 
     fn settle(ask: &Ask) {
-        if let Ask::Lists(recordings) = ask {
-            recordings.iter().for_each(|r| r.wait());
+        if let Ask::Lists(recordings, offset) = ask {
+            recordings[*offset..].iter().for_each(|r| r.wait());
         }
+    }
+
+    fn ready_prefix_len(&self) -> usize {
+        let Job::Lists(_, recordings, offset) = self else {
+            return 0;
+        };
+        let rem = &recordings[*offset..];
+        let ready = rem.iter().take_while(|r| r.done()).count();
+        if ready > 0 && ready < rem.len() { ready } else { 0 }
+    }
+
+    fn allow_prefix_peel() -> bool {
+        if !prefix_stream_on() {
+            return false;
+        }
+        let (started, finished) = crate::host::submissions();
+        let in_flight = started.saturating_sub(finished);
+        prefix_stream_should_peel(1, 2, in_flight, true)
+    }
+
+    fn peel_prefix(self, count: usize) -> Vec<Self> {
+        let Job::Lists(queue, recordings, offset) = self else {
+            return vec![self];
+        };
+        let rem = &recordings[offset..];
+        let n = count.min(rem.len());
+        if n == 0 {
+            return vec![Job::Lists(queue, recordings, offset)];
+        }
+        if n >= rem.len() {
+            return Job::Lists(queue, recordings, offset).unfold();
+        }
+        let lists: Vec<This> = rem[..n].iter().map(|r| r.back()).collect();
+        let mut jobs = jobs_of(queue as This, &lists);
+        let prefix_runs = jobs.iter().filter(|j| j.runs()).count() as u64;
+        // Remaining `Job::Lists` keeps the original `1` in `QUEUED`.
+        QUEUED.fetch_add(prefix_runs, Relaxed);
+        STATS[RUNS].fetch_add(prefix_runs, Relaxed);
+        STATS[PREFIX_PEEL].fetch_add(1, Relaxed);
+        jobs.push(Job::Lists(queue, recordings, offset + n));
+        jobs
     }
 
     fn mark_now() -> u64 {
@@ -1032,14 +1163,14 @@ impl Work for Job {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
-            Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
+            Ask::Lists(recordings, offset) => recordings[*offset..].iter().all(|r| r.done()),
         }
     }
 
     fn met_fast(&self) -> Option<bool> {
         match self {
             &Job::Wait(fence, value) => Some(crate::fence::completed(fence as This) >= value),
-            Job::Lists(_, recordings) => Some(recordings.iter().all(|r| r.done())),
+            Job::Lists(_, recordings, offset) => Some(recordings[*offset..].iter().all(|r| r.done())),
             Job::Value(wait) => wait.met().then_some(true),
             _ => Some(true),
         }
@@ -1233,7 +1364,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1250,6 +1381,7 @@ const BUSY_RUN: usize = 11;
 const BUSY_PRESENT: usize = 12;
 const WAIT_LISTS: usize = 13;
 const WAIT_EMPTY: usize = 14;
+const PREFIX_PEEL: usize = 15;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1376,7 +1508,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push_one(queue, Job::Lists(queue, recordings));
+        LANE.push_one(queue, Job::Lists(queue, recordings, 0));
         room(before + 1);
         return;
     }
@@ -1576,7 +1708,7 @@ pub(super) fn line(frames: f64) {
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS); work split: run {:.1} ms, present {:.1} ms; lane waited: lists {:.1} ms, title_empty {:.1} ms",
+         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS); work split: run {:.1} ms, present {:.1} ms; lane waited: lists {:.1} ms, title_empty {:.1} ms; prefix_peels {:.1}",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),
@@ -1591,7 +1723,8 @@ pub(super) fn line(frames: f64) {
         ms(BUSY_RUN),
         ms(BUSY_PRESENT),
         ms(WAIT_LISTS),
-        ms(WAIT_EMPTY)
+        ms(WAIT_EMPTY),
+        s[PREFIX_PEEL] / frames
     );
 }
 
@@ -2047,6 +2180,159 @@ mod tests {
         lane.look(limit);
         assert_eq!(*log.lock().unwrap(), ["folded-one"]);
         assert_eq!(MARKS.take(), [("folded-one".to_string(), 77)]);
+        let st = lane.lock();
+        assert_eq!((st.runs, st.items.len()), (0, 0));
+    }
+
+    #[test]
+    fn prefix_stream_policy_gates_on_in_flight_and_proper_prefix() {
+        assert!(prefix_stream_should_peel(1, 4, 0, true));
+        assert!(prefix_stream_should_peel(3, 4, 1, true));
+        assert!(!prefix_stream_should_peel(1, 4, 2, true));
+        assert!(!prefix_stream_should_peel(1, 4, 5, true));
+        assert!(!prefix_stream_should_peel(0, 4, 0, true));
+        assert!(!prefix_stream_should_peel(4, 4, 0, true));
+        assert!(!prefix_stream_should_peel(1, 4, 0, false));
+    }
+
+    #[test]
+    fn prefix_stream_peels_ready_prefix_preserving_fifo_and_marks() {
+        use std::sync::atomic::AtomicBool;
+
+        struct Part(&'static str, Arc<AtomicBool>);
+        enum StreamJob {
+            Folded(Arc<Vec<Part>>, usize, Log),
+            Run(&'static str, Log),
+            Wait(usize, u64),
+        }
+        impl Work for StreamJob {
+            type Ask = (usize, u64);
+            type StealTarget = ();
+            type JoinScratch = ();
+            fn ask(&self) -> Option<(usize, u64)> {
+                match self {
+                    &StreamJob::Wait(f, v) => Some((f, v)),
+                    _ => None,
+                }
+            }
+            fn met(ask: &(usize, u64)) -> bool {
+                crate::fence::completed(ask.0 as This) >= ask.1
+            }
+            fn met_fast(&self) -> Option<bool> {
+                match self {
+                    &StreamJob::Wait(f, v) => Some(crate::fence::completed(f as This) >= v),
+                    StreamJob::Folded(parts, off, _) => {
+                        Some(parts[*off..].iter().all(|p| p.1.load(Relaxed)))
+                    }
+                    StreamJob::Run(..) => Some(true),
+                }
+            }
+            fn shows(&self) -> bool { false }
+            fn runs(&self) -> bool { matches!(self, StreamJob::Folded(..) | StreamJob::Run(..)) }
+            fn folded(&self) -> bool { matches!(self, StreamJob::Folded(..)) }
+            fn unfold(self) -> Vec<Self> {
+                match self {
+                    StreamJob::Folded(parts, off, log) => parts[off..]
+                        .iter()
+                        .map(|p| StreamJob::Run(p.0, log.clone()))
+                        .collect(),
+                    other => vec![other],
+                }
+            }
+            fn ready_prefix_len(&self) -> usize {
+                let StreamJob::Folded(parts, off, _) = self else {
+                    return 0;
+                };
+                let rem = &parts[*off..];
+                let n = rem.iter().take_while(|p| p.1.load(Relaxed)).count();
+                if n > 0 && n < rem.len() { n } else { 0 }
+            }
+            fn peel_prefix(self, count: usize) -> Vec<Self> {
+                let StreamJob::Folded(parts, off, log) = self else {
+                    return vec![self];
+                };
+                let rem = &parts[off..];
+                let n = count.min(rem.len());
+                let mut out: Vec<Self> = rem[..n]
+                    .iter()
+                    .map(|p| StreamJob::Run(p.0, log.clone()))
+                    .collect();
+                if off + n < parts.len() {
+                    out.push(StreamJob::Folded(parts, off + n, log));
+                }
+                out
+            }
+            fn go(self, _: bool) {
+                if let StreamJob::Run(name, log) = self {
+                    log.lock().unwrap().push(name.into());
+                }
+            }
+            fn mark_now() -> u64 { NOW.get() }
+            fn mark_later() -> u64 { LATER.get() }
+            fn marked(&mut self, mark: u64) {
+                if let StreamJob::Run(name, _) = self {
+                    MARKS.with(|m| m.borrow_mut().push(((*name).into(), mark)));
+                }
+            }
+        }
+
+        let lane: Lane<StreamJob> = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        crate::fence::set(f as This, 1);
+
+        let d0 = Arc::new(AtomicBool::new(true));
+        let d1 = Arc::new(AtomicBool::new(true));
+        let d2 = Arc::new(AtomicBool::new(false));
+        let d3 = Arc::new(AtomicBool::new(true));
+        let batch = Arc::new(vec![
+            Part("L0", d0.clone()),
+            Part("L1", d1.clone()),
+            Part("L2", d2.clone()),
+            Part("L3", d3.clone()),
+        ]);
+
+        LATER.set(55);
+        NOW.set(10);
+        MARKS.take();
+        // Queue 1 has a met wait (raising floor to 55), a partially ready folded batch,
+        // and a trailing run "tail" that must never jump ahead of L2/L3.
+        lane.push(
+            1,
+            [
+                StreamJob::Wait(f, 1),
+                StreamJob::Folded(batch.clone(), 0, log.clone()),
+                StreamJob::Run("tail", log.clone()),
+            ],
+        );
+
+        let limit = lane.lock().next;
+        // With prefix peel disabled: Wait goes, Folded stays blocked.
+        lane.look_with_peel(limit, false, false);
+        assert!(log.lock().unwrap().is_empty());
+
+        // With prefix peel enabled: L0 and L1 peel and run immediately, L2..L3 and tail remain queued.
+        lane.look_with_peel(limit, false, true);
+        assert_eq!(*log.lock().unwrap(), ["L0", "L1"]);
+        assert_eq!(MARKS.take(), [("L0".to_string(), 55), ("L1".to_string(), 55)]);
+        {
+            let st = lane.lock();
+            // Remaining items: Folded(offset=2) + Run("tail") -> 2 runs.
+            assert_eq!((st.runs, st.items.len()), (2, 2));
+        }
+
+        // Complete L2 -> now L2, L3, and tail run in exact FIFO order and accounting hits 0.
+        d2.store(true, Relaxed);
+        lane.look_with_peel(limit, false, true);
+        assert_eq!(*log.lock().unwrap(), ["L0", "L1", "L2", "L3", "tail"]);
+        assert_eq!(
+            MARKS.take(),
+            [
+                ("L2".to_string(), 55),
+                ("L3".to_string(), 55),
+                ("tail".to_string(), 55),
+            ]
+        );
         let st = lane.lock();
         assert_eq!((st.runs, st.items.len()), (0, 0));
     }

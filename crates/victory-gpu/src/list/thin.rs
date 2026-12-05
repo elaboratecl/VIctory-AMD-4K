@@ -41,7 +41,9 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// so medium command lists begin worker translation earlier while the title still records.
 const DEFAULT_FIRST_CHUNK: usize = 128;
 /// Default words after which subsequent chunks are handed over (`VICTORY_THIN_CHUNK`).
-const DEFAULT_CHUNK: usize = 1024;
+/// 512 words (~130 calls / ~0.5 ms) yields speculative workers 2x faster to submitted
+/// work and reduces tail-chunk stragglers during work-stealing.
+const DEFAULT_CHUNK: usize = 512;
 
 #[inline]
 fn first_chunk() -> usize {
@@ -139,6 +141,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.words.reserve(1 + args.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= self.threshold() {
@@ -241,6 +244,7 @@ impl Front {
         self.handed_over = true;
         let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
+        let words_len = words.len();
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -249,6 +253,7 @@ impl Front {
             }
             inner.chunks.push_back(words);
             recording.pending_chunks.store(inner.chunks.len(), Release);
+            recording.pending_words.fetch_add(words_len, Release);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         schedule.then(|| recording.clone())
@@ -448,6 +453,9 @@ pub(crate) struct Recording {
     back: AtomicUsize,
     /// Lock-free mirror of `inner.chunks.len()` for bounded head-only final-chunk stealing.
     pending_chunks: AtomicUsize,
+    /// Lock-free mirror of total untranslated `u64` words queued in `inner.chunks`
+    /// for intra-batch LPT (longest-processing-time-first) worker scheduling.
+    pending_words: AtomicUsize,
     /// Set once `CLOSE` has been appended to the final chunk.
     has_close: AtomicBool,
     /// Translated to its end.
@@ -484,6 +492,7 @@ impl Recording {
             inner: Mutex::default(),
             back: AtomicUsize::new(0),
             pending_chunks: AtomicUsize::new(0),
+            pending_words: AtomicUsize::new(0),
             has_close: AtomicBool::new(false),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -525,6 +534,7 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     self.pending_chunks.store(0, Release);
+                    self.pending_words.store(0, Release);
                     inner.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
@@ -532,6 +542,9 @@ impl Recording {
                     return;
                 };
                 self.pending_chunks.store(inner.chunks.len(), Release);
+                let _ = self.pending_words.fetch_update(AcqRel, Acquire, |cur| {
+                    Some(cur.saturating_sub(chunk.len()))
+                });
                 if inner.back == 0 {
                     let ptr = back_list(self.kind) as usize;
                     inner.back = ptr;
@@ -605,6 +618,7 @@ impl Recording {
             let mut inner = held(&self.inner);
             let Some(chunk) = inner.chunks.pop_front() else {
                 self.pending_chunks.store(0, Release);
+                self.pending_words.store(0, Release);
                 inner.scheduled = false;
                 if inner.waiting_for_back {
                     self.moved.notify_all();
@@ -612,6 +626,9 @@ impl Recording {
                 return false;
             };
             self.pending_chunks.store(inner.chunks.len(), Release);
+            let _ = self.pending_words.fetch_update(AcqRel, Acquire, |cur| {
+                Some(cur.saturating_sub(chunk.len()))
+            });
             if inner.back == 0 {
                 let ptr = back_list(self.kind) as usize;
                 inner.back = ptr;
@@ -699,38 +716,59 @@ impl Drop for TranslatingGuard {
 }
 
 /// Selects a stealable recording from `ready` restricted STRICTLY to blocking
-/// head `targets` (preferring a target whose final chunk is ready first, then
-/// any remaining incomplete blocking target so `run_one_chunk()` helps drain
-/// multi-chunk blocking heads). Never falls back to unrelated `ready.submitted`
-/// or `ready.speculative` work.
+/// head `targets` (preferring the heaviest target whose final chunk is ready
+/// first, then the heaviest remaining incomplete blocking target so
+/// `run_one_chunk()` drains tail stragglers first). Never falls back to
+/// unrelated `ready.submitted` or `ready.speculative` work.
 fn select_steal_target(ready: &mut ReadyQueue, targets: &[Arc<Recording>]) -> Option<Arc<Recording>> {
     if targets.is_empty() {
         return None;
     }
-    let take_from_ready = |ready: &mut ReadyQueue, target: &Arc<Recording>| {
+    let locate_in_ready = |ready: &ReadyQueue, target: &Arc<Recording>| -> Option<(bool, usize)> {
         if let Some(pos) = ready.submitted.iter().position(|r| Arc::ptr_eq(r, target)) {
-            return ready.remove_submitted(pos);
+            return Some((true, pos));
         }
         if let Some(pos) = ready.speculative.iter().position(|r| Arc::ptr_eq(r, target)) {
-            return ready.speculative.remove(pos);
+            return Some((false, pos));
         }
         None
     };
-    // Pass 1: prefer blocking head targets whose final chunk is ready (1 chunk completes the list).
+    let take_located = |ready: &mut ReadyQueue, loc: (bool, usize)| -> Option<Arc<Recording>> {
+        if loc.0 {
+            ready.remove_submitted(loc.1)
+        } else {
+            ready.speculative.remove(loc.1)
+        }
+    };
+    // Pass 1: prefer blocking head target whose final chunk is ready (heaviest pending_words first).
+    let mut best_final: Option<((bool, usize), usize)> = None;
     for target in targets {
         if target.is_final_chunk_ready()
-            && let Some(rec) = take_from_ready(ready, target)
+            && let Some(loc) = locate_in_ready(ready, target)
         {
-            return Some(rec);
+            let w = target.pending_words.load(Acquire);
+            if best_final.is_none_or(|(_, bw)| w > bw) {
+                best_final = Some((loc, w));
+            }
         }
     }
-    // Pass 2: steal 1 bounded chunk from any remaining incomplete blocking head target.
+    if let Some((loc, _)) = best_final {
+        return take_located(ready, loc);
+    }
+    // Pass 2: steal 1 bounded chunk from the heaviest remaining incomplete blocking head target.
+    let mut best_multi: Option<((bool, usize), usize)> = None;
     for target in targets {
         if !target.done()
-            && let Some(rec) = take_from_ready(ready, target)
+            && let Some(loc) = locate_in_ready(ready, target)
         {
-            return Some(rec);
+            let w = target.pending_words.load(Acquire);
+            if best_multi.is_none_or(|(_, bw)| w > bw) {
+                best_multi = Some((loc, w));
+            }
         }
+    }
+    if let Some((loc, _)) = best_multi {
+        return take_located(ready, loc);
     }
     None
 }
@@ -1001,9 +1039,62 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
+/// Enqueues/promotes a single `ExecuteCommandLists` batch into `ready.submitted`
+/// ordered by descending `pending_words` (LPT makespan scheduling) so heavy
+/// lists start on workers first and never become tail stragglers, while leaving
+/// the caller's D3D12 execution slice `out` in exact original submission order.
+///
+/// Snapshots `pending_words` ONCE per item before sorting so concurrent
+/// `victory-list-*` decrements can never violate strict weak ordering inside
+/// Rust's sort comparator.
+fn enqueue_submitted_lpt(ready: &mut ReadyQueue, out: &[Arc<Recording>], newly_scheduled: &[bool]) -> usize {
+    let n = out.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut idx_stack = [(0usize, 0usize); 32];
+    let mut idx_heap = Vec::new();
+    let order: &mut [(usize, usize)] = if n <= idx_stack.len() {
+        for (i, slot) in idx_stack[..n].iter_mut().enumerate() {
+            *slot = (i, out[i].pending_words.load(Acquire));
+        }
+        &mut idx_stack[..n]
+    } else {
+        idx_heap.reserve(n);
+        for (i, rec) in out.iter().enumerate() {
+            idx_heap.push((i, rec.pending_words.load(Acquire)));
+        }
+        &mut idx_heap[..]
+    };
+    if n > 1 {
+        // Strict total order on immutable snapshots: descending pending_words,
+        // ties broken by ascending original submission index.
+        order.sort_unstable_by(|&(ai, aw), &(bi, bw)| bw.cmp(&aw).then_with(|| ai.cmp(&bi)));
+    }
+    let mut added = 0usize;
+    for &(i, _) in order.iter() {
+        let rec = &out[i];
+        if newly_scheduled[i] {
+            ready.push_submitted_back(rec.clone());
+            added += 1;
+        } else if let Some(pos) = ready
+            .speculative
+            .iter()
+            .position(|r| Arc::ptr_eq(r, rec))
+        {
+            if let Some(promoted) = ready.speculative.remove(pos) {
+                ready.push_submitted_back(promoted);
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out). Marks all recordings priority and promotes/enqueues them into
-/// `READY.submitted` in exact `lists` FIFO order under a single `READY` lock.
+/// `READY.submitted` in LPT order (heaviest list first within the batch) under
+/// a single `READY` lock, while returning recordings in exact D3D12 submission order.
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     let mut out: Vec<Arc<Recording>> = Vec::with_capacity(lists.len());
     let mut sched_stack = [false; 32];
@@ -1036,22 +1127,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     if !out.is_empty() {
         let newly_scheduled = if use_heap { &sched_heap[..] } else { &sched_stack[..out.len()] };
         let mut ready = held(&READY);
-        let mut added = 0usize;
-        for (rec, &schedule) in out.iter().zip(newly_scheduled.iter()) {
-            if schedule {
-                ready.push_submitted_back(rec.clone());
-                added += 1;
-            } else if let Some(pos) = ready
-                .speculative
-                .iter()
-                .position(|r| Arc::ptr_eq(r, rec))
-            {
-                if let Some(promoted) = ready.speculative.remove(pos) {
-                    ready.push_submitted_back(promoted);
-                    added += 1;
-                }
-            }
-        }
+        let added = enqueue_submitted_lpt(&mut ready, &out, newly_scheduled);
         if added == 1 {
             WORK.notify_one();
         } else if added > 1 {
@@ -1313,11 +1389,13 @@ fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
 }
 
 /// Where the things are in a stream (null for none).
+#[inline(always)]
 fn at<T>(w: &[u64], from: usize, count: usize) -> *const T {
     if count == 0 || from >= w.len() { std::ptr::null() } else { w[from..].as_ptr().cast() }
 }
 
 /// [`at`] where an empty array is not null.
+#[inline(always)]
 fn at_or<T>(w: &[u64], from: usize) -> *const T {
     // SAFETY: at most one past the end.
     unsafe { w.as_ptr().add(from.min(w.len())).cast() }
@@ -1957,108 +2035,132 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }};
     }
     while i < stream.len() {
-        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let header = stream[i];
+        let (op, len) = (header & 0xffff, (header >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
-        if calls % 64 == 0 {
+        if (calls & 63) == 0 {
             skip = left();
         }
-        if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
-            continue;
-        }
-        if skip && op != CLOSE && op != RESET {
+        if skip && op != CLOSE && op != RESET && op != UPLOAD {
             continue;
         }
         match op {
-            // --- 15 plain state / draw / dispatch ops (keep `held_state`) ---
+            // --- 15 plain state / draw / dispatch ops (keep `held_state`, slice-pattern zero-bounds) ---
             plain_op::GRAPHICS_TABLE => {
-                with_held!(|_hl, st| st.set_table(false, arg(w, 0) as u32, arg(w, 1)));
+                if let [slot, handle, ..] = *w {
+                    with_held!(|_hl, st| st.set_table(false, slot as u32, handle));
+                }
             }
             plain_op::COMPUTE_TABLE => {
-                with_held!(|_hl, st| st.set_table(true, arg(w, 0) as u32, arg(w, 1)));
+                if let [slot, handle, ..] = *w {
+                    with_held!(|_hl, st| st.set_table(true, slot as u32, handle));
+                }
             }
             plain_op::GRAPHICS_VIEW => {
-                with_held!(|_hl, st| st.set_view(false, arg(w, 0) as u32, arg(w, 1)));
+                if let [slot, addr, ..] = *w {
+                    with_held!(|_hl, st| st.set_view(false, slot as u32, addr));
+                }
             }
             plain_op::COMPUTE_VIEW => {
-                with_held!(|_hl, st| st.set_view(true, arg(w, 0) as u32, arg(w, 1)));
+                if let [slot, addr, ..] = *w {
+                    with_held!(|_hl, st| st.set_view(true, slot as u32, addr));
+                }
             }
             plain_op::GRAPHICS_CONSTANT => {
-                let val = arg(w, 1) as u32;
-                with_held!(|_hl, st| st.set_constants(false, arg(w, 0) as u32, &[val], arg(w, 2) as u32));
+                if let [slot, val, off, ..] = *w {
+                    let v = val as u32;
+                    with_held!(|_hl, st| st.set_constants(false, slot as u32, &[v], off as u32));
+                }
             }
             plain_op::COMPUTE_CONSTANT => {
-                let val = arg(w, 1) as u32;
-                with_held!(|_hl, st| st.set_constants(true, arg(w, 0) as u32, &[val], arg(w, 2) as u32));
+                if let [slot, val, off, ..] = *w {
+                    let v = val as u32;
+                    with_held!(|_hl, st| st.set_constants(true, slot as u32, &[v], off as u32));
+                }
             }
             plain_op::SET_PIPELINE => {
-                let pipeline = arg(w, 0) as This;
+                let pipeline = w.first().copied().unwrap_or(0) as This;
                 crate::pipeline::bound(pipeline);
                 with_held!(|_hl, st| st.set_pipeline(pipeline));
             }
             plain_op::DRAW_INDEXED => {
-                super::count_draw();
-                with_held!(|hl, st| st.draw_indexed(
-                    hl,
-                    arg(w, 0) as u32,
-                    arg(w, 1) as u32,
-                    arg(w, 2) as u32,
-                    arg(w, 3) as i32,
-                    arg(w, 4) as u32,
-                ));
+                if let [indices, instances, first, base, first_inst, ..] = *w {
+                    super::count_draw();
+                    with_held!(|hl, st| st.draw_indexed(
+                        hl,
+                        indices as u32,
+                        instances as u32,
+                        first as u32,
+                        base as i32,
+                        first_inst as u32,
+                    ));
+                }
             }
             plain_op::DRAW => {
-                super::count_draw();
-                with_held!(|hl, st| st.draw(
-                    hl,
-                    arg(w, 0) as u32,
-                    arg(w, 1) as u32,
-                    arg(w, 2) as u32,
-                    arg(w, 3) as u32,
-                ));
+                if let [verts, instances, first, first_inst, ..] = *w {
+                    super::count_draw();
+                    with_held!(|hl, st| st.draw(
+                        hl,
+                        verts as u32,
+                        instances as u32,
+                        first as u32,
+                        first_inst as u32,
+                    ));
+                }
             }
             plain_op::DISPATCH => {
-                super::count_dispatch();
-                with_held!(|hl, st| st.dispatch(hl, arg(w, 0) as u32, arg(w, 1) as u32, arg(w, 2) as u32, 0));
+                if let [x, y, z, ..] = *w {
+                    super::count_dispatch();
+                    with_held!(|hl, st| st.dispatch(hl, x as u32, y as u32, z as u32, 0));
+                }
             }
             plain_op::DISPATCH_MESH => {
-                super::count_draw();
-                let x = arg(w, 0) as u32;
-                let y = arg(w, 1) as u32;
-                let z = arg(w, 2) as u32;
-                if y * z != 1 {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
-                }
-                with_held!(|hl, st| st.dispatch_mesh(hl, x));
-            }
-            plain_op::DISPATCH_MESH_X => {
-                super::count_draw();
-                let x = arg(w, 0) as u32;
-                let indirect = arg(w, 2);
-                if indirect != 0 {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
-                } else {
+                if let [x, y, z, ..] = *w {
+                    super::count_draw();
+                    let (x, y, z) = (x as u32, y as u32, z as u32);
+                    if y * z != 1 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+                    }
                     with_held!(|hl, st| st.dispatch_mesh(hl, x));
                 }
             }
+            plain_op::DISPATCH_MESH_X => {
+                if let [x, _, indirect, ..] = *w {
+                    super::count_draw();
+                    if indirect != 0 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+                    } else {
+                        with_held!(|hl, st| st.dispatch_mesh(hl, x as u32));
+                    }
+                }
+            }
             plain_op::TOPOLOGY => {
-                with_held!(|hl, st| st.set_topology(hl, arg(w, 0) as u32));
+                if let [v, ..] = *w {
+                    with_held!(|hl, st| st.set_topology(hl, v as u32));
+                }
             }
             plain_op::STENCIL_REF => {
-                with_held!(|hl, st| st.set_stencil_ref(hl, arg(w, 0) as u32));
+                if let [v, ..] = *w {
+                    with_held!(|hl, st| st.set_stencil_ref(hl, v as u32));
+                }
             }
             plain_op::DEPTH_BOUNDS => {
-                let min = Word::unword(arg(w, 0));
-                let max = Word::unword(arg(w, 1));
-                with_held!(|hl, st| st.set_depth_bounds(hl, min, max));
+                if let [min_w, max_w, ..] = *w {
+                    with_held!(|hl, st| st.set_depth_bounds(hl, Word::unword(min_w), Word::unword(max_w)));
+                }
+            }
+            UPLOAD => {
+                if let [ptr, ..] = *w {
+                    // SAFETY: made by `allocate_upload`, named once.
+                    let block = *unsafe { Box::from_raw(ptr as *mut Upload) };
+                    // SAFETY: a list of ours.
+                    let uploads = unsafe { &(*list.cast::<List>()).uploads };
+                    held(uploads).push(block);
+                }
             }
 
             // --- 9 variable-length state ops (keep `held_state`) ---
@@ -2603,6 +2705,78 @@ mod tests {
         assert!(select_steal_target(&mut ready, &[multi_chunk, final_chunk]).is_none());
         assert_eq!(ready.submitted.len(), 1);
         assert!(Arc::ptr_eq(&ready.submitted[0], &unrelated));
+    }
+
+    #[test]
+    fn submitted_lpt_schedules_heaviest_first_and_steal_prefers_heaviest_tail() {
+        let mut ready = ReadyQueue::new();
+        let light = Arc::new(Recording::new(0));
+        light.pending_words.store(32, Release);
+        let medium = Arc::new(Recording::new(0));
+        medium.pending_words.store(512, Release);
+        let heavy = Arc::new(Recording::new(0));
+        heavy.pending_words.store(4096, Release);
+        // `medium` was already speculative; `light` and `heavy` are newly scheduled.
+        ready.speculative.push_back(medium.clone());
+
+        let out = [light.clone(), medium.clone(), heavy.clone()];
+        let added = enqueue_submitted_lpt(&mut ready, &out, &[true, false, true]);
+        assert_eq!(added, 3);
+        assert!(ready.speculative.is_empty());
+        // LPT order in `ready.submitted`: heavy (4096) -> medium (512) -> light (32),
+        // while caller's `out` remains in original submission order [light, medium, heavy].
+        assert!(Arc::ptr_eq(&ready.submitted[0], &heavy));
+        assert!(Arc::ptr_eq(&ready.submitted[1], &medium));
+        assert!(Arc::ptr_eq(&ready.submitted[2], &light));
+        assert!(Arc::ptr_eq(&out[0], &light));
+        assert!(Arc::ptr_eq(&out[2], &heavy));
+
+        // Among two final-chunk blocking targets, `select_steal_target` picks the heavier one first.
+        light.has_close.store(true, Release);
+        light.pending_chunks.store(1, Release);
+        heavy.has_close.store(true, Release);
+        heavy.pending_chunks.store(1, Release);
+        let stolen = select_steal_target(&mut ready, &[light.clone(), heavy.clone()])
+            .expect("should steal heavier final-chunk target first");
+        assert!(Arc::ptr_eq(&stolen, &heavy));
+        let stolen2 = select_steal_target(&mut ready, &[light.clone(), heavy])
+            .expect("should steal remaining final-chunk target");
+        assert!(Arc::ptr_eq(&stolen2, &light));
+    }
+
+    #[test]
+    fn submitted_lpt_snapshots_pending_words_safely_under_concurrent_mutation() {
+        // Exercises `n = 48` (>= 21, hitting driftsort/ipnsort) while a worker
+        // thread concurrently mutates `pending_words` so a non-snapshotted
+        // comparator would panic with a non-total-order violation.
+        let recs: Vec<Arc<Recording>> = (0..48)
+            .map(|i| {
+                let r = Arc::new(Recording::new(0));
+                r.pending_words.store((i % 7) * 256, Release);
+                r
+            })
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut_recs = recs.clone();
+        let mut_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut tick = 1usize;
+            while !mut_stop.load(Relaxed) {
+                for (idx, r) in mut_recs.iter().enumerate() {
+                    r.pending_words.store(((idx + tick) % 13) * 128, Release);
+                }
+                tick = tick.wrapping_add(1);
+            }
+        });
+        let newly = vec![true; recs.len()];
+        for _ in 0..200 {
+            let mut ready = ReadyQueue::new();
+            let added = enqueue_submitted_lpt(&mut ready, &recs, &newly);
+            assert_eq!(added, recs.len());
+            assert_eq!(ready.submitted.len(), recs.len());
+        }
+        stop.store(true, Relaxed);
+        handle.join().expect("mutator thread joined");
     }
 
     #[test]
