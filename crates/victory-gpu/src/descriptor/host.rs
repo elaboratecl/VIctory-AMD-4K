@@ -4924,7 +4924,7 @@ impl HostHeap {
                         views.tex_content.clear();
                         views.tex_content_epoch = cur_te;
                     }
-                    views.remove_entry(key);
+                    views.remove_entry_tex_stale(key);
                     return None;
                 }
             }
@@ -14221,6 +14221,21 @@ impl ListViews {
 
     #[inline]
     fn remove_entry(&mut self, key: u64) {
+        self.remove_entry_inner(key, true);
+    }
+
+    /// Evicts a texture entry whose `tex_epoch` fell behind without bumping
+    /// `LIST_VIEWS_LOCAL_GEN`: every `FrameTableEntry` with `tex_mask != 0`
+    /// already rejects stale `tex_epoch` individually, and `e.kept` is retired
+    /// via `host::retire_resource`, so non-texture tables stay hot instead of
+    /// wiping `FrameTableCache` dozens of times per frame.
+    #[inline]
+    fn remove_entry_tex_stale(&mut self, key: u64) {
+        self.remove_entry_inner(key, false);
+    }
+
+    #[inline]
+    fn remove_entry_inner(&mut self, key: u64, bump_local_gen: bool) {
         let s = Self::fast_slot(key);
         if self.fast[s].0 == key {
             self.fast[s] = (0, u32::MAX);
@@ -14238,7 +14253,9 @@ impl ListViews {
             e.cbv_shadow = None;
             e.read_target = ReadTarget::None;
             self.free_entries.push(idx);
-            bump_list_views_local_gen();
+            if bump_local_gen {
+                bump_list_views_local_gen();
+            }
         }
     }
 
@@ -14993,7 +15010,7 @@ impl CachedReadTargets<'_> {
                 entry.checked_sg = self.cur_sg;
             }
             if entry.listed.texture && entry.tex_epoch != self.cur_te {
-                self.views.remove_entry(key);
+                self.views.remove_entry_tex_stale(key);
                 return None;
             }
         }

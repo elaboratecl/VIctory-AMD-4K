@@ -1301,7 +1301,9 @@ pub(super) fn trim() {
         let n = pool.len().saturating_sub(2);
         pool.drain(..n).collect()
     };
-    drop(dropped);
+    for own in dropped {
+        super::retire(own);
+    }
 }
 
 /// Since the last frame-rate line: fills and copies done on the card, their
@@ -1353,7 +1355,7 @@ impl Taken {
             pool.push(self.own);
         } else {
             drop(pool);
-            drop(self.own);
+            super::retire(self.own);
         }
     }
 }
