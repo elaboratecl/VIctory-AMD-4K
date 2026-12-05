@@ -7288,6 +7288,7 @@ impl State {
                         key.3,
                     );
                     let mut hit_from_shared = false;
+                    let mut hit_shadows = PinnedTableShadows::new();
                     let mut tls_hit = FRAME_TABLE_CACHE.with(|cell| {
                         let mut cache = cell.borrow_mut();
                         let (retired, reason) = cache.sync_epochs(
@@ -7307,7 +7308,7 @@ impl State {
                             }
                         }
                         let mut sg_evicted = false;
-                        let hit = cache.lookup(
+                        let hit = cache.lookup_with_pins(
                             &ft_key,
                             cached_words,
                             cached_len,
@@ -7317,6 +7318,7 @@ impl State {
                             crate::descriptor::host::texture_view_epoch,
                             crate::descriptor::is_view_live,
                             &mut sg_evicted,
+                            &mut hit_shadows,
                         );
                         if sg_evicted {
                             note_frame_table_cache(6);
@@ -7338,6 +7340,7 @@ impl State {
                             cur_fg,
                             cur_sg,
                             crate::descriptor::host::texture_view_epoch,
+                            &mut hit_shadows,
                         );
                         if tls_hit.is_some() {
                             hit_from_shared = true;
@@ -7359,6 +7362,7 @@ impl State {
                                 crate::descriptor::host::texture_view_epoch,
                                 crate::descriptor::is_view_live,
                                 &mut sh_sg_evicted,
+                                &mut hit_shadows,
                             );
                             if sh_sg_evicted {
                                 note_frame_table_cache(6);
@@ -7372,6 +7376,7 @@ impl State {
                                     cached_words,
                                     cached_len,
                                     sparse_mask,
+                                    &hit_shadows,
                                     cur_frame,
                                     cur_host_id,
                                     cur_heap_slab_gen,
@@ -7384,6 +7389,13 @@ impl State {
                         clear_shared_hit_mirror();
                     }
                     if let Some((entry, slab)) = tls_hit {
+                        // Pin every backing `Shadow.buffer` onto `list` BEFORE any draw/sync so
+                        // `shadow::let_go_idle` can never free a buffer referenced by a cached
+                        // Zone-2 descriptor table (`keep_in_heap = false`) while `list` is in flight!
+                        for s in hit_shadows.iter() {
+                            s.touch();
+                            list.keep(&s.buffer);
+                        }
                         let cur_write_epoch = list.write_epoch();
                         let cur_wgen = GPU_WRITE_GEN.get();
                         let cbv_ok = if entry.uses_primary_in_place
@@ -8284,6 +8296,7 @@ impl State {
             if let Some((slab_idx, slab_gen, slab)) = tls_alloc
                 && !has_deferred_cbv
                 && !has_rtas
+                && !table_shadows.is_strict()
                 && !slab.is_retired()
                 && crate::descriptor::host::list_views_epochs() == cur_lv_epochs
                 && crate::shadow::buffers_removed() == cur_sg
@@ -10720,6 +10733,47 @@ struct FrameTableEntry {
     has_rtas: bool,
 }
 
+/// Stack-allocated upgraded `Arc<Shadow>` set collected on a Zone-2 descriptor table cache hit so
+/// the caller can touch & pin every backing `Shadow.buffer` onto `HostList` outside cache locks.
+struct PinnedTableShadows {
+    buf: [Option<std::sync::Arc<crate::shadow::Shadow>>; crate::descriptor::host::MAX_TABLE_SHADOWS],
+    len: usize,
+}
+
+impl PinnedTableShadows {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [const { None }; crate::descriptor::host::MAX_TABLE_SHADOWS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for slot in &mut self.buf[..self.len] {
+            *slot = None;
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = Some(shadow);
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &std::sync::Arc<crate::shadow::Shadow>> {
+        self.buf[..self.len].iter().filter_map(Option::as_ref)
+    }
+}
+
 /// Validates a byte offset into a view descriptor heap for a static
 /// `RootType::Table` binding whose shader elided per-load `VIEW_LIMIT`
 /// clamping (`VICTORY_ELIDE_TABLE_CLAMP=1`). Returns `Some(offset)` when
@@ -11106,6 +11160,7 @@ impl FrameTableCache {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn lookup(
         &mut self,
         key: &FrameTableKey,
@@ -11118,6 +11173,36 @@ impl FrameTableCache {
         is_live: impl Fn(u32, u32) -> bool,
         sg_evicted: &mut bool,
     ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+        let mut pins = PinnedTableShadows::new();
+        self.lookup_with_pins(
+            key,
+            cached_words,
+            cached_len,
+            sparse_mask,
+            cur_fg,
+            cur_sg,
+            tex_epoch_now,
+            is_live,
+            sg_evicted,
+            &mut pins,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_with_pins(
+        &mut self,
+        key: &FrameTableKey,
+        cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+        cached_len: usize,
+        sparse_mask: u64,
+        cur_fg: u64,
+        cur_sg: u64,
+        tex_epoch_now: impl FnOnce() -> u64,
+        is_live: impl Fn(u32, u32) -> bool,
+        sg_evicted: &mut bool,
+        pins: &mut PinnedTableShadows,
+    ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+        pins.clear();
         let mut entry = *self.entries.get(key)?;
         let sidx = usize::from(entry.slab_idx);
         if sidx >= Self::MAX_SLABS || entry.slot_gen != self.slab_gens[sidx] {
@@ -11145,9 +11230,8 @@ impl FrameTableCache {
         if !words_match_slice(slice, cached_words, cached_len, sparse_mask) {
             return None;
         }
-        // Lazy per-entry `shadow_gen` verification: unrelated `shadow::buffers_removed()`
-        // bumps keep slabs and live tables warm while immediately evicting any entry
-        // whose backing `Shadow` was removed or dropped (or marked fail-closed `strict_sg`).
+        // Always upgrade & validate every backing `Shadow` on hit (not only on `checked_sg != cur_sg`)
+        // so the caller pins `s.buffer` onto `HostList` before `shadow::let_go_idle` can reclaim it.
         let mut updated = false;
         if entry.checked_sg != cur_sg {
             if entry.strict_sg {
@@ -11155,25 +11239,31 @@ impl FrameTableCache {
                 *sg_evicted = true;
                 return None;
             }
-            if entry.shadows_len > 0 {
-                let s_start = entry.shadows_off as usize;
-                let s_end = s_start.saturating_add(usize::from(entry.shadows_len));
-                let Some(s_slice) = self.shadows.get(s_start..s_end) else {
+            entry.checked_sg = cur_sg;
+            updated = true;
+        }
+        if entry.shadows_len > 0 {
+            let s_start = entry.shadows_off as usize;
+            let s_end = s_start.saturating_add(usize::from(entry.shadows_len));
+            let Some(s_slice) = self.shadows.get(s_start..s_end) else {
+                self.remove(key);
+                *sg_evicted = true;
+                return None;
+            };
+            for w in s_slice {
+                let Some(s) = w.upgrade() else {
+                    pins.clear();
                     self.remove(key);
                     *sg_evicted = true;
                     return None;
                 };
-                if !s_slice
-                    .iter()
-                    .all(|w| w.upgrade().is_some_and(|s| !s.is_removed()))
-                {
+                if s.is_removed() || !pins.push(s) {
+                    pins.clear();
                     self.remove(key);
                     *sg_evicted = true;
                     return None;
                 }
             }
-            entry.checked_sg = cur_sg;
-            updated = true;
         }
         // Lazy per-entry `forget_gen` verification: inline CONSTANT/PLACED views
         // never die on `forget()`, and unrelated resource releases never wipe
@@ -11190,6 +11280,7 @@ impl FrameTableCache {
                 is_live(w[1], w[2])
             });
             if !all_live {
+                pins.clear();
                 self.remove(key);
                 return None;
             }
@@ -11441,9 +11532,8 @@ impl FrameTableCache {
                 entry.shadows_off = off;
                 entry.shadows_len = pushed;
             } else {
-                entry.strict_sg = true;
-                entry.shadows_off = 0;
-                entry.shadows_len = 0;
+                // Fail closed: never cache a Zone-2 table if we cannot track & pin its shadows.
+                return false;
             }
         } else {
             entry.shadows_off = 0;
@@ -11625,6 +11715,7 @@ impl SharedFrameShard {
     /// steady-state same-frame hits under a shared `RwLock` read guard without
     /// acquiring an exclusive lock or performing a second HashMap lookup.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn lookup_read_only(
         &self,
         key: &FrameTableKey,
@@ -11641,6 +11732,44 @@ impl SharedFrameShard {
         low_free: bool,
         tex_epoch_now: impl FnOnce() -> u64,
     ) -> SharedReadOutcome {
+        let mut pins = PinnedTableShadows::new();
+        self.lookup_read_only_with_pins(
+            key,
+            cached_words,
+            cached_len,
+            sparse_mask,
+            cur_frame,
+            host_id,
+            heap_slab_gen,
+            drain_epochs,
+            cur_lv_any_clear,
+            cur_fg,
+            cur_sg,
+            low_free,
+            tex_epoch_now,
+            &mut pins,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_read_only_with_pins(
+        &self,
+        key: &FrameTableKey,
+        cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+        cached_len: usize,
+        sparse_mask: u64,
+        cur_frame: u64,
+        host_id: u64,
+        heap_slab_gen: u64,
+        drain_epochs: (u64, u64),
+        cur_lv_any_clear: u64,
+        cur_fg: u64,
+        cur_sg: u64,
+        low_free: bool,
+        tex_epoch_now: impl FnOnce() -> u64,
+        pins: &mut PinnedTableShadows,
+    ) -> SharedReadOutcome {
+        pins.clear();
         if low_free
             || self.host_id != host_id
             || self.heap_slab_gen != heap_slab_gen
@@ -11680,10 +11809,28 @@ impl SharedFrameShard {
         if !words_match_slice(slice, cached_words, cached_len, sparse_mask) {
             return SharedReadOutcome::Miss;
         }
+        if se.entry.shadows_len > 0 {
+            let s_start = se.entry.shadows_off as usize;
+            let s_end = s_start.saturating_add(usize::from(se.entry.shadows_len));
+            let Some(s_slice) = self.shadows.get(s_start..s_end) else {
+                return SharedReadOutcome::NeedWrite;
+            };
+            for w in s_slice {
+                let Some(s) = w.upgrade() else {
+                    pins.clear();
+                    return SharedReadOutcome::NeedWrite;
+                };
+                if s.is_removed() || !pins.push(s) {
+                    pins.clear();
+                    return SharedReadOutcome::NeedWrite;
+                }
+            }
+        }
         SharedReadOutcome::Hit(se.entry, slab)
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn lookup(
         &mut self,
         key: &FrameTableKey,
@@ -11702,6 +11849,48 @@ impl SharedFrameShard {
         is_live: impl Fn(u32, u32) -> bool,
         sg_evicted: &mut bool,
     ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+        let mut pins = PinnedTableShadows::new();
+        self.lookup_with_pins(
+            key,
+            cached_words,
+            cached_len,
+            sparse_mask,
+            cur_frame,
+            host_id,
+            heap_slab_gen,
+            drain_epochs,
+            cur_lv_any_clear,
+            cur_fg,
+            cur_sg,
+            low_free,
+            tex_epoch_now,
+            is_live,
+            sg_evicted,
+            &mut pins,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_with_pins(
+        &mut self,
+        key: &FrameTableKey,
+        cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+        cached_len: usize,
+        sparse_mask: u64,
+        cur_frame: u64,
+        host_id: u64,
+        heap_slab_gen: u64,
+        drain_epochs: (u64, u64),
+        cur_lv_any_clear: u64,
+        cur_fg: u64,
+        cur_sg: u64,
+        low_free: bool,
+        tex_epoch_now: impl FnOnce() -> u64,
+        is_live: impl Fn(u32, u32) -> bool,
+        sg_evicted: &mut bool,
+        pins: &mut PinnedTableShadows,
+    ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+        pins.clear();
         if low_free
             || self.host_id != host_id
             || self.heap_slab_gen != heap_slab_gen
@@ -11751,25 +11940,31 @@ impl SharedFrameShard {
                 *sg_evicted = true;
                 return None;
             }
-            if entry.shadows_len > 0 {
-                let s_start = entry.shadows_off as usize;
-                let s_end = s_start.saturating_add(usize::from(entry.shadows_len));
-                let Some(s_slice) = self.shadows.get(s_start..s_end) else {
+            entry.checked_sg = cur_sg;
+            updated = true;
+        }
+        if entry.shadows_len > 0 {
+            let s_start = entry.shadows_off as usize;
+            let s_end = s_start.saturating_add(usize::from(entry.shadows_len));
+            let Some(s_slice) = self.shadows.get(s_start..s_end) else {
+                self.entries.remove(key);
+                *sg_evicted = true;
+                return None;
+            };
+            for w in s_slice {
+                let Some(s) = w.upgrade() else {
+                    pins.clear();
                     self.entries.remove(key);
                     *sg_evicted = true;
                     return None;
                 };
-                if !s_slice
-                    .iter()
-                    .all(|w| w.upgrade().is_some_and(|s| !s.is_removed()))
-                {
+                if s.is_removed() || !pins.push(s) {
+                    pins.clear();
                     self.entries.remove(key);
                     *sg_evicted = true;
                     return None;
                 }
             }
-            entry.checked_sg = cur_sg;
-            updated = true;
         }
         if entry.has_non_inline_view && entry.checked_fg != cur_fg {
             let all_live = slice.iter().all(|w| {
@@ -11783,6 +11978,7 @@ impl SharedFrameShard {
                 is_live(w[1], w[2])
             });
             if !all_live {
+                pins.clear();
                 self.entries.remove(key);
                 return None;
             }
@@ -11901,9 +12097,8 @@ impl SharedFrameShard {
                 entry.shadows_off = off;
                 entry.shadows_len = pushed;
             } else {
-                entry.strict_sg = true;
-                entry.shadows_off = 0;
-                entry.shadows_len = 0;
+                // Fail closed: never cache a shared Zone-2 table if its shadows do not fit.
+                return false;
             }
         } else {
             entry.shadows_off = 0;
@@ -11967,11 +12162,12 @@ fn shared_frame_table_lookup(
     tex_epoch_now: impl Fn() -> u64,
     is_live: impl Fn(u32, u32) -> bool,
     sg_evicted: &mut bool,
+    pins: &mut PinnedTableShadows,
 ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
     let lock = &SHARED_FRAME_TABLE_CACHE[shared_frame_shard_idx(key)];
     {
         let shard = lock.read().unwrap_or_else(|e| e.into_inner());
-        match shard.lookup_read_only(
+        match shard.lookup_read_only_with_pins(
             key,
             cached_words,
             cached_len,
@@ -11985,6 +12181,7 @@ fn shared_frame_table_lookup(
             cur_sg,
             low_free,
             &tex_epoch_now,
+            pins,
         ) {
             SharedReadOutcome::Miss => return None,
             SharedReadOutcome::Hit(entry, slab) => return Some((entry, slab)),
@@ -11992,7 +12189,7 @@ fn shared_frame_table_lookup(
         }
     }
     let mut shard = lock.write().unwrap_or_else(|e| e.into_inner());
-    shard.lookup(
+    shard.lookup_with_pins(
         key,
         cached_words,
         cached_len,
@@ -12008,6 +12205,7 @@ fn shared_frame_table_lookup(
         tex_epoch_now,
         is_live,
         sg_evicted,
+        pins,
     )
 }
 
@@ -12062,6 +12260,8 @@ struct SharedHitMirrorSlot {
     entry: FrameTableEntry,
     slab: Option<std::sync::Arc<crate::descriptor::host::Zone2Slab>>,
     words: Vec<[u32; 3]>,
+    shadows: [Option<std::sync::Weak<crate::shadow::Shadow>>; crate::descriptor::host::MAX_TABLE_SHADOWS],
+    shadows_len: u8,
     frame: u64,
     host_id: u64,
     heap_slab_gen: u64,
@@ -12098,6 +12298,8 @@ impl SharedHitMirrorSlot {
             },
             slab: None,
             words: Vec::new(),
+            shadows: [const { None }; crate::descriptor::host::MAX_TABLE_SHADOWS],
+            shadows_len: 0,
             frame: 0,
             host_id: 0,
             heap_slab_gen: 0,
@@ -12110,6 +12312,10 @@ impl SharedHitMirrorSlot {
     fn invalidate(&mut self) {
         self.slab = None;
         self.words.clear();
+        for s in &mut self.shadows[..usize::from(self.shadows_len)] {
+            *s = None;
+        }
+        self.shadows_len = 0;
     }
 }
 
@@ -12152,6 +12358,7 @@ impl SharedHitMirror {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn lookup(
         &mut self,
         key: &FrameTableKey,
@@ -12167,6 +12374,42 @@ impl SharedHitMirror {
         cur_sg: u64,
         tex_epoch_now: impl FnOnce() -> u64,
     ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+        let mut pins = PinnedTableShadows::new();
+        self.lookup_with_pins(
+            key,
+            cached_words,
+            cached_len,
+            sparse_mask,
+            cur_frame,
+            host_id,
+            heap_slab_gen,
+            drain_epochs,
+            cur_lv_any_clear,
+            cur_fg,
+            cur_sg,
+            tex_epoch_now,
+            &mut pins,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_with_pins(
+        &mut self,
+        key: &FrameTableKey,
+        cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+        cached_len: usize,
+        sparse_mask: u64,
+        cur_frame: u64,
+        host_id: u64,
+        heap_slab_gen: u64,
+        drain_epochs: (u64, u64),
+        cur_lv_any_clear: u64,
+        cur_fg: u64,
+        cur_sg: u64,
+        tex_epoch_now: impl FnOnce() -> u64,
+        pins: &mut PinnedTableShadows,
+    ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
+        pins.clear();
         if self.frame != cur_frame
             || self.host_id != host_id
             || self.heap_slab_gen != heap_slab_gen
@@ -12203,10 +12446,23 @@ impl SharedHitMirror {
         if !words_match_slice(&slot.words, cached_words, cached_len, sparse_mask) {
             return None;
         }
+        for w in slot.shadows[..usize::from(slot.shadows_len)].iter() {
+            let Some(s) = w.as_ref().and_then(std::sync::Weak::upgrade) else {
+                pins.clear();
+                slot.invalidate();
+                return None;
+            };
+            if s.is_removed() || !pins.push(s) {
+                pins.clear();
+                slot.invalidate();
+                return None;
+            }
+        }
         Some((slot.entry, slab.clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn store(
         &mut self,
         key: FrameTableKey,
@@ -12215,6 +12471,39 @@ impl SharedHitMirror {
         cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
         cached_len: usize,
         sparse_mask: u64,
+        cur_frame: u64,
+        host_id: u64,
+        heap_slab_gen: u64,
+        drain_epochs: (u64, u64),
+        lv_clear_gen: u64,
+    ) {
+        let pins = PinnedTableShadows::new();
+        self.store_with_pins(
+            key,
+            entry,
+            slab,
+            cached_words,
+            cached_len,
+            sparse_mask,
+            &pins,
+            cur_frame,
+            host_id,
+            heap_slab_gen,
+            drain_epochs,
+            lv_clear_gen,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_with_pins(
+        &mut self,
+        key: FrameTableKey,
+        entry: FrameTableEntry,
+        slab: &std::sync::Arc<crate::descriptor::host::Zone2Slab>,
+        cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
+        cached_len: usize,
+        sparse_mask: u64,
+        pins: &PinnedTableShadows,
         cur_frame: u64,
         host_id: u64,
         heap_slab_gen: u64,
@@ -12236,6 +12525,17 @@ impl SharedHitMirror {
         let slot = &mut self.slots[idx];
         slot.words.clear();
         let _ = push_active_words_into(&mut slot.words, cached_words, cached_len, sparse_mask);
+        for s in &mut slot.shadows[..usize::from(slot.shadows_len)] {
+            *s = None;
+        }
+        let mut slen = 0usize;
+        for s in pins.iter() {
+            if slen < slot.shadows.len() {
+                slot.shadows[slen] = Some(std::sync::Arc::downgrade(s));
+                slen += 1;
+            }
+        }
+        slot.shadows_len = slen as u8;
         slot.key = key;
         slot.entry = entry;
         slot.slab = Some(slab.clone());
@@ -12276,9 +12576,10 @@ fn shared_hit_mirror_lookup(
     cur_fg: u64,
     cur_sg: u64,
     tex_epoch_now: impl FnOnce() -> u64,
+    pins: &mut PinnedTableShadows,
 ) -> Option<(FrameTableEntry, std::sync::Arc<crate::descriptor::host::Zone2Slab>)> {
     SHARED_FT_TLS_MIRROR.with(|cell| {
-        cell.borrow_mut().lookup(
+        cell.borrow_mut().lookup_with_pins(
             key,
             cached_words,
             cached_len,
@@ -12291,6 +12592,7 @@ fn shared_hit_mirror_lookup(
             cur_fg,
             cur_sg,
             tex_epoch_now,
+            pins,
         )
     })
 }
@@ -12304,6 +12606,7 @@ fn shared_hit_mirror_store(
     cached_words: &[std::mem::MaybeUninit<[u32; 3]>; 64],
     cached_len: usize,
     sparse_mask: u64,
+    pins: &PinnedTableShadows,
     cur_frame: u64,
     host_id: u64,
     heap_slab_gen: u64,
@@ -12311,13 +12614,14 @@ fn shared_hit_mirror_store(
     lv_clear_gen: u64,
 ) {
     SHARED_FT_TLS_MIRROR.with(|cell| {
-        cell.borrow_mut().store(
+        cell.borrow_mut().store_with_pins(
             key,
             entry,
             slab,
             cached_words,
             cached_len,
             sparse_mask,
+            pins,
             cur_frame,
             host_id,
             heap_slab_gen,
@@ -14122,15 +14426,14 @@ mod tests {
             0,
             &mut dead_shadows,
         ));
-        // Same shadow_gen (22): hits without checking weak refs.
+        // Even at the SAME shadow_gen (22), lookup MUST upgrade & validate every weak shadow so
+        // callers pin live `Shadow.buffer`s onto `HostList` and never hit a freed/evicted shadow!
         sg_ev = false;
-        assert!(cache.lookup(&key_dead, &cw_dead, 2, 0, 12, 22, || 50, |_, _| true, &mut sg_ev).is_some());
-        // Next shadow_gen (23): sync_epochs retires 0 slabs, dead-shadow entry is evicted per-entry,
-        // while sibling `key_cbv` in the exact same slab stays warm and hits!
+        assert!(cache.lookup(&key_dead, &cw_dead, 2, 0, 12, 22, || 50, |_, _| true, &mut sg_ev).is_none());
+        assert!(sg_ev, "dead weak shadow must trigger immediate per-entry sg eviction even at same sg");
+        // Next shadow_gen (23): sync_epochs retires 0 slabs, and sibling `key_cbv` in the exact
+        // same slab stays warm and hits!
         assert_eq!(cache.sync_epochs(8, 4, host_id, 1, 23, (1, 2, 3), false, || 100), (0, 0));
-        sg_ev = false;
-        assert!(cache.lookup(&key_dead, &cw_dead, 2, 0, 12, 23, || 50, |_, _| true, &mut sg_ev).is_none());
-        assert!(sg_ev, "dead weak shadow must trigger per-entry sg eviction");
         sg_ev = false;
         assert!(cache.lookup(&key_cbv, &cw_cbv, 2, 0, 12, 23, || 50, |_, _| true, &mut sg_ev).is_some());
         assert!(!sg_ev);
@@ -14777,7 +15080,9 @@ mod tests {
                 uses_list_views: false,
             has_rtas: false,
             };
-            assert!(shard.insert(key, entry, &slab, &cw, 8, 0, &weak_buf, frame, host_id, 1, (0, 0), 1));
+            let entry_shadows: &[Option<std::sync::Weak<crate::shadow::Shadow>>] =
+                if i + 1 == 6_000 { &[] } else { &weak_buf };
+            assert!(shard.insert(key, entry, &slab, &cw, 8, 0, entry_shadows, frame, host_id, 1, (0, 0), 1));
             last_key = key;
             last_cw = cw;
         }

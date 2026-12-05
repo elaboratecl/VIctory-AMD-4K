@@ -12740,9 +12740,11 @@ pub(crate) struct ListViewsSession<'a> {
 /// descriptor table (`FrameTableCache`), checking raw `Arc::as_ptr` BEFORE calling
 /// `Arc::downgrade` so repeated slots referencing the same `primary_in_place` shadow
 /// incur zero cross-core atomic RMW traffic.
+pub(crate) const MAX_TABLE_SHADOWS: usize = 16;
+
 pub(crate) struct TableShadowCollector {
-    weaks: [Option<std::sync::Weak<crate::shadow::Shadow>>; 8],
-    ptrs: [*const crate::shadow::Shadow; 8],
+    weaks: [Option<std::sync::Weak<crate::shadow::Shadow>>; MAX_TABLE_SHADOWS],
+    ptrs: [*const crate::shadow::Shadow; MAX_TABLE_SHADOWS],
     len: u8,
     strict: bool,
     enabled: bool,
@@ -12752,8 +12754,8 @@ impl TableShadowCollector {
     #[inline]
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
-            weaks: [const { None }; 8],
-            ptrs: [std::ptr::null(); 8],
+            weaks: [const { None }; MAX_TABLE_SHADOWS],
+            ptrs: [std::ptr::null(); MAX_TABLE_SHADOWS],
             len: 0,
             strict: false,
             enabled,
@@ -12775,7 +12777,7 @@ impl TableShadowCollector {
                 return;
             }
         }
-        if len < 8 {
+        if len < MAX_TABLE_SHADOWS {
             self.ptrs[len] = ptr;
             self.weaks[len] = Some(std::sync::Arc::downgrade(shadow));
             self.len = (len + 1) as u8;

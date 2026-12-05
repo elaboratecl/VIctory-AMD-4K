@@ -7269,7 +7269,7 @@ fn drain_pending_srv_releases() {
     if batch.is_empty() {
         return;
     }
-    crate::descriptor::with_view_heap(|h| {
+    let applied = crate::descriptor::with_view_heap(|h| {
         let cur_id = h.id();
         let mut ranges: Vec<(u32, u32)> = Vec::new();
         for &(hid, slot, _) in &batch {
@@ -7279,9 +7279,21 @@ fn drain_pending_srv_releases() {
             }
         }
         if !ranges.is_empty() {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE `sfence` is baseline on x86_64; flushes WC GPU-BAR null descriptor
+            // writes before returning slots to the dynamic allocator or retiring buffers.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
             h.release_batch(&ranges);
         }
-    });
+    })
+    .is_some();
+    if !applied {
+        let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.pending_releases.extend(batch);
+        return;
+    }
     for (_, _, buf) in batch {
         crate::host::retire(buf);
     }

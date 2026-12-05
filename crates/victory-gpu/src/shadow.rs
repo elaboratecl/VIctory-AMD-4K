@@ -5129,6 +5129,11 @@ impl Shadow {
         self.removed.store(true, Ordering::Release);
     }
 
+    #[inline]
+    pub(crate) fn touch(&self) {
+        self.used.store(crate::host::moment(), Ordering::Relaxed);
+    }
+
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
     fn inside(&self, address: usize, len: usize) -> (usize, usize) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
