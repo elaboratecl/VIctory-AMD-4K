@@ -4912,53 +4912,27 @@ impl HostHeap {
                 }
                 views.entries[i].checked_sg = cur_sg;
             }
+            if views.entries[i].listed.texture {
+                let cur_te = texture_view_epoch();
+                if views.entries[i].tex_epoch != cur_te {
+                    // Evict stale texture entries cleanly instead of mutating in place so
+                    // `remove_entry` retires `kept` via `retire_resource`, clears `tex_content`,
+                    // and the miss path rebuilds the SRV, refreshes `read_target`, and resets
+                    // `listed.ready` (preventing dangling `Resource*` UAF and skipped uploads).
+                    batch.flush(self);
+                    if views.tex_content_epoch != cur_te {
+                        views.tex_content.clear();
+                        views.tex_content_epoch = cur_te;
+                    }
+                    views.remove_entry(key);
+                    return None;
+                }
+            }
             Some(idx)
         });
         let made_idx: usize = if let Some(idx) = hit_idx {
             views.bump_hit();
             let i = idx as usize;
-            let is_tex = views.entries[i].listed.texture;
-            let stale_tex_epoch = if is_tex {
-                let cur_te = texture_view_epoch();
-                (views.entries[i].tex_epoch != cur_te).then_some(cur_te)
-            } else {
-                None
-            };
-            if let Some(cur_te) = stale_tex_epoch {
-                batch.flush(self);
-                if views.tex_content_epoch != cur_te {
-                    views.tex_content.clear();
-                    views.tex_content_epoch = cur_te;
-                }
-                if views.next_slot + 2 > ListViews::EPHEMERAL_BASE {
-                    if keep_across {
-                        views.clear_preserving_capacity(cur_sg, cur_drain, true);
-                        LIST_VIEWS_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return None;
-                    } else {
-                        return None;
-                    }
-                }
-                let fresh_at = views.next_slot;
-                let view_clone = views.entries[i].view.clone()?;
-                let twin_flag = views.entries[i].twin;
-                let kept = make_twinned(
-                    &view_clone,
-                    slot_handle(fresh_at),
-                    twin_flag.then(|| slot_handle(fresh_at + 1)),
-                )?;
-                views.next_slot = fresh_at + if twin_flag { 2 } else { 1 };
-                let has_sec = views.amd_direct.is_some_and(|(_, lv_sec, _)| {
-                    // SAFETY: `fresh_at < ListViews::SLOTS`, verified linear `lv_sec`.
-                    unsafe { !is_zero_32(lv_sec + fresh_at as usize * 32) }
-                });
-                let existing = &mut views.entries[i];
-                existing.main_at = fresh_at;
-                existing.twin_at = if twin_flag { fresh_at + 1 } else { fresh_at };
-                existing.has_sec = has_sec;
-                existing.kept = kept;
-                existing.tex_epoch = cur_te;
-            }
             let existing = &mut views.entries[i];
             if existing.listed_recording != recording {
                 existing.listed_recording = recording;
@@ -14926,6 +14900,7 @@ pub(crate) struct CachedReadTargets<'a> {
     views: &'a mut ListViews,
     cur_fg: u64,
     cur_sg: u64,
+    cur_te: u64,
 }
 
 impl CachedReadTargets<'_> {
@@ -15017,6 +14992,10 @@ impl CachedReadTargets<'_> {
                 }
                 entry.checked_sg = self.cur_sg;
             }
+            if entry.listed.texture && entry.tex_epoch != self.cur_te {
+                self.views.remove_entry(key);
+                return None;
+            }
         }
         let entry = &self.views.entries[idx];
         if entry.listed.cbv_direct != 0 {
@@ -15038,6 +15017,7 @@ pub(crate) fn with_cached_read_targets<R>(
     let cur_eph_drain = EPHEMERAL_VIEWS_DRAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let cur_fg = super::forget_gen();
     let cur_sg = crate::shadow::buffers_removed();
+    let cur_te = texture_view_epoch();
     LIST_VIEWS.with(|views| {
         let Ok(mut guard) = views.try_borrow_mut() else {
             return f(None);
@@ -15052,6 +15032,7 @@ pub(crate) fn with_cached_read_targets<R>(
             views,
             cur_fg,
             cur_sg,
+            cur_te,
         };
         f(Some(&mut cache))
     })

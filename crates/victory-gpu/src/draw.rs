@@ -899,6 +899,7 @@ struct DirectSrvEntry {
     reset_gen: u32,
     tested_depth: usize,
     epoch: u64,
+    tex_epoch: u64,
     depth_hit: bool,
 }
 
@@ -912,6 +913,7 @@ struct SrvReadableEntry {
     tested_depth: usize,
     epoch: u64,
     forget_gen: u64,
+    tex_epoch: u64,
     depth_hit: bool,
     compute: bool,
 }
@@ -6183,6 +6185,7 @@ impl State {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn srv_readable_hit(
         &self,
@@ -6190,11 +6193,22 @@ impl State {
         tested_depth: usize,
         epoch: u64,
         cur_fg: u64,
+        cur_te: u64,
         compute: bool,
     ) -> Option<bool> {
-        srv_readable_hit_in(&self.srv_readable, words, self.cur_reset_gen(), tested_depth, epoch, cur_fg, compute)
+        srv_readable_hit_in(
+            &self.srv_readable,
+            words,
+            self.cur_reset_gen(),
+            tested_depth,
+            epoch,
+            cur_fg,
+            cur_te,
+            compute,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn note_srv_readable(
         &mut self,
@@ -6202,6 +6216,7 @@ impl State {
         tested_depth: usize,
         epoch: u64,
         cur_fg: u64,
+        cur_te: u64,
         compute: bool,
         depth_hit: bool,
     ) {
@@ -6213,6 +6228,7 @@ impl State {
             tested_depth,
             epoch,
             cur_fg,
+            cur_te,
             compute,
             depth_hit,
         );
@@ -6236,6 +6252,7 @@ impl State {
             let epoch = list.write_epoch();
             if words[0] == crate::descriptor::VIEW_TAG {
                 let reset_gen = self.cur_reset_gen();
+                let cur_te = crate::descriptor::host::texture_view_epoch();
                 let slot = (((handle >> 5) ^ u64::from(words[1]) ^ (u64::from(words[2]) << 1)) as usize) & 255;
                 if let Some(cache) = self.direct_srv.as_ref() {
                     let e = &cache[slot];
@@ -6244,6 +6261,7 @@ impl State {
                         && e.reset_gen == reset_gen
                         && e.tested_depth == tested.0
                         && e.epoch == epoch
+                        && e.tex_epoch == cur_te
                         && host.is_quick_made(index, words)
                         && crate::descriptor::is_view_live(words[1], words[2])
                     {
@@ -6255,7 +6273,10 @@ impl State {
                 }
                 let cur_fg = crate::descriptor::forget_gen();
                 if let Some(view) = host.mirror(index, handle, true) {
-                    let depth = if let Some(hit) = self.srv_readable_hit(words, tested.0, epoch, cur_fg, compute) {
+                    let mut post_te = cur_te;
+                    let depth = if let Some(hit) =
+                        self.srv_readable_hit(words, tested.0, epoch, cur_fg, cur_te, compute)
+                    {
                         if hit {
                             TESTED_DEPTH.set((tested.0, true));
                         }
@@ -6265,7 +6286,8 @@ impl State {
                         readable(list, u.kind, &view);
                         let depth = TESTED_DEPTH.get().1;
                         TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                        self.note_srv_readable(words, tested.0, list.write_epoch(), cur_fg, compute, depth);
+                        post_te = crate::descriptor::host::texture_view_epoch();
+                        self.note_srv_readable(words, tested.0, list.write_epoch(), cur_fg, post_te, compute, depth);
                         depth
                     };
                     // Up to date by this draw: not the texture pass's to make.
@@ -6283,6 +6305,7 @@ impl State {
                         reset_gen,
                         tested_depth: tested.0,
                         epoch: list.write_epoch(),
+                        tex_epoch: post_te,
                         depth_hit: depth,
                     };
                 }
@@ -6950,7 +6973,14 @@ impl State {
             loop {
                 let mut drop_l1 = false;
                 if let Some(known) = self.fresh_tables.get_mut(&key) {
-                    let words_ok = if !content_keyed {
+                    let tex_ok = (known.tex_mask == 0 && content_keyed)
+                        || known.tex_epoch == crate::descriptor::host::texture_view_epoch();
+                    if !tex_ok {
+                        drop_l1 = true;
+                    }
+                    let words_ok = if !tex_ok {
+                        false
+                    } else if !content_keyed {
                         true
                     } else if su_cached.is_some() {
                         // Same-draw Stage-1 union hit: Stage 0 just built/verified this
@@ -7483,6 +7513,7 @@ impl State {
                                     primary_cbv_slot: entry.primary_cbv_slot,
                                     in_place_cbv_mask: entry.in_place_cbv_mask,
                                     shadow_cbv_mask: entry.shadow_cbv_mask,
+                                    tex_epoch: entry.tex_epoch,
                                     tex_mask: entry.tex_mask,
                                     cbv_epoch: cur_write_epoch,
                                     shadow_cbv_wgen: GPU_WRITE_GEN.get(),
@@ -7564,6 +7595,7 @@ impl State {
                             primary_cbv_slot: u8::MAX,
                             in_place_cbv_mask: 0,
                             shadow_cbv_mask: 0,
+                            tex_epoch: share_gens.2,
                             tex_mask: shared.tex_mask,
                             cbv_epoch: list.write_epoch(),
                             shadow_cbv_wgen: GPU_WRITE_GEN.get(),
@@ -8127,6 +8159,7 @@ impl State {
                     }
                 }
             };
+            let build_tex_epoch = crate::descriptor::host::texture_view_epoch();
             if !list_views
                 || host
                     .with_list_views(recording, &mut copy_batch, |session, copy_batch| {
@@ -8208,6 +8241,11 @@ impl State {
                     primary_cbv_slot,
                     in_place_cbv_mask,
                     shadow_cbv_mask,
+                    tex_epoch: if share_tex_mask != 0 || !content_keyed {
+                        build_tex_epoch
+                    } else {
+                        0
+                    },
                     tex_mask: share_tex_mask,
                     cbv_epoch: list.write_epoch(),
                     shadow_cbv_wgen: GPU_WRITE_GEN.get(),
@@ -8240,11 +8278,7 @@ impl State {
                 && crate::shadow::buffers_removed() == cur_sg
                 && host.slab_invalidation_gen() == cur_heap_slab_gen
             {
-                let tex_epoch = if share_tex_mask != 0 {
-                    crate::descriptor::host::texture_view_epoch()
-                } else {
-                    0
-                };
+                let tex_epoch = if share_tex_mask != 0 { build_tex_epoch } else { 0 };
                 let known_non_inline = Some((tbl_flags & TBL_FLAG_HAS_NON_INLINE) != 0);
                 let ft_entry = FrameTableEntry {
                     first,
@@ -9472,6 +9506,7 @@ fn srv_readable_slot(words: [u32; 3], compute: bool) -> usize {
     ((k ^ (k >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 10)) as usize
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn srv_readable_hit_in(
     srv_readable: &Option<Box<[SrvReadableEntry; SRV_READABLE_SLOTS]>>,
@@ -9480,6 +9515,7 @@ fn srv_readable_hit_in(
     tested_depth: usize,
     epoch: u64,
     cur_fg: u64,
+    cur_te: u64,
     compute: bool,
 ) -> Option<bool> {
     let cache = srv_readable.as_ref()?;
@@ -9490,6 +9526,7 @@ fn srv_readable_hit_in(
         && e.tested_depth == tested_depth
         && e.epoch == epoch
         && e.forget_gen == cur_fg
+        && e.tex_epoch == cur_te
         && e.compute == compute
     {
         Some(e.depth_hit)
@@ -9507,6 +9544,7 @@ fn note_srv_readable_in(
     tested_depth: usize,
     epoch: u64,
     cur_fg: u64,
+    cur_te: u64,
     compute: bool,
     depth_hit: bool,
 ) {
@@ -9518,6 +9556,7 @@ fn note_srv_readable_in(
         tested_depth,
         epoch,
         forget_gen: cur_fg,
+        tex_epoch: cur_te,
         depth_hit,
         compute,
     };
@@ -9574,6 +9613,7 @@ fn refresh_cbv_pages_in(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn srv_readable_hit_slice(
     cache: &[SrvReadableEntry; SRV_READABLE_SLOTS],
@@ -9582,6 +9622,7 @@ fn srv_readable_hit_slice(
     tested_depth: usize,
     epoch: u64,
     cur_fg: u64,
+    cur_te: u64,
     compute: bool,
 ) -> Option<bool> {
     let slot = srv_readable_slot(words, compute);
@@ -9591,6 +9632,7 @@ fn srv_readable_hit_slice(
         && e.tested_depth == tested_depth
         && e.epoch == epoch
         && e.forget_gen == cur_fg
+        && e.tex_epoch == cur_te
         && e.compute == compute
     {
         Some(e.depth_hit)
@@ -9626,6 +9668,7 @@ fn sync_hit_readers(
             return (false, 0);
         }
         let cur_fg = crate::descriptor::forget_gen();
+        let mut cur_te = crate::descriptor::host::texture_view_epoch();
         let mut depth_hit_any = false;
         let mut depth_hit_mask = 0u64;
         let mut miss_mask = 0u64;
@@ -9638,7 +9681,7 @@ fn sync_hit_readers(
                 let w = cached_at(k);
                 if w[0] == crate::descriptor::VIEW_TAG
                     && let Some(hit) =
-                        srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, compute)
+                        srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, cur_te, compute)
                 {
                     depth_hit_any |= hit;
                     if hit {
@@ -9665,7 +9708,7 @@ fn sync_hit_readers(
                     let w = cached_at(k);
                     if w[0] == crate::descriptor::VIEW_TAG
                         && let Some(hit) =
-                            srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, compute)
+                            srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, cur_te, compute)
                     {
                         depth_hit_any |= hit;
                         continue;
@@ -9688,7 +9731,7 @@ fn sync_hit_readers(
                     let w = cached_at(k);
                     if w[0] == crate::descriptor::VIEW_TAG {
                         if let Some(hit) =
-                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
+                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, cur_te, compute)
                         {
                             depth_hit_any |= hit;
                             if hit {
@@ -9700,21 +9743,43 @@ fn sync_hit_readers(
                         if let Some((_, target)) = rt_cache.as_deref_mut().and_then(|c| c.get(w)) {
                             readable_target(list, ResourceType::Srv, target);
                             *we = list.write_epoch();
+                            cur_te = crate::descriptor::host::texture_view_epoch();
                             let hit = TESTED_DEPTH.get().1;
                             depth_hit_any |= hit;
                             if hit {
                                 depth_hit_mask |= bit;
                             }
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                            note_srv_readable_in(
+                                srv_readable,
+                                w,
+                                reset_gen,
+                                tested_depth,
+                                *we,
+                                cur_fg,
+                                cur_te,
+                                compute,
+                                hit,
+                            );
                         } else if let Some(view) = crate::descriptor::view_words(w) {
                             readable(list, ResourceType::Srv, &view);
                             *we = list.write_epoch();
+                            cur_te = crate::descriptor::host::texture_view_epoch();
                             let hit = TESTED_DEPTH.get().1;
                             depth_hit_any |= hit;
                             if hit {
                                 depth_hit_mask |= bit;
                             }
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                            note_srv_readable_in(
+                                srv_readable,
+                                w,
+                                reset_gen,
+                                tested_depth,
+                                *we,
+                                cur_fg,
+                                cur_te,
+                                compute,
+                                hit,
+                            );
                         }
                     }
                 }
@@ -9733,7 +9798,7 @@ fn sync_hit_readers(
                     let w = cached_at(k);
                     if w[0] == crate::descriptor::VIEW_TAG
                         && let Some(hit) =
-                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
+                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, cur_te, compute)
                     {
                         depth_hit_any |= hit;
                         continue;
@@ -9744,10 +9809,21 @@ fn sync_hit_readers(
                         TESTED_DEPTH.set((tested_depth, false));
                         readable_target(list, kind, target);
                         *we = list.write_epoch();
+                        cur_te = crate::descriptor::host::texture_view_epoch();
                         let hit = TESTED_DEPTH.get().1;
                         depth_hit_any |= hit;
                         if kind == ResourceType::Srv {
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                            note_srv_readable_in(
+                                srv_readable,
+                                w,
+                                reset_gen,
+                                tested_depth,
+                                *we,
+                                cur_fg,
+                                cur_te,
+                                compute,
+                                hit,
+                            );
                         }
                         continue;
                     }
@@ -9757,10 +9833,21 @@ fn sync_hit_readers(
                         TESTED_DEPTH.set((tested_depth, false));
                         readable(list, kind, &view);
                         *we = list.write_epoch();
+                        cur_te = crate::descriptor::host::texture_view_epoch();
                         let hit = TESTED_DEPTH.get().1;
                         depth_hit_any |= hit;
                         if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                            note_srv_readable_in(
+                                srv_readable,
+                                w,
+                                reset_gen,
+                                tested_depth,
+                                *we,
+                                cur_fg,
+                                cur_te,
+                                compute,
+                                hit,
+                            );
                         }
                     }
                 }
@@ -9777,6 +9864,7 @@ fn sync_hit_readers(
         return (false, 0);
     }
     let cur_fg = crate::descriptor::forget_gen();
+    let mut cur_te = crate::descriptor::host::texture_view_epoch();
     let mut depth_hit_any = false;
     let mut depth_hit_mask = 0u64;
     let mut miss_entry: Option<usize> = None;
@@ -9797,7 +9885,7 @@ fn sync_hit_readers(
                 };
                 if w[0] == crate::descriptor::VIEW_TAG
                     && let Some(hit) =
-                        srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, compute)
+                        srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, cur_te, compute)
                 {
                     depth_hit_any |= hit;
                     if hit && aligned && k < 64 {
@@ -9823,7 +9911,7 @@ fn sync_hit_readers(
                 let w = cached_at(k);
                 if w[0] == crate::descriptor::VIEW_TAG
                     && let Some(hit) =
-                        srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, compute)
+                        srv_readable_hit_slice(cache, w, reset_gen, tested_depth, epoch, cur_fg, cur_te, compute)
                 {
                     depth_hit_any |= hit;
                     continue;
@@ -9855,7 +9943,7 @@ fn sync_hit_readers(
                     };
                     if u.kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
                         if let Some(hit) =
-                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
+                            srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, cur_te, compute)
                         {
                             depth_hit_any |= hit;
                             if hit && aligned && k < 64 {
@@ -9867,21 +9955,43 @@ fn sync_hit_readers(
                         if let Some((_, target)) = rt_cache.as_deref_mut().and_then(|c| c.get(w)) {
                             readable_target(list, u.kind, target);
                             *we = list.write_epoch();
+                            cur_te = crate::descriptor::host::texture_view_epoch();
                             let hit = TESTED_DEPTH.get().1;
                             depth_hit_any |= hit;
                             if hit && aligned && k < 64 {
                                 depth_hit_mask |= 1u64 << k;
                             }
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                            note_srv_readable_in(
+                                srv_readable,
+                                w,
+                                reset_gen,
+                                tested_depth,
+                                *we,
+                                cur_fg,
+                                cur_te,
+                                compute,
+                                hit,
+                            );
                         } else if let Some(view) = crate::descriptor::view_words(w) {
                             readable(list, u.kind, &view);
                             *we = list.write_epoch();
+                            cur_te = crate::descriptor::host::texture_view_epoch();
                             let hit = TESTED_DEPTH.get().1;
                             depth_hit_any |= hit;
                             if hit && aligned && k < 64 {
                                 depth_hit_mask |= 1u64 << k;
                             }
-                            note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                            note_srv_readable_in(
+                                srv_readable,
+                                w,
+                                reset_gen,
+                                tested_depth,
+                                *we,
+                                cur_fg,
+                                cur_te,
+                                compute,
+                                hit,
+                            );
                         }
                         continue;
                     }
@@ -9891,6 +10001,7 @@ fn sync_hit_readers(
                         TESTED_DEPTH.set((tested_depth, false));
                         readable_target(list, u.kind, target);
                         *we = list.write_epoch();
+                        cur_te = crate::descriptor::host::texture_view_epoch();
                         let hit = TESTED_DEPTH.get().1;
                         depth_hit_any |= hit;
                         if hit && u.kind == ResourceType::Srv && aligned && k < 64 {
@@ -9900,6 +10011,7 @@ fn sync_hit_readers(
                         TESTED_DEPTH.set((tested_depth, false));
                         readable(list, u.kind, &view);
                         *we = list.write_epoch();
+                        cur_te = crate::descriptor::host::texture_view_epoch();
                         let hit = TESTED_DEPTH.get().1;
                         depth_hit_any |= hit;
                         if hit && u.kind == ResourceType::Srv && aligned && k < 64 {
@@ -9920,7 +10032,7 @@ fn sync_hit_readers(
                 let w = cached_at(k);
                 if w[0] == crate::descriptor::VIEW_TAG
                     && let Some(hit) =
-                        srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute)
+                        srv_readable_hit_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, cur_te, compute)
                 {
                     depth_hit_any |= hit;
                     continue;
@@ -9931,10 +10043,21 @@ fn sync_hit_readers(
                     TESTED_DEPTH.set((tested_depth, false));
                     readable_target(list, kind, target);
                     *we = list.write_epoch();
+                    cur_te = crate::descriptor::host::texture_view_epoch();
                     let hit = TESTED_DEPTH.get().1;
                     depth_hit_any |= hit;
                     if kind == ResourceType::Srv {
-                        note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                        note_srv_readable_in(
+                            srv_readable,
+                            w,
+                            reset_gen,
+                            tested_depth,
+                            *we,
+                            cur_fg,
+                            cur_te,
+                            compute,
+                            hit,
+                        );
                     }
                     continue;
                 }
@@ -9944,10 +10067,21 @@ fn sync_hit_readers(
                     TESTED_DEPTH.set((tested_depth, false));
                     readable(list, kind, &view);
                     *we = list.write_epoch();
+                    cur_te = crate::descriptor::host::texture_view_epoch();
                     let hit = TESTED_DEPTH.get().1;
                     depth_hit_any |= hit;
                     if kind == ResourceType::Srv && w[0] == crate::descriptor::VIEW_TAG {
-                        note_srv_readable_in(srv_readable, w, reset_gen, tested_depth, *we, cur_fg, compute, hit);
+                        note_srv_readable_in(
+                            srv_readable,
+                            w,
+                            reset_gen,
+                            tested_depth,
+                            *we,
+                            cur_fg,
+                            cur_te,
+                            compute,
+                            hit,
+                        );
                     }
                 }
             }
@@ -10327,6 +10461,8 @@ struct FreshTable {
     in_place_cbv_mask: u64,
     /// Bitmask of card-backed shadow CBV slots (`0..64`) requiring `refresh_cbv_pages`.
     shadow_cbv_mask: u64,
+    /// `descriptor::host::texture_view_epoch()` captured when this table was built/validated.
+    tex_epoch: u64,
     /// Bitmask of texture slots (`0..64`) for `texture_slot_tabled` / `mirror_after`.
     tex_mask: u64,
     /// `HostList::epoch()` at which `in_place` + `shadow_cbv` were last synced on this list.
@@ -14968,6 +15104,7 @@ mod tests {
             primary_cbv_slot: 0,
             in_place_cbv_mask: 0,
             shadow_cbv_mask: 1u64 << 0,
+            tex_epoch: 0,
             tex_mask: 0,
             cbv_epoch: 1,
             shadow_cbv_wgen: 1,
@@ -15045,19 +15182,22 @@ mod tests {
         let mut cache = None;
         let w1 = [crate::descriptor::VIEW_TAG, 0x1000, 1];
         let w2 = [crate::descriptor::VIEW_TAG, 0x2000, 2];
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, false), None);
-        note_srv_readable_in(&mut cache, w1, 1, 0x5000, 7, 3, false, true);
-        note_srv_readable_in(&mut cache, w2, 1, 0x5000, 7, 3, false, false);
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, false), Some(true));
-        assert_eq!(srv_readable_hit_in(&cache, w2, 1, 0x5000, 7, 3, false), Some(false));
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, 11, false), None);
+        note_srv_readable_in(&mut cache, w1, 1, 0x5000, 7, 3, 11, false, true);
+        note_srv_readable_in(&mut cache, w2, 1, 0x5000, 7, 3, 11, false, false);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, 11, false), Some(true));
+        assert_eq!(srv_readable_hit_in(&cache, w2, 1, 0x5000, 7, 3, 11, false), Some(false));
         // Stage isolation: graphics entry MUST NOT hit compute stage!
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, true), None);
-        note_srv_readable_in(&mut cache, w1, 1, 0, 7, 3, true, false);
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0, 7, 3, true), Some(false));
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, false), Some(true));
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, 11, true), None);
+        note_srv_readable_in(&mut cache, w1, 1, 0, 7, 3, 11, true, false);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0, 7, 3, 11, true), Some(false));
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, 11, false), Some(true));
         // Epoch bump invalidates both stages immediately.
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 8, 3, false), None);
-        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0, 8, 3, true), None);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 8, 3, 11, false), None);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0, 8, 3, 11, true), None);
+        // `texture_view_epoch` bump invalidates both stages immediately.
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0x5000, 7, 3, 12, false), None);
+        assert_eq!(srv_readable_hit_in(&cache, w1, 1, 0, 7, 3, 12, true), None);
 
         // Progressive cooldown: 32 -> 128 -> 256 on consecutive ring-CBV miss streaks.
         let mut tracker = TableCacheabilityTracker::new();

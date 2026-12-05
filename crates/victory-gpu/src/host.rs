@@ -32,11 +32,12 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
-/// Hard sanity ceiling for any single D3D12 committed buffer allocation (`1 GiB`).
-/// No legitimate single buffer on a 16 GiB Xbox Scarlett exceeds `1 GiB`; rejecting
-/// absurd/wrapped sizes (e.g. `17,166,237,696` bytes = `0x3_ff30_0000`) before
-/// `CreateCommittedResource` prevents `amdxc64` `0x887A0020` (`DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
-pub(crate) const MAX_HOST_BUFFER_BYTES: u64 = 1 << 30;
+/// Hard sanity ceiling for any single D3D12 committed buffer allocation (`4 GiB`).
+/// Initial world-load `send::take` staging batches can legitimately exceed `1 GiB`
+/// (observed `1,107,296,256` bytes = `1,056 MiB` in GTA VI); rejecting absurd/wrapped
+/// sizes (e.g. `17,166,237,696` bytes = `0x3_ff30_0000`) before `CreateCommittedResource`
+/// prevents `amdxc64` `0x887A0020` (`DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
+pub(crate) const MAX_HOST_BUFFER_BYTES: u64 = 4 << 30;
 
 /// Returns `Ok(size)` iff `size <= MAX_HOST_BUFFER_BYTES`, otherwise `Err(size)`.
 #[inline]
@@ -6958,20 +6959,42 @@ impl Host {
                             let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
                             let mut ranges: Vec<upq::Range<'_>> = Vec::new();
                             for ((shadow, rs), side) in dirty.iter().zip(&sides) {
-                                if let Some((staging, _, _)) = side {
+                                if let Some((staging, _, _)) = side
+                                    && !std::ptr::eq(*staging, &shadow.buffer)
+                                {
                                     ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
                                 }
                             }
-                            up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
-                                let (card, offset, _, bytes) = ranges[i];
-                                crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_BUF_REGION);
-                                list.CopyBufferRegion(card, offset, bounce, at, bytes);
-                            });
+                            if !ranges.is_empty() {
+                                up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
+                                    let (card, offset, _, bytes) = ranges[i];
+                                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_BUF_REGION);
+                                    list.CopyBufferRegion(card, offset, bounce, at, bytes);
+                                });
+                            }
                         }
                         for (shadow, ranges) in &dirty {
                             let Some((staging, before, _)) = shadow.card_sides() else {
                                 continue;
                             };
+                            if own.is_none() && std::ptr::eq(staging, &shadow.buffer) {
+                                // `CardCpu::Direct` / `CardCpu::LazyCpu` have no GPU staging twin:
+                                // `card_sides()` returns `&shadow.buffer` itself, so copying
+                                // `staging -> &shadow.buffer` would be a silent no-op self-copy
+                                // leaving freshly written title data zeroed in VRAM. Re-queue
+                                // the dirty ranges so the next submission uploads them cleanly.
+                                let requeued_bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                                tracing::error!(
+                                    bytes = requeued_bytes,
+                                    ranges = ranges.len(),
+                                    start = format_args!("{:#x}", shadow.span().0),
+                                    "card_before: send::take unavailable for direct/lazy card shadow; re-queueing dirty ranges instead of self-copying"
+                                );
+                                for &(a, b) in ranges {
+                                    shadow.resend(a, b);
+                                }
+                                continue;
+                            }
                             if own.is_none() && up.is_none() {
                                 for &(a, b) in ranges {
                                     crate::phase2_prof::inc(crate::phase2_prof::c::COM_COPY_BUF_REGION);
@@ -18004,9 +18027,11 @@ mod w27_host_preludes_tests {
     #[test]
     fn w34_max_host_buffer_bytes_rejects_17gb_before_d3d12() {
         const ABSURD_17GB: u64 = 17_166_237_696; // 0x3_ff30_0000 from bench-20261205-191628.log
-        assert_eq!(MAX_HOST_BUFFER_BYTES, 1 << 30);
+        const WORLD_LOAD_1056MB: u64 = 1_107_296_256; // legitimate GTA VI world-load send::take batch
+        assert_eq!(MAX_HOST_BUFFER_BYTES, 4 << 30);
         assert_eq!(check_host_buffer_size(0), Ok(0));
         assert_eq!(check_host_buffer_size(64 << 20), Ok(64 << 20));
+        assert_eq!(check_host_buffer_size(WORLD_LOAD_1056MB), Ok(WORLD_LOAD_1056MB));
         assert_eq!(check_host_buffer_size(MAX_HOST_BUFFER_BYTES), Ok(MAX_HOST_BUFFER_BYTES));
         assert_eq!(
             check_host_buffer_size(MAX_HOST_BUFFER_BYTES + 1),
