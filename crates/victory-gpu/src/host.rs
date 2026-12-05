@@ -8773,7 +8773,7 @@ impl Host {
             lists.push(Some(body_cmd.clone()));
         }
         if crate::gpu_desc_reloc::enabled()
-            && crate::descriptor::host::has_pending_gpu_reloc()
+            && crate::descriptor::host::flush_small_and_has_gpu_reloc()
             && let Some(reloc_cmd) = flight_preludes.record_gpu_reloc(self)
         {
             lists.insert(0, Some(reloc_cmd));

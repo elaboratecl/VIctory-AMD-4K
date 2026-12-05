@@ -104,6 +104,195 @@ pub(crate) fn native_cbv_256_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_CBV_256").is_some_and(|v| v == "1"))
 }
 
+/// Default minimum queued descriptor slot count required to launch a GPU
+/// `CS_RelocateDescriptors` + `UAV(NULL)` prelude dispatch (`128` slots).
+/// Flights below this threshold flush directly to CPU GPU-BAR in `~1 µs` with
+/// zero GPU compute dispatch and zero `UAV(NULL)` pipeline flush.
+pub const DEFAULT_GPU_RELOC_MIN_BATCH: u32 = 128;
+
+/// Maximum cached system-RAM mirror capacity in `RelocBatchRing` for zero-WC-readback
+/// small-batch CPU BAR flushes (`4,096 × 32 B = 128 KiB` ceiling; default `256 × 32 B = 8 KiB`).
+pub const MAX_SMALL_CPU_MIRROR_SLOTS: usize = 4_096;
+
+/// Minimum batch size (`VICTORY_GPU_DESC_RELOC_MIN_BATCH`, default `128`) before emitting a
+/// GPU `CS_RelocateDescriptors` dispatch + `UAV(NULL)` barrier. `0` forces GPU dispatch for
+/// every non-empty flight.
+pub(crate) fn min_batch() -> u32 {
+    static MIN_BATCH: OnceLock<u32> = OnceLock::new();
+    *MIN_BATCH.get_or_init(|| {
+        std::env::var("VICTORY_GPU_DESC_RELOC_MIN_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(DEFAULT_GPU_RELOC_MIN_BATCH, |n| {
+                n.min(MAX_SMALL_CPU_MIRROR_SLOTS as u32)
+            })
+    })
+}
+
+/// Resident table entry flag: backing memory is `in_place` / ReBAR direct-mapped.
+pub const RESIDENT_FLAG_IN_PLACE: u32 = 1 << 0;
+/// Resident table entry flag: backing memory is a clean non-GPU-written read-only shadow.
+pub const RESIDENT_FLAG_CLEAN_RO: u32 = 1 << 1;
+
+/// One clean, already-mapped Xbox VA range cached in [`GpuPtResidentTable`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuPtResidentEntry {
+    pub xbox_va_base: u64,
+    pub xbox_va_end: u64,
+    pub pc_gpuva_base: u64,
+    pub shadow_id: u64,
+    pub refresh_gen: u64,
+    pub table_gen: u64,
+    pub flags: u32,
+}
+
+struct ResidentSlot {
+    /// Lock-free seqlock sequence counter: `0` = empty, odd = writer active, even = stable.
+    seq: AtomicU64,
+    entry: std::cell::UnsafeCell<GpuPtResidentEntry>,
+}
+
+/// Compact lock-free direct-mapped cache (`256` slots, keyed by `(xbox_va >> 16)`) of clean,
+/// non-GPU-written `(xbox_va_base, xbox_va_end, pc_gpuva_base, shadow_id, refresh_gen)` ranges
+/// already mapped in [`GpuPageTable`].
+///
+/// Readers are 100% wait-free (seqlock `Acquire` verify + single `AtomicU64` table generation);
+/// writers use a non-blocking CAS so contending worker threads never block each other.
+pub struct GpuPtResidentTable {
+    table_gen: AtomicU64,
+    slots: Box<[ResidentSlot; Self::LEN]>,
+}
+
+// SAFETY: `ResidentSlot::entry` is only written while `seq` is odd (exclusive writer via CAS)
+// and read with seqlock verification (`s1 == s2 && (s1 & 1) == 0`).
+unsafe impl Send for GpuPtResidentTable {}
+unsafe impl Sync for GpuPtResidentTable {}
+
+impl Default for GpuPtResidentTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuPtResidentTable {
+    pub const LEN: usize = 256;
+
+    pub fn new() -> Self {
+        let slots: Box<[ResidentSlot]> = (0..Self::LEN)
+            .map(|_| ResidentSlot {
+                seq: AtomicU64::new(0),
+                entry: std::cell::UnsafeCell::new(GpuPtResidentEntry::default()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let slots: Box<[ResidentSlot; Self::LEN]> =
+            slots.try_into().unwrap_or_else(|_| unreachable!());
+        Self {
+            table_gen: AtomicU64::new(1),
+            slots,
+        }
+    }
+
+    #[inline(always)]
+    fn slot_index(xbox_va: u64) -> usize {
+        ((xbox_va >> PAGE_SHIFT) as usize) & (Self::LEN - 1)
+    }
+
+    /// Current table invalidation generation (bumped whenever any page-table region is unmapped).
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.table_gen.load(Ordering::Acquire)
+    }
+
+    /// O(1) invalidation of all cached resident ranges (single atomic increment).
+    #[inline(always)]
+    pub fn invalidate(&self) {
+        self.table_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Non-blocking insert of a proven clean, already-mapped range for the page containing `hit_va`.
+    #[inline]
+    pub fn insert(
+        &self,
+        hit_va: u64,
+        xbox_va_base: u64,
+        xbox_va_end: u64,
+        pc_gpuva_base: u64,
+        shadow_id: u64,
+        refresh_gen: u64,
+        flags: u32,
+    ) {
+        if xbox_va_end <= xbox_va_base || hit_va < xbox_va_base || hit_va >= xbox_va_end {
+            return;
+        }
+        let tgen = self.table_gen.load(Ordering::Acquire);
+        let slot = &self.slots[Self::slot_index(hit_va)];
+        let s = slot.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return;
+        }
+        let odd = s.wrapping_add(1);
+        if slot
+            .seq
+            .compare_exchange(s, odd, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: `odd` grants exclusive write access to `slot.entry` until `odd + 1` Release store.
+        unsafe {
+            *slot.entry.get() = GpuPtResidentEntry {
+                xbox_va_base,
+                xbox_va_end,
+                pc_gpuva_base,
+                shadow_id,
+                refresh_gen,
+                table_gen: tgen,
+                flags,
+            };
+        }
+        let mut even = odd.wrapping_add(1);
+        if even == 0 {
+            even = 2;
+        }
+        slot.seq.store(even, Ordering::Release);
+    }
+
+    /// Wait-free O(1) lookup for `[xbox_va, xbox_va + req_len)` validated against
+    /// `cur_refresh_gen` and this table's invalidation generation.
+    #[inline]
+    pub fn lookup(
+        &self,
+        xbox_va: u64,
+        req_len: u64,
+        cur_refresh_gen: u64,
+    ) -> Option<GpuPtResidentEntry> {
+        let end = xbox_va.checked_add(req_len.max(1))?;
+        let tgen = self.table_gen.load(Ordering::Acquire);
+        let slot = &self.slots[Self::slot_index(xbox_va)];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        // SAFETY: POD copy verified by seqlock `s1 == s2` below.
+        let entry = unsafe { *slot.entry.get() };
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = slot.seq.load(Ordering::Relaxed);
+        if s1 != s2 {
+            return None;
+        }
+        if entry.table_gen == tgen
+            && entry.refresh_gen == cur_refresh_gen
+            && xbox_va >= entry.xbox_va_base
+            && end <= entry.xbox_va_end
+        {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+}
+
 /// One 16-byte L2 leaf entry in the 2-level GPU Page Table (covers one 64 KiB Xbox page).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -858,6 +1047,227 @@ pub fn relocate_descriptors_cpu_ref(
     }
 }
 
+/// Streams a single 32-byte hardware descriptor to `dst_ptr` (shader-visible GPU-BAR).
+#[inline(always)]
+unsafe fn write_bar_32(dst_ptr: usize, rec: [u8; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if (dst_ptr & 31) == 0 && std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            unsafe fn store_nt_32(dst: usize, rec: [u8; 32]) {
+                use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+                // SAFETY: `rec` is 32 valid bytes and `dst` is 32-byte aligned verified BAR memory.
+                unsafe {
+                    let v = _mm256_loadu_si256(rec.as_ptr().cast::<__m256i>());
+                    _mm256_stream_si256(dst as *mut __m256i, v);
+                }
+            }
+            // SAFETY: AVX2 checked and `dst_ptr` is 32B-aligned verified BAR memory.
+            unsafe { store_nt_32(dst_ptr, rec) };
+            return;
+        }
+    }
+    // SAFETY: caller guarantees `dst_ptr` points to a valid 32-byte GPU-BAR descriptor slot.
+    unsafe {
+        std::ptr::copy_nonoverlapping(rec.as_ptr(), dst_ptr as *mut u8, 32);
+    }
+}
+
+/// Translates `slots` on CPU using `pt` + `params` and writes exact 32-byte AMD RDNA2
+/// hardware `s#` descriptors directly into host-visible shader-visible GPU-BAR (`rec_base`),
+/// matching `CS_RelocateDescriptors` and [`relocate_descriptors_cpu_ref`] bit-for-bit.
+///
+/// Emits `_mm_sfence()` after writing so WC buffers are globally visible before GPU submission,
+/// allowing tiny flights (`< VICTORY_GPU_DESC_RELOC_MIN_BATCH`) to skip `CS_RelocateDescriptors`
+/// and `UAV(NULL)` entirely.
+///
+/// # Safety
+/// `rec_base` must be the verified linear 32B/slot CPU-mapped BAR base of a live shader-visible
+/// `ID3D12DescriptorHeap` with at least `heap_slot_limit` main slots (and, when `emit_twins` is
+/// set in `params`, at least `params.twin_base_slot + heap_slot_limit` total slots).
+pub unsafe fn relocate_slots_to_cpu_bar(
+    slots: &[XboxDescSlot],
+    pt: &GpuPageTable,
+    params: &RelocParams,
+    rec_base: usize,
+    heap_slot_limit: u32,
+) {
+    if slots.is_empty() || rec_base == 0 || heap_slot_limit == 0 {
+        return;
+    }
+    let native_cbv_256 = (params.reloc_flags & RELOC_FLAG_NATIVE_CBV_256) != 0;
+    let emit_twins = (params.reloc_flags & RELOC_FLAG_EMIT_TWINS) != 0;
+    let raw_4b_ok = (params.reloc_flags & RELOC_FLAG_RAW_4B_OK) != 0;
+    let cbv_flags_valid = (params.reloc_flags & RELOC_FLAG_CBV_FLAGS_VALID) != 0;
+    let align_mask: u64 = if raw_4b_ok { 3 } else { 15 };
+
+    let words_to_bytes = |w: [u32; 8]| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..8 {
+            out[4 * i..4 * i + 4].copy_from_slice(&w[i].to_le_bytes());
+        }
+        out
+    };
+    let null_cbv = words_to_bytes(params.null_cbv_words);
+    let null_raw = words_to_bytes(params.null_raw_words);
+    let null_view = words_to_bytes(params.null_view_words);
+    let cbv_stride_hi = u64::from(params.cbv_stride_hi_w1) << 32;
+    let twin_base = params.twin_base_slot as usize;
+    let limit = heap_slot_limit as usize;
+
+    let write_main = |dst_slot: usize, rec: [u8; 32]| {
+        // SAFETY: `dst_slot < heap_slot_limit` verified before calling.
+        unsafe { write_bar_32(rec_base + dst_slot * 32, rec) };
+    };
+    let write_twin = |dst_slot: usize, rec: [u8; 32]| {
+        if emit_twins {
+            // SAFETY: `dst_slot < heap_slot_limit` and caller guarantees twin bank bounds.
+            unsafe { write_bar_32(rec_base + (twin_base + dst_slot) * 32, rec) };
+        }
+    };
+
+    for (idx, slot) in slots.iter().enumerate() {
+        let dst_slot = if slot.dst_slot_override == DST_SLOT_LINEAR {
+            (params.dst_base_slot as usize) + idx
+        } else {
+            slot.dst_slot_override as usize
+        };
+        if dst_slot >= limit {
+            continue;
+        }
+        let kind = SlotKind::from_u32(slot.kind_and_flags);
+        let xbox_va = slot.xbox_va();
+
+        match kind {
+            SlotKind::TexturePassthrough | SlotKind::SamplerOrUnsupported => {}
+            SlotKind::Null => {
+                write_main(dst_slot, null_view);
+                write_twin(dst_slot, null_raw);
+            }
+            SlotKind::Cbv => {
+                let want_cbv = constant_bytes(slot.size_or_records);
+                if xbox_va == 0 || want_cbv == 0 {
+                    write_main(dst_slot, null_cbv);
+                    if !native_cbv_256 {
+                        write_twin(dst_slot, null_raw);
+                    }
+                    continue;
+                }
+                let Some((pc_gpu, avail_bytes, _)) = pt.lookup(xbox_va) else {
+                    write_main(dst_slot, null_cbv);
+                    if !native_cbv_256 {
+                        write_twin(dst_slot, null_raw);
+                    }
+                    continue;
+                };
+                let cbv_size = if (pc_gpu & 255) == 0 {
+                    want_cbv.min(avail_bytes & !255)
+                } else {
+                    0
+                };
+                if native_cbv_256 {
+                    if cbv_size >= want_cbv && cbv_size > 0 && cbv_flags_valid {
+                        write_main(
+                            dst_slot,
+                            make_amd_buffer_rec(
+                                pc_gpu | cbv_stride_hi,
+                                cbv_size >> 4,
+                                params.cbv_word3_flags,
+                            ),
+                        );
+                    } else {
+                        write_main(dst_slot, null_cbv);
+                    }
+                } else {
+                    let raw_bytes = want_cbv.min(avail_bytes) & !3;
+                    if (pc_gpu & align_mask) != 0 || raw_bytes == 0 {
+                        write_main(dst_slot, null_cbv);
+                        write_twin(dst_slot, null_raw);
+                        continue;
+                    }
+                    if cbv_size > 0 && cbv_flags_valid {
+                        write_main(
+                            dst_slot,
+                            make_amd_buffer_rec(
+                                pc_gpu | cbv_stride_hi,
+                                cbv_size >> 4,
+                                params.cbv_word3_flags,
+                            ),
+                        );
+                    } else {
+                        write_main(dst_slot, null_cbv);
+                    }
+                    write_twin(dst_slot, make_amd_buffer_rec(pc_gpu, raw_bytes, params.raw_srv_flags));
+                }
+            }
+            SlotKind::PlacedBufferSrv => {
+                if xbox_va == 0 || slot.size_or_records < 4 {
+                    write_main(dst_slot, null_raw);
+                    write_twin(dst_slot, null_raw);
+                    continue;
+                }
+                let Some((pc_gpu, avail_bytes, _)) = pt.lookup(xbox_va) else {
+                    write_main(dst_slot, null_raw);
+                    write_twin(dst_slot, null_raw);
+                    continue;
+                };
+                let strict_oob = (slot.kind_and_flags & SLOT_FLAG_STRICT_OOB) != 0;
+                if strict_oob && slot.size_or_records > avail_bytes {
+                    write_main(dst_slot, null_raw);
+                    write_twin(dst_slot, null_raw);
+                    continue;
+                }
+                let bytes = slot.size_or_records.min(avail_bytes) & !3;
+                if (pc_gpu & align_mask) != 0 || bytes == 0 {
+                    write_main(dst_slot, null_raw);
+                    write_twin(dst_slot, null_raw);
+                    continue;
+                }
+                let rec = make_amd_buffer_rec(pc_gpu, bytes, params.raw_srv_flags);
+                write_main(dst_slot, rec);
+                write_twin(dst_slot, rec);
+            }
+            SlotKind::TypedBuffer => {
+                if xbox_va == 0 || slot.size_or_records == 0 {
+                    write_main(dst_slot, null_raw);
+                    write_twin(dst_slot, null_raw);
+                    continue;
+                }
+                let Some((pc_gpu, avail_bytes, _)) = pt.lookup(xbox_va) else {
+                    write_main(dst_slot, null_raw);
+                    write_twin(dst_slot, null_raw);
+                    continue;
+                };
+                let (recs, raw_bytes) = if slot.typed_byte_stride > 0 {
+                    let max_recs = avail_bytes / slot.typed_byte_stride;
+                    let recs = slot.size_or_records.min(max_recs);
+                    (recs, recs.wrapping_mul(slot.typed_byte_stride) & !3)
+                } else {
+                    let recs = slot.size_or_records.min(avail_bytes);
+                    (recs, recs & !3)
+                };
+                if recs == 0 {
+                    write_main(dst_slot, null_raw);
+                    write_twin(dst_slot, null_raw);
+                    continue;
+                }
+                let word1_hi = u64::from(slot.va_hi_and_stride & 0xFFFF_0000) << 32;
+                write_main(dst_slot, make_amd_buffer_rec(pc_gpu | word1_hi, recs, slot.rdna2_word3));
+                if (pc_gpu & align_mask) == 0 && raw_bytes > 0 {
+                    write_twin(dst_slot, make_amd_buffer_rec(pc_gpu, raw_bytes, params.raw_srv_flags));
+                } else {
+                    write_twin(dst_slot, null_raw);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` orders non-temporal WC BAR stores before GPU submission.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
 /// FXC-safe `cs_5_1` Compute Shader `CS_RelocateDescriptors` (`[numthreads(64, 1, 1)]`).
 ///
 /// Strictly zero `groupshared`, zero `GroupMemoryBarrierWithGroupSync()`, and
@@ -1467,7 +1877,7 @@ pub mod d3d12 {
     const FALLBACK_MASK_BYTES: u64 = ((RELOC_RING_CAPACITY_SLOTS as u64).div_ceil(32)) * 4;
     const RELOC_RING_WRAP_THRESHOLD: u32 = RELOC_RING_CAPACITY_SLOTS - RELOC_RING_SLOTS_PER_FRAME;
 
-    fn create_buffer(
+    pub(super) fn create_buffer(
         device: &ID3D12Device,
         heap_type: D3D12_HEAP_TYPE,
         size_bytes: u64,
@@ -1569,18 +1979,76 @@ pub mod d3d12 {
         used_cbv_slots: usize,
     }
 
+    /// RAII batch reservation inside [`RelocBatchRing`], holding `write_gate.read()` until
+    /// dropped so the caller can write `count` contiguous `XboxDescSlot` entries directly
+    /// with ONE lock acquisition and ONE atomic CAS per descriptor table.
+    pub struct RelocBatchReservation<'a> {
+        _guard: std::sync::RwLockReadGuard<'a, ()>,
+        start_idx: u32,
+        ptr: *mut XboxDescSlot,
+        mirror_ptr: Option<*mut XboxDescSlot>,
+        count: u32,
+    }
+
+    impl RelocBatchReservation<'_> {
+        #[inline(always)]
+        pub fn start_index(&self) -> u32 {
+            self.start_idx
+        }
+
+        #[inline(always)]
+        pub fn len(&self) -> u32 {
+            self.count
+        }
+
+        #[inline(always)]
+        pub fn is_empty(&self) -> bool {
+            self.count == 0
+        }
+
+        #[inline(always)]
+        pub fn as_mut_ptr(&mut self) -> *mut XboxDescSlot {
+            self.ptr
+        }
+
+        /// Copies `slots` (length must equal `self.len()`) into the reserved GPU `UPLOAD`
+        /// ring slice and, when within the small-batch threshold, into the L1-cached CPU mirror.
+        #[inline]
+        pub fn write_slice(&mut self, slots: &[XboxDescSlot]) {
+            debug_assert_eq!(slots.len(), self.count as usize);
+            let n = slots.len().min(self.count as usize);
+            if n == 0 {
+                return;
+            }
+            // SAFETY: `[start_idx, start_idx + count)` is uniquely reserved under `_guard`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(slots.as_ptr(), self.ptr, n);
+                if let Some(mp) = self.mirror_ptr {
+                    std::ptr::copy_nonoverlapping(slots.as_ptr(), mp, n);
+                }
+            }
+        }
+    }
+
     /// Fence-gated per-flight `UPLOAD` ring (`262,144 × 32B = 8 MiB` contiguous slot ring +
     /// `512 × 256B = 128 KiB` CBV ring) allocating disjoint `[flight_start..flight_end)`
     /// sub-slices per submission flight so 26+ flights/frame × 3 frames in flight NEVER
     /// overwrite in-flight GPU input slots or `RelocParams` CBVs before their flight fence lands.
     ///
     /// Parallel recording threads acquire `write_gate.read()` (shared Windows SRWLOCK, ~5 ns)
-    /// and reserve disjoint slots atomically via CAS; `take_pending_slice()` acquires
+    /// ONCE per descriptor table (`reserve_batch` / `enqueue_batch`) and reserve disjoint slots
+    /// atomically via CAS; `take_pending_slice()` / `drain_small_batch_cpu()` acquires
     /// `write_gate.write()` once per flight (~50 ns) so every in-flight 32-byte slot write
-    /// completes before the GPU command list references `[flight_start..flight_end)`.
+    /// completes before the GPU command list or CPU BAR flush reads `[flight_start..flight_end)`.
     pub struct RelocBatchRing {
         slots_buf: MappedUploadBuffer,
         cbv_buf: MappedUploadBuffer,
+        /// Cached system-RAM mirror of the first `small_mirror_len` slots of the current flight
+        /// so `< min_batch` flights flush directly to CPU BAR in `< 1 µs` with ZERO slow
+        /// write-combined `UPLOAD`-heap readbacks.
+        _small_mirror: Box<[XboxDescSlot]>,
+        small_mirror_ptr: *mut XboxDescSlot,
+        small_mirror_len: usize,
         write_gate: RwLock<()>,
         ring_head: AtomicU32,
         ring_write: AtomicU32,
@@ -1589,20 +2057,29 @@ pub mod d3d12 {
     }
 
     // SAFETY: `MappedUploadBuffer` is `Send + Sync`, concurrent writers reserve disjoint
-    // slot indices inside `[ring_head, ring_limit)` under `write_gate.read()`, and
-    // `take_pending_slice` / `reclaim` serialize cursor/wrap transitions under `write_gate.write()`.
+    // slot indices inside `[ring_head, ring_limit)` (and disjoint `[cur - head, end - head)`
+    // in `small_mirror`) under `write_gate.read()`, and `take_pending_slice` /
+    // `drain_small_batch_cpu` / `reclaim` serialize cursor/wrap transitions under `write_gate.write()`.
     unsafe impl Send for RelocBatchRing {}
     unsafe impl Sync for RelocBatchRing {}
 
     impl RelocBatchRing {
-        /// Allocates the persistently mapped `8 MiB` contiguous `UPLOAD` slot ring and
-        /// `512 × 256B = 128 KiB` `RelocParams` CBV upload ring.
+        /// Allocates the persistently mapped `8 MiB` contiguous `UPLOAD` slot ring,
+        /// `512 × 256B = 128 KiB` `RelocParams` CBV upload ring, and small L1-cached CPU mirror.
         pub fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
             let slot_bytes = (RELOC_RING_CAPACITY_SLOTS as usize) * size_of::<XboxDescSlot>();
             let cbv_bytes = RELOC_MAX_INFLIGHT_DISPATCHES * 256;
+            let mirror_cap = (min_batch() as usize)
+                .max(256)
+                .min(MAX_SMALL_CPU_MIRROR_SLOTS);
+            let mut small_mirror = vec![XboxDescSlot::default(); mirror_cap].into_boxed_slice();
+            let small_mirror_ptr = small_mirror.as_mut_ptr();
             Ok(Self {
                 slots_buf: MappedUploadBuffer::new(device, slot_bytes)?,
                 cbv_buf: MappedUploadBuffer::new(device, cbv_bytes)?,
+                _small_mirror: small_mirror,
+                small_mirror_ptr,
+                small_mirror_len: mirror_cap,
                 write_gate: RwLock::new(()),
                 ring_head: AtomicU32::new(0),
                 ring_write: AtomicU32::new(0),
@@ -1616,12 +2093,66 @@ pub mod d3d12 {
             })
         }
 
+        /// Reserves a contiguous slice of `count` slots in the active flight's `UPLOAD` ring
+        /// with ONE `write_gate.read()` and ONE atomic CAS.
+        #[inline]
+        pub fn reserve_batch(&self, count: u32) -> Option<RelocBatchReservation<'_>> {
+            let guard = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
+            if count == 0 {
+                return Some(RelocBatchReservation {
+                    _guard: guard,
+                    start_idx: self.ring_write.load(Ordering::Relaxed),
+                    ptr: self.slots_buf.ptr.cast::<XboxDescSlot>(),
+                    mirror_ptr: None,
+                    count: 0,
+                });
+            }
+            let head = self.ring_head.load(Ordering::Relaxed);
+            let limit = self.ring_limit.load(Ordering::Acquire);
+            let mut cur = self.ring_write.load(Ordering::Relaxed);
+            loop {
+                let end = cur.checked_add(count)?;
+                if end > limit {
+                    return None;
+                }
+                match self.ring_write.compare_exchange_weak(
+                    cur,
+                    end,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let rel_start = cur.saturating_sub(head) as usize;
+                        let rel_end = rel_start + (count as usize);
+                        // SAFETY: `[cur, end)` is uniquely reserved inside `[0, RELOC_RING_CAPACITY_SLOTS)`
+                        // and `[rel_start, rel_end)` is uniquely reserved inside `small_mirror` when in bounds.
+                        let ptr = unsafe { self.slots_buf.ptr.cast::<XboxDescSlot>().add(cur as usize) };
+                        let mirror_ptr = if rel_end <= self.small_mirror_len {
+                            // SAFETY: `rel_start + count <= self.small_mirror_len`.
+                            Some(unsafe { self.small_mirror_ptr.add(rel_start) })
+                        } else {
+                            None
+                        };
+                        return Some(RelocBatchReservation {
+                            _guard: guard,
+                            start_idx: cur,
+                            ptr,
+                            mirror_ptr,
+                            count,
+                        });
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
         /// Reserves and writes one 32-byte `XboxDescSlot` into the current flight's sub-slice
         /// of the `8 MiB` `UPLOAD` ring. Returns `Some(ring_slot_idx)` on success, or `None`
         /// if the fence-gated ring has no free space ahead of the oldest in-flight flight.
         #[inline]
         pub fn enqueue(&self, slot: XboxDescSlot) -> Option<u32> {
             let _wg = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
+            let head = self.ring_head.load(Ordering::Relaxed);
             let limit = self.ring_limit.load(Ordering::Acquire);
             let mut cur = self.ring_write.load(Ordering::Relaxed);
             loop {
@@ -1635,6 +2166,7 @@ pub mod d3d12 {
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
+                        let rel = cur.saturating_sub(head) as usize;
                         // SAFETY: `cur` is uniquely reserved in `[ring_head, limit) <= RELOC_RING_CAPACITY_SLOTS`
                         // and `_wg` ensures this write finishes before `take_pending_slice` submits it.
                         unsafe {
@@ -1643,6 +2175,9 @@ pub mod d3d12 {
                                 .cast::<XboxDescSlot>()
                                 .add(cur as usize)
                                 .write(slot);
+                            if rel < self.small_mirror_len {
+                                self.small_mirror_ptr.add(rel).write(slot);
+                            }
                         }
                         return Some(cur);
                     }
@@ -1652,40 +2187,49 @@ pub mod d3d12 {
         }
 
         /// Atomically reserves and copies `slots` into the current flight's sub-slice of
-        /// the `8 MiB` `UPLOAD` ring. Returns `Some(first_ring_slot_idx)` or `None` if full.
+        /// the `8 MiB` `UPLOAD` ring with ONE `write_gate.read()` and ONE CAS.
+        /// Returns `Some(first_ring_slot_idx)` or `None` if full.
         pub fn enqueue_batch(&self, slots: &[XboxDescSlot]) -> Option<u32> {
             if slots.is_empty() {
                 return Some(0);
             }
             let n = u32::try_from(slots.len()).ok()?;
-            let _wg = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
-            let limit = self.ring_limit.load(Ordering::Acquire);
-            let mut cur = self.ring_write.load(Ordering::Relaxed);
-            loop {
-                let end = cur.checked_add(n)?;
-                if end > limit {
-                    return None;
-                }
-                match self.ring_write.compare_exchange_weak(
-                    cur,
-                    end,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        // SAFETY: `[cur, end)` is uniquely reserved inside `[0, RELOC_RING_CAPACITY_SLOTS)`.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                slots.as_ptr(),
-                                self.slots_buf.ptr.cast::<XboxDescSlot>().add(cur as usize),
-                                slots.len(),
-                            );
-                        }
-                        return Some(cur);
-                    }
-                    Err(actual) => cur = actual,
-                }
+            let mut res = self.reserve_batch(n)?;
+            res.write_slice(slots);
+            Some(res.start_index())
+        }
+
+        /// Alias for [`Self::enqueue_batch`] for slice-oriented callers.
+        #[inline]
+        pub fn enqueue_slice(&self, slots: &[XboxDescSlot]) -> Option<u32> {
+            self.enqueue_batch(slots)
+        }
+
+        /// If the pending flight has `0 < count < max_slots_exclusive` slots (and fits inside
+        /// the L1-cached CPU mirror), invokes `f` with the cached slice and rewinds `ring_write`
+        /// back to `ring_head` so ZERO GPU ring slots, ZERO CBV slots, and ZERO WC readbacks occur.
+        /// Returns the number of slots drained on CPU (`0` if empty or `>= max_slots_exclusive`).
+        pub fn drain_small_batch_cpu<F>(&self, max_slots_exclusive: u32, mut f: F) -> u32
+        where
+            F: FnMut(&[XboxDescSlot]),
+        {
+            if max_slots_exclusive == 0 {
+                return 0;
             }
+            let cap = max_slots_exclusive.min(self.small_mirror_len as u32);
+            let _wg = self.write_gate.write().unwrap_or_else(|e| e.into_inner());
+            let start = self.ring_head.load(Ordering::Relaxed);
+            let end = self.ring_write.load(Ordering::Relaxed);
+            let count = end.saturating_sub(start);
+            if count == 0 || count >= cap {
+                return 0;
+            }
+            // SAFETY: `write_gate.write()` excludes all writers and `count < cap <= small_mirror_len`.
+            let slice = unsafe { std::slice::from_raw_parts(self.small_mirror_ptr, count as usize) };
+            f(slice);
+            // Rewind cursor to `start`: this flight consumed 0 GPU ring slots and 0 CBV slots.
+            self.ring_write.store(start, Ordering::Release);
+            count
         }
 
         /// Number of slots currently queued for the next flight prelude dispatch.
@@ -2011,11 +2555,14 @@ pub mod d3d12 {
         pipeline: RelocatorPipeline,
         profile: AmdDriverProfile,
         ring: RelocBatchRing,
+        resident_table: GpuPtResidentTable,
         pt_state: Mutex<GpuPageTableState>,
         _fallback_mask_vram: ID3D12Resource,
         fallback_mask_gpu: u64,
         total_slots: AtomicU64,
         total_dispatches: AtomicU64,
+        total_small_cpu_flushes: AtomicU64,
+        total_small_cpu_slots: AtomicU64,
     }
 
     // SAFETY: D3D12 devices/pipelines/resources are free-threaded; `ring` uses lock-free
@@ -2086,12 +2633,21 @@ pub mod d3d12 {
                 pipeline,
                 profile,
                 ring,
+                resident_table: GpuPtResidentTable::new(),
                 pt_state: Mutex::new(pt_state),
                 _fallback_mask_vram: fallback_mask_vram,
                 fallback_mask_gpu,
                 total_slots: AtomicU64::new(0),
                 total_dispatches: AtomicU64::new(0),
+                total_small_cpu_flushes: AtomicU64::new(0),
+                total_small_cpu_slots: AtomicU64::new(0),
             })
+        }
+
+        /// Wait-free shared cache of clean, already-mapped GPU page-table ranges.
+        #[inline(always)]
+        pub fn resident_table(&self) -> &GpuPtResidentTable {
+            &self.resident_table
         }
 
         /// Registers `[xbox_va, xbox_va + size_bytes) -> [pc_gpuva, pc_gpuva + size_bytes)`
@@ -2111,6 +2667,7 @@ pub mod d3d12 {
                 .unwrap_or_else(|e| e.into_inner())
                 .pt
                 .unmap_region(xbox_va, size_bytes);
+            self.resident_table.invalidate();
         }
 
         /// Lock-free enqueue of one 32-byte `XboxDescSlot` into the active frame's `RelocBatchRing`.
@@ -2119,10 +2676,108 @@ pub mod d3d12 {
             self.ring.enqueue(slot)
         }
 
+        /// Lock-free batch reservation of `count` slots in the active flight's `RelocBatchRing`
+        /// (1 `RwLock::read()` + 1 CAS per descriptor table).
+        #[inline]
+        pub fn reserve_batch(&self, count: u32) -> Option<RelocBatchReservation<'_>> {
+            self.ring.reserve_batch(count)
+        }
+
         /// Lock-free batch enqueue of packed `XboxDescSlot` records into the active frame's ring.
         #[inline]
         pub fn enqueue_batch(&self, slots: &[XboxDescSlot]) -> Option<u32> {
             self.ring.enqueue_batch(slots)
+        }
+
+        /// Alias for [`Self::enqueue_batch`].
+        #[inline]
+        pub fn enqueue_slice(&self, slots: &[XboxDescSlot]) -> Option<u32> {
+            self.ring.enqueue_slice(slots)
+        }
+
+        /// Cumulative `(small_cpu_flushes, small_cpu_slots)` drained directly to CPU BAR
+        /// without launching a GPU compute dispatch or `UAV(NULL)` barrier.
+        #[inline]
+        pub fn small_cpu_stats(&self) -> (u64, u64) {
+            (
+                self.total_small_cpu_flushes.load(Ordering::Relaxed),
+                self.total_small_cpu_slots.load(Ordering::Relaxed),
+            )
+        }
+
+        /// Translates `slots` on CPU and writes them directly into host-visible shader-visible
+        /// GPU-BAR (`rec_base`), matching `CS_RelocateDescriptors` bit-for-bit.
+        ///
+        /// # Safety
+        /// `rec_base` must be the verified linear 32B/slot BAR base of a live shader-visible
+        /// descriptor heap covering `heap_slot_limit` main slots (plus `twin_base_slot` twin
+        /// slots when `emit_twins` is true).
+        pub unsafe fn flush_slice_cpu_bar(
+            &self,
+            slots: &[XboxDescSlot],
+            rec_base: usize,
+            heap_slot_limit: u32,
+            twin_base_slot: u32,
+            emit_twins: bool,
+            native_cbv_256: bool,
+        ) {
+            if slots.is_empty() || rec_base == 0 || heap_slot_limit == 0 {
+                return;
+            }
+            let st = self.pt_state.lock().unwrap_or_else(|e| e.into_inner());
+            let l2_entries = (st.pt.l2.len() as u32)
+                .min(st.pt_l2_capacity_blocks * (L2_BLOCK_ENTRIES as u32));
+            let params = RelocParams::build(
+                &self.profile,
+                slots.len() as u32,
+                0,
+                twin_base_slot,
+                l2_entries,
+                native_cbv_256,
+                emit_twins,
+                emit_twins,
+            );
+            // SAFETY: caller upholds `rec_base` and `heap_slot_limit` invariants.
+            unsafe {
+                relocate_slots_to_cpu_bar(slots, &st.pt, &params, rec_base, heap_slot_limit);
+            }
+        }
+
+        /// If `0 < pending < min_batch`, drains the pending flight from the L1-cached CPU mirror
+        /// directly into `rec_base` on CPU in `~1 µs`, skipping `CS_RelocateDescriptors` and
+        /// `UAV(NULL)` entirely. Returns the number of slots flushed on CPU (`0` if empty or
+        /// `>= min_batch`, in which case the caller should emit a GPU prelude dispatch).
+        ///
+        /// # Safety
+        /// Same `rec_base` and `heap_slot_limit` invariants as [`Self::flush_slice_cpu_bar`].
+        pub unsafe fn flush_small_cpu_bar(
+            &self,
+            rec_base: usize,
+            heap_slot_limit: u32,
+            twin_base_slot: u32,
+            emit_twins: bool,
+            native_cbv_256: bool,
+            min_batch: u32,
+        ) -> u32 {
+            let flushed = self.ring.drain_small_batch_cpu(min_batch, |slots| {
+                // SAFETY: caller upholds `rec_base` and `heap_slot_limit` invariants.
+                unsafe {
+                    self.flush_slice_cpu_bar(
+                        slots,
+                        rec_base,
+                        heap_slot_limit,
+                        twin_base_slot,
+                        emit_twins,
+                        native_cbv_256,
+                    );
+                }
+            });
+            if flushed > 0 {
+                self.total_slots.fetch_add(u64::from(flushed), Ordering::Relaxed);
+                self.total_small_cpu_flushes.fetch_add(1, Ordering::Relaxed);
+                self.total_small_cpu_slots.fetch_add(u64::from(flushed), Ordering::Relaxed);
+            }
+            flushed
         }
 
         /// Number of slots currently queued for the next [`Self::record_prelude`] dispatch.
@@ -4511,6 +5166,198 @@ void main() {
 
         eprintln!(
             "LEAP2_32_RAPID_FLIGHTS_LIVE_OK: 32 flights (262,144 slots = full 8 MiB ring wrap, 24 simultaneous in-flight + partial fence reclaim -> wrap -> 8 wrapped flights) | 0 overwrites, 0 byte diffs, all 32 consumer shader outputs & 128 BAR main+twin descriptors 100% EXACT!"
+        );
+    }
+
+    #[test]
+    fn test_gpu_pt_resident_table_and_reserve_batch() {
+        let rt = GpuPtResidentTable::new();
+        assert_eq!(rt.lookup(0x10_0000, 256, 1), None);
+
+        rt.insert(
+            0x10_0000,
+            0x10_0000,
+            0x30_0000,
+            0x20_0000_0000,
+            42,
+            7,
+            RESIDENT_FLAG_IN_PLACE,
+        );
+        let hit = rt.lookup(0x10_0100, 512, 7).expect("must hit cached page");
+        assert_eq!(hit.shadow_id, 42);
+        assert_eq!(hit.pc_gpuva_base, 0x20_0000_0000);
+        assert_eq!(hit.flags, RESIDENT_FLAG_IN_PLACE);
+        // Stale refresh_gen must miss.
+        assert_eq!(rt.lookup(0x10_0100, 512, 8), None);
+        // Out-of-bounds length must miss.
+        assert_eq!(rt.lookup(0x10_0000, 0x20_0001, 7), None);
+        // O(1) table invalidation must clear all entries immediately.
+        rt.invalidate();
+        assert_eq!(rt.lookup(0x10_0100, 512, 7), None);
+    }
+
+    #[test]
+    fn test_small_batch_cpu_bar_zero_byte_diffs_live_rx6800() {
+        let Some(mut gpu) = TestGpu::open_hw(false) else {
+            eprintln!("SKIP: no hardware D3D12 GPU");
+            return;
+        };
+        if gpu.vendor_id != 0x1002 {
+            eprintln!("SKIP: non-AMD GPU ({})", gpu.name);
+            return;
+        }
+        let Some(profile) = probe_amd_driver_profile(&gpu.device) else {
+            eprintln!("SKIP: AMD driver profile probe unavailable");
+            return;
+        };
+
+        const SLOTS: u32 = 512;
+        const TWIN_BASE: u32 = 256;
+        const XBOX_BASE: u64 = 0x05_0000_0000;
+        const ARENA_BYTES: u64 = 256 * 1024;
+
+        let make_sv_heap = |device: &ID3D12Device| -> (ID3D12DescriptorHeap, u64, usize) {
+            unsafe {
+                let h: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: SLOTS,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .expect("sv heap");
+                let gpu_va = h.GetGPUDescriptorHandleForHeapStart().ptr;
+                let cpu_start = h.GetCPUDescriptorHandleForHeapStart().ptr;
+                let (rec, _sec) = probe_amd_linear_bases(cpu_start, 32, &[0, 1, 255, 256, 511])
+                    .expect("probe_amd_linear_bases");
+                (h, gpu_va, rec)
+            }
+        };
+
+        let (_heap_gpu, sv_gpu_va, sv_gpu_rec) = make_sv_heap(&gpu.device);
+        let (_heap_cpu, _sv_cpu_va, sv_cpu_rec) = make_sv_heap(&gpu.device);
+
+        // Pre-fill both heaps with identical sentinel bytes to prove untouched slots stay identical.
+        let sentinel = [0xA5u8; 32];
+        for i in 0..SLOTS as usize {
+            unsafe {
+                std::ptr::copy_nonoverlapping(sentinel.as_ptr(), (sv_gpu_rec + i * 32) as *mut u8, 32);
+                std::ptr::copy_nonoverlapping(sentinel.as_ptr(), (sv_cpu_rec + i * 32) as *mut u8, 32);
+            }
+        }
+
+        let backing = create_buffer(
+            &gpu.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            ARENA_BYTES,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+        .expect("backing buf");
+        let backing_gpu = unsafe { backing.GetGPUVirtualAddress() };
+
+        let engine_gpu = GpuRelocEngine::new(&gpu.device, profile).expect("engine_gpu");
+        let engine_cpu = GpuRelocEngine::new(&gpu.device, profile).expect("engine_cpu");
+        assert!(engine_gpu.map_region(XBOX_BASE, backing_gpu, ARENA_BYTES, PT_FLAG_IN_PLACE));
+        assert!(engine_cpu.map_region(XBOX_BASE, backing_gpu, ARENA_BYTES, PT_FLAG_IN_PLACE));
+
+        // Build a diverse 64-slot (< 128 min_batch) table covering CBV, PlacedBufferSrv, TypedBuffer, Null, OOB.
+        let mut batch: Vec<XboxDescSlot> = Vec::with_capacity(64);
+        for k in 0..64u32 {
+            let slot = match k % 6 {
+                0 => XboxDescSlot::cbv(XBOX_BASE + u64::from(k) * 256, 256),
+                1 => XboxDescSlot::cbv(XBOX_BASE + u64::from(k) * 256 + 16, 128),
+                2 => XboxDescSlot::placed_buffer_srv(XBOX_BASE + u64::from(k) * 512 + 4, 512, false),
+                3 => XboxDescSlot::typed_buffer(
+                    XBOX_BASE + u64::from(k) * 256,
+                    0x0010_0000,
+                    64,
+                    0x0002_0FAC,
+                    16,
+                ),
+                4 => XboxDescSlot::cbv(0, 0),
+                _ => XboxDescSlot::null(),
+            }
+            .with_dst_slot(k);
+            batch.push(slot);
+        }
+
+        // Test `reserve_batch` + `write_slice` (1 lock + 1 CAS for all 64 slots).
+        {
+            let mut r = engine_gpu.reserve_batch(batch.len() as u32).expect("reserve gpu");
+            r.write_slice(&batch);
+        }
+        {
+            let mut r = engine_cpu.reserve_batch(batch.len() as u32).expect("reserve cpu");
+            r.write_slice(&batch);
+        }
+
+        // Run BOTH modes: PORT_CBV=1 (emit_twins=true, native_256=false) and native_256=true!
+        for &(emit_twins, native_256, label) in &[
+            (true, false, "PORT_CBV=1"),
+            (true, true, "NATIVE_CBV_256=1"),
+        ] {
+            if label == "NATIVE_CBV_256=1" {
+                for i in 0..SLOTS as usize {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sentinel.as_ptr(), (sv_gpu_rec + i * 32) as *mut u8, 32);
+                        std::ptr::copy_nonoverlapping(sentinel.as_ptr(), (sv_cpu_rec + i * 32) as *mut u8, 32);
+                    }
+                }
+                assert!(engine_gpu.enqueue_slice(&batch).is_some());
+                assert!(engine_cpu.enqueue_slice(&batch).is_some());
+            }
+
+            // 1. GPU path (`CS_RelocateDescriptors` + `UAV(NULL)`)
+            gpu.run_and_wait(|list, _| {
+                let n = engine_gpu.record_prelude(list, sv_gpu_va, TWIN_BASE, emit_twins, native_256);
+                assert_eq!(n, 64);
+            });
+            engine_gpu.reclaim_sync(gpu.submitted);
+
+            // 2. Small-batch CPU BAR path (`count = 64 < 128` -> 0 GPU dispatches, 0 `UAV(NULL)`!)
+            let cpu_flushed = unsafe {
+                engine_cpu.flush_small_cpu_bar(sv_cpu_rec, TWIN_BASE, TWIN_BASE, emit_twins, native_256, 128)
+            };
+            assert_eq!(cpu_flushed, 64, "{label}: expected 64 slots flushed on CPU BAR");
+            assert_eq!(engine_cpu.pending_count(), 0, "{label}: ring must be empty after CPU flush");
+            assert_eq!(engine_cpu.ring_cursor_pos(), 0, "{label}: ring cursor must rewind to 0");
+            assert_eq!(engine_cpu.in_flight_dispatches(), 0, "{label}: 0 GPU flights consumed");
+            assert_eq!(engine_cpu.stats().1, 0, "{label}: 0 GPU dispatches allowed below min_batch");
+
+            // Compare ALL 512 slots (main + twin + untouched sentinel slots): must be 0 byte diffs!
+            let mut got_gpu = [0u8; 32];
+            let mut got_cpu = [0u8; 32];
+            for i in 0..SLOTS as usize {
+                assert!(crate::host::read_into((sv_gpu_rec + i * 32) as *const u8, &mut got_gpu));
+                assert!(crate::host::read_into((sv_cpu_rec + i * 32) as *const u8, &mut got_cpu));
+                assert_eq!(
+                    got_cpu, got_gpu,
+                    "{label}: byte mismatch at descriptor slot {i} between CPU small-batch BAR flush and GPU CS_RelocateDescriptors"
+                );
+            }
+        }
+        assert_eq!(engine_cpu.small_cpu_stats(), (2, 128));
+
+        // 3. Verify batch >= min_batch (128 slots) is NOT drained by CPU flush and DOES dispatch on GPU!
+        let large: Vec<XboxDescSlot> = (0..128u32)
+            .map(|k| XboxDescSlot::placed_buffer_srv(XBOX_BASE + u64::from(k) * 256, 256, false).with_dst_slot(k))
+            .collect();
+        assert!(engine_cpu.enqueue_slice(&large).is_some());
+        let drained = unsafe {
+            engine_cpu.flush_small_cpu_bar(sv_cpu_rec, TWIN_BASE, TWIN_BASE, true, false, 128)
+        };
+        assert_eq!(drained, 0, ">= min_batch must stay queued for GPU dispatch");
+        assert_eq!(engine_cpu.pending_count(), 128);
+        gpu.run_and_wait(|list, _| {
+            let n = engine_cpu.record_prelude(list, _sv_cpu_va, TWIN_BASE, true, false);
+            assert_eq!(n, 128);
+        });
+        engine_cpu.reclaim_sync(gpu.submitted);
+        assert_eq!(engine_cpu.stats(), (256, 1));
+
+        eprintln!(
+            "SMALL_BATCH_CPU_BAR_ZERO_DIFF_RX6800_OK: 64-slot (<128) PORT_CBV=1 + NATIVE_CBV_256=1 CPU BAR flushes matched GPU CS_RelocateDescriptors across all 512 main+twin slots with 0 byte diffs & 0 GPU dispatches; 128-slot (>=128) dispatched cleanly on GPU!"
         );
     }
 }
