@@ -7073,12 +7073,15 @@ unsafe impl Send for PinnedSrvSlot<ID3D12Resource> {}
 /// - **Zero GPU UAF**: a slot/resource stays pinned until ALL owning `geom_base` ranges pass
 ///   GPU fence + `+4` frame + TLAS rebuild retirement and call `RtasRegistry::free_geom_range`.
 /// - **Zero Shared-RAM / dynamic-slot leak**: once `refs` reaches `0`, `(heap_id, slot, resource)`
-///   moves to `pending_releases` so `HostHeap::null_raw_at` + `HostHeap::release_batch` and
-///   `host::retire` run outside all RTAS locks.
+///   moves to `pending_releases` so `HostHeap::null_raw_at` + `_mm_sfence` + `host::retire` run
+///   outside all RTAS locks, and `slot` is recycled privately via FIFO `free_slots` (NEVER returned
+///   to `HostHeap::dynamic` where `Zone2Slab` could leave an unnulled dangling texture/buffer
+///   descriptor readable by an old `t252` `RtGeomRecord`).
 pub(crate) struct ShadowSrvPinTracker<R> {
     slots: HashMap<(u64, u64), PinnedSrvSlot<R>>,
     geom_owners: HashMap<u32, Vec<(u64, u64)>>,
     pending_releases: Vec<(u64, u32, R)>,
+    free_slots: HashMap<u64, VecDeque<u32>>,
 }
 
 impl<R> ShadowSrvPinTracker<R> {
@@ -7087,7 +7090,18 @@ impl<R> ShadowSrvPinTracker<R> {
             slots: HashMap::new(),
             geom_owners: HashMap::new(),
             pending_releases: Vec::new(),
+            free_slots: HashMap::new(),
         }
+    }
+
+    /// Pops the oldest nulled RTAS-private dynamic slot for `heap_id` (FIFO reuse).
+    pub(crate) fn pop_free_slot(&mut self, heap_id: u64) -> Option<u32> {
+        self.free_slots.get_mut(&heap_id)?.pop_front()
+    }
+
+    /// Returns a nulled RTAS-private dynamic slot back to `heap_id`'s FIFO free list.
+    pub(crate) fn push_free_slot(&mut self, heap_id: u64, slot: u32) {
+        self.free_slots.entry(heap_id).or_default().push_back(slot);
     }
 
     /// Looks up `key` without modifying its refcount (used when the caller already holds a pin).
@@ -7269,23 +7283,24 @@ fn drain_pending_srv_releases() {
     if batch.is_empty() {
         return;
     }
+    let mut recycled: Vec<(u64, u32)> = Vec::new();
     let applied = crate::descriptor::with_view_heap(|h| {
         let cur_id = h.id();
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut any_nulled = false;
         for &(hid, slot, _) in &batch {
             if hid == cur_id {
                 h.null_raw_at(slot);
-                ranges.push((slot, 1));
+                recycled.push((cur_id, slot));
+                any_nulled = true;
             }
         }
-        if !ranges.is_empty() {
+        if any_nulled {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: SSE `sfence` is baseline on x86_64; flushes WC GPU-BAR null descriptor
-            // writes before returning slots to the dynamic allocator or retiring buffers.
+            // writes before recycling slots privately or retiring backing buffers.
             unsafe {
                 std::arch::x86_64::_mm_sfence();
             }
-            h.release_batch(&ranges);
         }
     })
     .is_some();
@@ -7293,6 +7308,12 @@ fn drain_pending_srv_releases() {
         let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
         tracker.pending_releases.extend(batch);
         return;
+    }
+    if !recycled.is_empty() {
+        let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (hid, slot) in recycled {
+            tracker.push_free_slot(hid, slot);
+        }
     }
     for (_, _, buf) in batch {
         crate::host::retire(buf);
@@ -7343,19 +7364,20 @@ fn ensure_shadow_srv_slot_for_heap(
             return slot;
         }
     }
-    {
+    let recycled_slot = {
         let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = tracker.try_acquire_existing(key) {
             owned_pins.push(key);
             *last_slot = (shadow_id, slot);
             return slot;
         }
-    }
+        tracker.pop_free_slot(heap_id)
+    };
     let allocated = crate::descriptor::with_view_heap(|h| {
         if h.id() != heap_id {
             return None;
         }
-        let slot = h.dynamic(1)?;
+        let slot = recycled_slot.or_else(|| h.dynamic(1))?;
         h.raw_at(slot, &shadow.buffer, 0, shadow.width());
         Some(slot)
     })
@@ -7366,17 +7388,32 @@ fn ensure_shadow_srv_slot_for_heap(
             tracker.insert_or_acquire(key, allocated_slot, shadow.buffer.clone())
         };
         if let Some(dup) = dup_slot {
-            crate::descriptor::with_view_heap(|h| {
+            let nulled = crate::descriptor::with_view_heap(|h| {
                 if h.id() == heap_id {
                     h.null_raw_at(dup);
-                    h.release(dup, 1);
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        std::arch::x86_64::_mm_sfence();
+                    }
+                    true
+                } else {
+                    false
                 }
-            });
+            })
+            .unwrap_or(false);
+            if nulled {
+                let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.push_free_slot(heap_id, dup);
+            }
         }
         owned_pins.push(key);
         *last_slot = (shadow_id, slot);
         slot
     } else {
+        if let Some(r) = recycled_slot {
+            let mut tracker = cache.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.push_free_slot(heap_id, r);
+        }
         0
     }
 }
@@ -11855,5 +11892,12 @@ mod tests {
         assert_eq!(rel2, vec![(1, 500, "vb_buf")]);
         assert_eq!(tracker.live_slot_count(), 0);
         assert_eq!(tracker.live_owner_count(), 0);
+
+        // Private FIFO slot recycling keeps RTAS slots isolated from HostHeap::dynamic!
+        tracker.push_free_slot(1, 501);
+        tracker.push_free_slot(1, 500);
+        assert_eq!(tracker.pop_free_slot(1), Some(501));
+        assert_eq!(tracker.pop_free_slot(1), Some(500));
+        assert_eq!(tracker.pop_free_slot(1), None);
     }
 }
